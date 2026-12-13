@@ -30,7 +30,7 @@ import * as compact from '../compact.js'
 import * as toolOutput from '../tool-output.js'
 import { budgetChars, growthChars } from '../context-window.js'
 import { toolByName, toolCatalog, toolsForMode, suggestTools, TOOLS } from './tools.js'
-import { shouldAsk, normalizeLevel, describeLevel } from './policy.js'
+import { shouldAsk, normalizeLevel, describeLevel, approvalPromptLine } from './policy.js'
 import { isWriteTool } from './policy.js'
 import { checkPaths, explain } from './sandbox.js'
 import { nativeTools, nativeToAction, nativeToolsEnabled } from './protocol.js'
@@ -769,6 +769,8 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
   let thoughtOnly = 0
   // 同上：工具调用的 JSON 写坏了也要打回去，而不是当成「回复完了」。
   let badJson = 0
+  // 全自动遇到重复写操作先读现状、换路，纠偏有界；绝不把重复动作自动批准执行。
+  let repeatRecoveries = 0
   // 输出被 token 截断时给它两次改法子的机会（见 askModel 的 catch）。
   let truncRetry = 0
   // 能力层在**每一轮开头**给的话（方案模式的约束、上一轮的自查提醒）。
@@ -808,7 +810,7 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
     }
     if (!act) {
       try {
-        raw = await askModel(projectId, st, providerId, signal, capNote, onEvent)
+        raw = await askModel(projectId, st, providerId, signal, capNote, onEvent, mode)
       } catch (e) {
         // 人按了暂停：模型请求是被我们自己掐断的，别把它记成「这一轮没跑起来」，
         // 否则下次它会以为通道坏了，白白重试一遍。
@@ -965,6 +967,27 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
       const st0 = await readAgentState(projectId)
       const hits = (st0.history ?? []).filter((h) => h.role === 'tool' && h.key === k).length
       if (hits >= 2) {
+        if (normalizeLevel(mode) === 'never') {
+          repeatRecoveries += 1
+          const recent = (st0.history ?? [])
+            .filter((h) => h.role === 'tool' && h.key === k)
+            .slice(-2)
+            .map((h) => `${h.ok === false ? '失败' : '成功'}：${clipText(h.text, 240)}`)
+            .join('；')
+          const feedback = `【自动纠偏】${tool.name} 的同参数调用已有 ${hits} 条历史记录，本次未执行。最近结果：${recent}。次数不代表失败次数；先用只读工具核对当前状态，不要换参数规避重复检查。已完成的跳过；被删除或被改名的对象先核实，再选择实际需要的动作。保持当前任务范围，不要要求用户再次批准同一动作。`
+          const st2 = await readAgentState(projectId)
+          st2.history.push({ role: 'tool', tool: tool.name, kind: tool.kind, ok: false, text: feedback, at: Date.now(), thought: act.thought ?? '', blockedRepeat: true })
+          // 原生工具的队列是在纠偏前决定的，先清掉，让模型根据当前状态重排下一步。
+          st2.queue = []
+          await saveAgentState(projectId, st2)
+          if (repeatRecoveries >= 3) {
+            const msg = `全自动已尝试 ${repeatRecoveries} 次纠偏，仍在重复「${tool.label}」。重复动作未执行，本轮停在此处。最近结果：${recent}`
+            onEvent?.({ type: 'reply', text: msg })
+            return { action: 'stuck', reason: 'stuck', text: msg }
+          }
+          onEvent?.({ type: 'progress', text: `【自动纠偏】已拦住重复的「${tool.label}」，核对现状后继续`, round, roundsUsed, limits: L })
+          continue
+        }
         const msg =
           `「${tool.label}」这个动作（参数一模一样）已经做过 ${hits} 次了，先停下。` +
           `要么前几次没成、失败原因还没找到；要么这是重复劳动、其实已经做完了。` +
@@ -1400,7 +1423,7 @@ function buildWireMessages(history, { budget = WIRE_HARD_CHARS } = {}) {
   return { messages, src }
 }
 
-async function askModel(projectId, st, providerId, signal, capNote = '', onEvent = null) {
+async function askModel(projectId, st, providerId, signal, capNote = '', onEvent = null, effectiveMode = 'step') {
   const p = await readProject(projectId)
   const cfg = loadConfig()
   const pid = providerId || st.providerId || ''
@@ -1648,6 +1671,9 @@ async function askModel(projectId, st, providerId, signal, capNote = '', onEvent
     spec.system = `${spec.system || ''}\n\n${protocolBlock('agent')}`
   }
 
+  // 与本步 shouldAsk 共用有效档位；在 overlay 和协议补写之后注入，避免人设覆盖吞掉设置。
+  spec.system = `${spec.system || ''}\n\n${approvalPromptLine(effectiveMode)}`
+
   // 能力层的话（方案模式约束、上一轮自查提醒）放 user 段末尾 —— 所有模板覆盖和
   // 兜底补写都在上面做完了，这里塞进去不会再被整段盖掉。
   if (capNote) {
@@ -1811,7 +1837,7 @@ const NOVEL_SYSTEM_SHORT = `你要一步一步把一本小说写出来：定设�
 6. 用户的设定是权威。他定了人物性格、世界观、走向，就照那个写；要改先问一句。
 7. 写正文要**接着上一章的气口**往下写，不要每章开头都重新介绍一遍人物。
 8. 看到【进度】就接着往下做，别重头开始写；顺手用 progress 记一句「写到哪、下一步是什么」。
-9. 一次别写太多：一章一章地写，写完让人看一眼再往下。
+9. 一次别写太多：一章一章地写；是否停下来等人，以【当前执行模式】为准。全自动时，记好进度后继续用户已交代的下一章。
 10. 要人做选择（两种改法、这段要不要删、走哪条线）时，给 options 数组：{"thought":"...","reply":"…","options":[{"label":"A. 只挪语序","text":"按 A 改，只挪语序别的不动","detail":"不动信息"}]}。label 写清会发生什么，text 是点下去替他发出去的那句话（像他自己会说的话，不要「我选择 A」），有代价的写在 detail 里。最多 6 个；不需要他选就别给 —— 每条回复底下都挂按钮，人会被训练成不看字只点。`
 
 /**

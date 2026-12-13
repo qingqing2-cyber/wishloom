@@ -39,6 +39,7 @@ import {
   generateShotAudio,
 } from '../project-flow.js'
 import * as manuscript from '../manuscript.js'
+import { chapterPosition, assertChapterName, CHAPTER_ORDER_NOTE } from '../chapter-identity.js'
 import * as blueprint from '../blueprint.js'
 import * as threads from '../threads.js'
 import * as library from '../library.js'
@@ -428,14 +429,14 @@ const READ_TOOLS = [
     kind: 'read',
     label: '列章节',
     desc:
-      '列出所有章节：id、名字、正文多少字、已经拆了多少镜。想处理哪一章先看这里。' +
+      '列出所有章节：实际位置、稳定 id、名字、前后章节、正文字数和镜数。' + CHAPTER_ORDER_NOTE +
       '（小说模式里正文存在 章节/*.md，进度用 list_manuscript 看更准。）',
     params: { limit: '最多列几章，默认 30（章节多的时候用 offset 翻页）', offset: '从第几章开始，默认 0' },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
       const all = p.chapters ?? []
-      const off = Number(a.offset) || 0
-      const lim = Number(a.limit) || 30
+      const off = Math.max(0, Math.floor(Number(a.offset) || 0))
+      const lim = Math.max(1, Math.floor(Number(a.limit) || 30))
       const novel = ctx?.mode === 'novel'
       const rows = []
       for (const c of all.slice(off, off + lim)) {
@@ -444,11 +445,12 @@ const READ_TOOLS = [
         const onDisk = novel ? manuscript.hasChapterText(ctx.projectId, c.id) : Boolean(String(c.source || '').trim())
         const chars = novel ? c.chars || 0 : c.chars || String(c.source || '').length
         rows.push(
-          `${c.id}｜${c.name}｜${chars} 字｜${(c.shotIds ?? []).length} 镜｜${onDisk ? '有正文' : '**没正文**'}`,
+          `第 ${chapterPosition(all, c.id).position} 位｜${c.id}｜${c.name}｜前章 ${chapterPosition(all, c.id).previousId || '无'}｜后章 ${chapterPosition(all, c.id).nextId || '无'}｜${chars} 字｜${(c.shotIds ?? []).length} 镜｜${onDisk ? '有正文' : '**没正文**'}`,
         )
       }
       return ok(`共 ${all.length} 章，这是第 ${off + 1}-${Math.min(off + lim, all.length)} 章`, {
-        chapters: rows, total: all.length, nextOffset: off + lim < all.length ? off + lim : null,
+        chapters: rows, chapterOrder: all.slice(off, off + lim).map((c) => chapterPosition(all, c.id)),
+        orderNote: CHAPTER_ORDER_NOTE, total: all.length, nextOffset: off + lim < all.length ? off + lim : null,
       })
     },
   },
@@ -862,16 +864,18 @@ const WRITE_TOOLS = [
     name: 'delete_chapter',
     kind: 'text',
     label: '删章',
-    desc: '删掉一章（连带这一章的文件夹：正文、分镜、图、配音都一起删）。**至少留一章**。删之前先跟用户确认章名 —— 删了拿不回来。',
-    params: { chapter: '章节 id 或章名' },
+    desc: '删掉一章及章节文件夹，至少留一章。先列章节读取当前完整章名，expectedName 必须完全匹配；按当前审批模式执行。',
+    params: { chapter: '章节 id 或完整章名', expectedName: '必填：最新列表中的完整章名' },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
       const list = p.chapters || []
       if (list.length <= 1) return bad('只剩一章了，不能再删')
-      const ch = pickChapter(p, a.chapter)
-      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const matches = list.filter((c) => c.id === a.chapter || c.name === a.chapter)
+      if (matches.length !== 1) return bad('请列章节后传入唯一 chapter ID 与当前完整章名。')
+      const ch = matches[0]
       try {
-        const r = manuscript.removeChapter(ctx.projectId, ch.id)
+        assertChapterName(ch, a.expectedName)
+        const r = manuscript.removeChapter(ctx.projectId, ch.id, { expectedName: a.expectedName })
         return ok(`删掉了「${ch.name}」`, r)
       } catch (e) {
         return bad(`删不了：${e?.message || e}`)
@@ -1088,16 +1092,18 @@ const NOVEL_TOOLS = [
     name: 'list_manuscript',
     kind: 'read',
     label: '看全书进度',
-    desc: '列出每一章：章名、字数、写没写过。开写前先看这个，知道该从哪一章接着写。',
+    desc: '列出每章的实际位置、稳定 ID、章名、前后章节和字数。开写前先看这里。' + CHAPTER_ORDER_NOTE,
     params: {},
     run: async (ctx) => {
       const r = await manuscript.listManuscript(ctx.projectId)
       if (!r.count) return bad('这本书还没有章节，先用 add_chapter 建一章')
       const rows = r.chapters.map(
-        (c) => `${c.id}｜${c.name}｜${c.chars} 字｜${c.chars > 0 ? '写过' : '**还是空的**'}`,
+        (c) => `第 ${c.position} 位｜${c.id}｜${c.name}｜前章 ${c.previousId || '无'}｜后章 ${c.nextId || '无'}｜${c.chars} 字｜${c.chars > 0 ? '写过' : '**还是空的**'}`,
       )
       return ok(`共 ${r.count} 章，${r.written} 章有正文，合计 ${r.total} 字`, {
         chapters: rows,
+        chapterOrder: r.chapters.map(({ id, name, position, previousId, previousName, nextId, nextName }) => ({ id, name, position, previousId, previousName, nextId, nextName })),
+        orderNote: r.orderNote,
         total: r.total,
         written: r.written,
       })
@@ -1131,8 +1137,10 @@ const NOVEL_TOOLS = [
     label: '写一章正文',
     desc:
       '把一章的正文整篇写进去（**整章覆盖**，不是追加）。写完字数会自动刷到章节卡上。' +
+      '写入前系统会按「单章目标字数」校验；不足会拒绝保存并返回当前字数、目标与缺少字数，请补足后重新提交。' +
       '要接着往下写就先 read_manuscript 读出已有内容，拼上新写的，再整篇写回。' +
       '一次只写一章，写完停下来让作者看。',
+
     params: {
       chapter: '章节 id 或章名',
       text: '这一章的完整正文（Markdown 纯文本，段落之间空一行）',
@@ -1143,15 +1151,24 @@ const NOVEL_TOOLS = [
       if (!ch) return bad(`找不到这一章：${a.chapter}`)
       const text = String(a.text ?? '')
       if (!text.trim()) return bad('正文是空的，没写')
+      const length = manuscript.validateChapterLength(text)
+      if (!length.ok) {
+        return bad(
+          `正文字数不足，系统已拒绝保存：当前 ${length.chars} 字，目标至少 ${length.target} 字，还差 ${length.missing} 字。` +
+          `请补写至至少 ${length.target} 字，再重新调用 write_manuscript 提交完整正文。计数不含空白。`,
+          { length },
+        )
+      }
+      const stats = manuscript.chapterStats(text)
       if (ctx?.candidateMode) {
         const n = text.trim().split(/\n\s*\n/).filter(Boolean).length
-        return ok(`候选：「${ch.name}」正文 ${text.length} 字（还没落库，等作者点采用）`, {
+        return ok(`候选：「${ch.name}」正文 ${stats.chars} 字（还没落库，等作者点采用）`, {
           candidate: {
             kind: 'manuscript',
             chapterId: ch.id,
             chapterName: ch.name,
             text,
-            chars: text.length,
+            chars: stats.chars,
             paragraphs: n,
           },
         })
@@ -1166,14 +1183,14 @@ const NOVEL_TOOLS = [
     name: 'add_chapter',
     kind: 'text',
     label: '加一章',
-    desc: '在书里新建一章（空稿）。插在某一章后面就传 after。',
+    desc: '在书里新建一章（空稿）。插在某章后传 after；不存在则报错。返回实际位置、前后章。' + CHAPTER_ORDER_NOTE,
     params: { name: '章名，例如「第 7 章 雨夜」', after: '插在这一章后面（章节 id）；不传 = 加到最后' },
     run: async (ctx, a) => {
       const ch = manuscript.addChapter(ctx.projectId, {
         name: String(a.name ?? ''),
         afterId: String(a.after ?? ''),
       })
-      return ok(`加了「${ch.name}」（${ch.id}）`, { chapter: { id: ch.id, name: ch.name } })
+      return ok(`加了「${ch.name}」（${ch.id}），实际第 ${ch.position} 位；前章 ${ch.previousId || '无'}，后章 ${ch.nextId || '无'}`, { chapter: ch, orderNote: CHAPTER_ORDER_NOTE })
     },
   },
   {
@@ -1206,10 +1223,33 @@ const NOVEL_TOOLS = [
       const p = await readProject(ctx.projectId)
       const all = blueprint.readBlueprints(ctx.projectId)
       if (!a.chapter) {
-        const rows = (p.chapters || []).map(
-          (c) => `${c.id}｜${c.name}｜${blueprint.isFilled(all.byId[c.id]) ? '有蓝图' : '**没填**'}`,
+        const chapters = p.chapters || []
+        const byId = all.byId || {}
+        const chapterIds = new Set(chapters.map((c) => String(c.id)))
+        const filledFields = (bp) =>
+          blueprint.BLUEPRINT_FIELDS.filter((f) => String(bp?.[f.key] || '').trim()).length
+        const rows = chapters.map((c) => {
+          const n = filledFields(byId[String(c.id)])
+          return `${c.id}｜${c.name}｜${n ? `${n}/8 格` : '**没填**'}`
+        })
+        const blueprintCount = chapters.filter((c) => blueprint.isFilled(byId[String(c.id)])).length
+        const completeCount = chapters.filter((c) => filledFields(byId[String(c.id)]) === blueprint.BLUEPRINT_FIELDS.length).length
+        const missingCount = chapters.length - blueprintCount
+        const incompleteCount = blueprintCount - completeCount
+        const orphanIds = Object.keys(byId).filter((id) => !chapterIds.has(String(id)))
+        return ok(
+          `共 ${chapters.length} 章：${blueprintCount} 章有蓝图（${completeCount} 章八格都有内容），${missingCount} 章无蓝图，${incompleteCount} 章有内容但不足八格${orphanIds.length ? `；另有 ${orphanIds.length} 条蓝图记录未对应章节` : ''}`,
+          {
+            chapters: rows,
+            chapterCount: chapters.length,
+            blueprintCount,
+            completeCount,
+            missingCount,
+            incompleteCount,
+            orphanCount: orphanIds.length,
+            orphanIds: orphanIds.slice(0, 20),
+          },
         )
-        return ok(`共 ${rows.length} 章，${Object.keys(all.byId || {}).length} 章写过蓝图`, { chapters: rows })
       }
       const ch = pickChapter(p, a.chapter)
       if (!ch) return bad(`找不到这一章：${a.chapter}`)

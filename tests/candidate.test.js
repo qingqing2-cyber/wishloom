@@ -28,13 +28,14 @@ import path from 'node:path'
 function freshHome() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'manju-cand-'))
   process.env.MANJU_STUDIO_HOME = dir
+  patchConfig({ writing: { wordsPerChapter: 300 } })
   return dir
 }
 
 const capIndex = await import('../core/dsh-lite/index.js')
 const registry = await import('../core/dsh-lite/registry.js')
 const hooks = await import('../core/dsh-lite/hooks.js')
-const { createProject, readProject, writeProject } = await import('../core/store.js')
+const { createProject, readProject, writeProject, patchConfig } = await import('../core/store.js')
 const { toolByName } = await import('../core/agent/tools.js')
 const manuscript = await import('../core/manuscript.js')
 
@@ -46,7 +47,9 @@ const SAMPLE = [
   '「你还没走？」她说。',
   '',
   '「等你说完。」',
-].join('\n')
+  '',
+  ...Array.from({ length: 12 }, (_, i) => `第${i + 1}段用于验证候选正文完整写入、字符统计和原样回读，不能被系统当作短稿。`),
+].join('\n\n')
 
 async function makeNovel() {
   const p = await createProject({ title: '候选回归', mode: 'novel' })
@@ -79,7 +82,7 @@ test('§7-15 候选模式下四个写工具都只回 candidate，盘上一个字
     assert.equal(r1.candidate.kind, 'manuscript')
     assert.equal(r1.candidate.chapterId, chapterId)
     assert.equal(r1.candidate.text, SAMPLE, '候选稿和传进去的正文不一致')
-    assert.equal(r1.candidate.chars, SAMPLE.length) // 候选里存的是字符串长度（工具侧原样）
+    assert.equal(r1.candidate.chars, manuscript.countChars(SAMPLE)) // 与章节目标和章节卡字数使用同一统计口径
     assert.match(String(r1.summary), /还没落库/)
 
     // 2) 改章节字段

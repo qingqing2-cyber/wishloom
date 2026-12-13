@@ -59,6 +59,20 @@ export function shouldAsk(level, tool) {
   return kind !== 'read'
 }
 
+/** 发给模型的执行约束；与 shouldAsk 使用同一档位，避免界面全自动、模型仍逐章问。 */
+export function approvalPromptLine(level) {
+  const lv = normalizeLevel(level)
+  const scope = '只在用户已明确交代的任务范围内执行；自动执行不扩大任务范围，也不改变共写档位或候选/落库设置。'
+  const exceptions = '缺少不可推断的关键资料、遇到实际阻塞或需要改变用户已定方向时，具体说明卡点；软件额外审批和循环守卫照常处理。'
+  if (lv === 'never') {
+    return `【当前执行模式：全自动】\n${scope}\n已交代的任务应连续推进到完成，不要为同一任务反复问「要继续吗」「是否开始」「是否执行下一步」，也不要只给计划就结束。每章、每批完成后记进度并继续下一项；阶段汇报用 progress 或工具调用的 thought，不用等待用户回复的收尾问题。原有人设中「每一步让作者看一眼」「一章写完停下来」是逐步模式的规则，此档位下按本条执行。任务完成再汇报结果。\n${exceptions}`
+  }
+  if (lv === 'auto') {
+    return `【当前执行模式：半自动】\n${scope}\n只读与文字修改连续执行，不要每章、每批重复询问；出图、出视频等生成动作交给软件审批，提交工具调用即可，不用先在回复里再问一遍。\n${exceptions}`
+  }
+  return `【当前执行模式：每步问我】\n${scope}\n只读可以连续进行；文字修改与生成动作提交工具调用，由软件显示待确认卡片，等用户点头后执行，不要在卡片之外重复问同一个动作。\n${exceptions}`
+}
+
 /** 给界面/日志用的一句话。 */
 export function describeLevel(level) {
   const lv = normalizeLevel(level)

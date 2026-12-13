@@ -18,6 +18,7 @@ import { installSubagents } from './subagent-ui.js'
 import { bindSettings, openSettings, attachToast, attachProject, applyNovelType, applyAppearance, applyNovelFonts, applyZoom, mountNovelModelPicker } from './novel-settings.js'
 import { bindWritingTools } from './novel-writing.js'
 import { bindTextLine } from './novel-line.js'
+import { chapterIdForOutline } from './chapter-identity.js'
 
 const api = window.manju
 // 只给离屏自测：真跑一轮要等模型；测试要验「立即发送」的出队/气泡，
@@ -322,9 +323,13 @@ async function deleteChaptersPicked() {
     }
   }
   if (!ids.length) return toast('只剩一章了，删不了', 'error')
+  const projectId = state.projectId
+  const selected = ids.map((id) => state.chapters.find((c) => c.id === id))
+  if (selected.some((c) => !c)) return toast('章节列表已变化，请刷新后重新选择', 'error')
+  const expectedNames = Object.fromEntries(selected.map((c) => [c.id, c.name]))
   const ok = await askConfirm({
     title: `删掉选中的 ${ids.length} 章？`,
-    body: '正文、章纲、蓝图会一起删，不能撤销。\n删之前建议先备份整本书。',
+    body: selected.map((c) => `${c.id}｜${c.name}`).join('\n') + '\n正文、章纲、蓝图会一起删，不能撤销。\n删之前建议先备份整本书。',
     okText: '删掉',
   })
   if (!ok) return
@@ -332,7 +337,7 @@ async function deleteChaptersPicked() {
     const fails = []
     for (const id of ids) {
       try {
-        unwrap(await api.manuscriptRemoveChapter(state.projectId, id))
+        unwrap(await api.manuscriptRemoveChapter(projectId, id, { expectedName: expectedNames[id] }))
       } catch (e) {
         fails.push(String(e?.message || e))
       }
@@ -2368,14 +2373,10 @@ function askAgentWith(text) {
  * 章纲条目 → 章节 id（C23 这种）。
  *
  * 章纲文档的 id 是 CH963776，蓝图与章节却按 C23 存 —— 两套 id 不能混用。
- * 用标题认：章节的 name 就是「第二十三章」，章纲条目的 title 同名。
+ * 优先认 entry.chapter；旧条目缺少关联时按精确标题或唯一章节序号匹配。
  */
 function chapterIdOfEntry(entry) {
-  const title = String(entry?.title || '').replace(/\s+/g, '')
-  if (!title) return ''
-  const chs = state.project?.chapters || []
-  const hit = chs.find((c) => String(c.name || '').replace(/\s+/g, '') === title)
-  return hit?.id || ''
+  return chapterIdForOutline(entry, state.project?.chapters || [])
 }
 
 function blueprintBlock(entry) {
@@ -4233,7 +4234,7 @@ function appendCandidateCard(cand) {
     take.textContent = '写入中…'
     try {
       if (cand.kind === 'manuscript') {
-        unwrap(await api.manuscriptWrite(state.projectId, cand.chapterId, cand.text))
+        unwrap(await api.manuscriptWrite(state.projectId, cand.chapterId, cand.text, { enforceTarget: cand.kind === 'manuscript' }))
         await refreshAfterRun()
       } else if (cand.kind === 'blueprint') {
         unwrap(await api.blueprintSave(state.projectId, cand.chapterId, cand.patch))
@@ -5741,15 +5742,19 @@ $('#btn-ch-save').onclick = async () => {
 $('#btn-ch-del').onclick = async () => {
     if (!state.chapterId) return
     const ch = state.chapters.find((c) => c.id === state.chapterId)
+    if (!ch) return toast('章节列表已变化，请刷新后重试', 'error')
+    const projectId = state.projectId
+    const chapterId = ch.id
+    const expectedName = ch.name
     const ok = await askConfirm({
-      title: `删掉「${ch?.name || state.chapterId}」？`,
+      title: `删掉「${expectedName}」（${chapterId}）？`,
       body: '正文文件一起删，找不回来。',
       okText: '删掉',
       danger: true,
     })
     if (!ok) return
     try {
-      unwrap(await api.manuscriptRemoveChapter(state.projectId, state.chapterId))
+      unwrap(await api.manuscriptRemoveChapter(projectId, chapterId, { expectedName }))
       state.dirty = false
       const list = unwrap(await api.manuscriptList(state.projectId))
       state.chapters = list.chapters || []

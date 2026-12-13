@@ -14,7 +14,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { app, BrowserWindow, ipcMain, dialog, protocol, shell, net, nativeTheme, screen } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, protocol, shell, net, nativeTheme, screen, Menu, Notification, Tray } from 'electron'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import os from 'node:os'
@@ -29,6 +29,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { format as formatLog } from 'node:util'
 
 import * as store from './core/store.js'
+import { dispatchAgentNotification } from './core/agent-notifications.js'
+import { createTrayController, hideToTrayOnClose, resolveTrayIconPath } from './core/tray-controller.js'
 import * as updater from './core/main-updater.js'
 import { withLocalService as runLocalService, LOCAL_SERVICE_CHANNELS } from './core/main-local-service.js'
 import { installFileHandlers, safeName } from './core/main-files.js'
@@ -249,6 +251,9 @@ async function findMediaNearby(root, abs) {
 }
 
 let win = null
+let trayController = null
+let appIsQuitting = false
+let mainWindowHiddenToTray = false
 
 /** 软件内工作区窗口：按 kind 复用，避免用户连点堆出好几个同一个工作区。 */
 const workspaceWindows = new Map()
@@ -269,6 +274,56 @@ function workspaceBroadcast(channel, payload) {
 
 // 开发模式靠它撑起窗口/任务栏图标；打包后 build/ 不进 asar，图标由 exe 自己带，所以先探一下。
 const APP_ICON = path.join(__dirname, 'build', 'icon.png')
+
+/** 打包版由 extraResources 带入托盘图标；开发版直接读 build/icon.png。 */
+function trayIconPath() {
+  return resolveTrayIconPath({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, developmentPath: APP_ICON })
+}
+
+function showMainWindow() {
+  if (!win || win.isDestroyed()) {
+    createWindow()
+    return
+  }
+  mainWindowHiddenToTray = false
+  try { if (win.isMinimized()) win.restore() } catch { /* 窗口已恢复 */ }
+  try { win.show(); win.focus() } catch { /* 窗口关闭过程中由下一次激活恢复 */ }
+}
+
+function ensureSystemTray() {
+  if (!trayController) {
+    trayController = createTrayController({
+      Tray,
+      Menu,
+      iconPath: trayIconPath(),
+      hasIcon: fsSyncExists,
+      showWindow: showMainWindow,
+      requestQuit: () => { appIsQuitting = true; app.quit() },
+      onError: (error) => console.warn('[tray] 托盘创建失败：', error?.message || error),
+    })
+  }
+  return trayController.ensure()
+}
+
+function showAgentSystemNotification(event) {
+  let enabled = true
+  let focused = false
+  let supported = false
+  try { enabled = store.loadConfig()?.ui?.agentNotify !== false } catch { /* 配置读取失败沿用默认开启 */ }
+  try {
+    focused = BrowserWindow.getAllWindows().some((w) => !w.isDestroyed() && w.isFocused())
+  } catch { /* 窗口状态读取失败时按未聚焦处理 */ }
+  try { supported = Notification.isSupported() } catch { /* 系统通知不可用 */ }
+
+  dispatchAgentNotification(event, {
+    Notification,
+    enabled,
+    focused,
+    supported,
+    onClick: showMainWindow,
+    onError: (error) => console.warn('[agent-notify] 系统通知发送失败：', error?.message || error),
+  })
+}
 
 const WINDOW_MIN = { width: 1100, height: 700 }
 
@@ -377,6 +432,8 @@ function syncTitleBar(dark) {
 }
 
 function createWindow() {
+  mainWindowHiddenToTray = false
+  ensureSystemTray()
   const bounds = savedWindowBounds()
   win = new BrowserWindow({
     ...(Number.isFinite(bounds.x) ? { x: bounds.x, y: bounds.y } : {}),
@@ -427,7 +484,7 @@ function createWindow() {
   // 兜底：某些机器上 ready-to-show 可能不触发（GPU 进程异常等），
   // 1.8 秒后无条件显示，宁可闪一下也不能一直不出窗口。
   const showTimer = setTimeout(() => {
-    if (win && !win.isDestroyed() && !win.isVisible()) {
+    if (win && !win.isDestroyed() && !win.isVisible() && !mainWindowHiddenToTray) {
       if (bounds.maximized) win.maximize()
       win.show()
     }
@@ -437,19 +494,25 @@ function createWindow() {
   // 关窗前修一次矩形：只有「存的那份已经不成立」时才补，不把随手拖的尺寸记死
   // （那正是「保存界面」按钮存在的理由）。修的是 P1-7：曾经存进去 {x:0,y:0,width:0,height:0}，
   // 之后每次开窗都被钉在屏幕左上角。
-  win.on('close', () => {
+  win.on('close', (event) => {
     try {
       const saved = store.loadConfig()?.ui?.window
-      if (!saved || typeof saved !== 'object') return // 从没存过：交给 Electron 居中，别自作主张
-      const sw = Number(saved.width)
-      const sh = Number(saved.height)
-      const okSize = Number.isFinite(sw) && sw >= WINDOW_MIN.width && Number.isFinite(sh) && sh >= WINDOW_MIN.height
-      const okPos = Number.isFinite(Number(saved.x)) && Number.isFinite(Number(saved.y))
-      if (okSize && okPos) return
-      if (!win || win.isDestroyed()) return
-      const b = win.getNormalBounds ? win.getNormalBounds() : win.getBounds()
-      store.patchConfig({ ui: { window: { x: b.x, y: b.y, width: b.width, height: b.height, maximized: win.isMaximized() } } })
+      if (saved && typeof saved === 'object') {
+        const sw = Number(saved.width)
+        const sh = Number(saved.height)
+        const okSize = Number.isFinite(sw) && sw >= WINDOW_MIN.width && Number.isFinite(sh) && sh >= WINDOW_MIN.height
+        const okPos = Number.isFinite(Number(saved.x)) && Number.isFinite(Number(saved.y))
+        if ((!okSize || !okPos) && win && !win.isDestroyed()) {
+          const b = win.getNormalBounds ? win.getNormalBounds() : win.getBounds()
+          store.patchConfig({ ui: { window: { x: b.x, y: b.y, width: b.width, height: b.height, maximized: win.isMaximized() } } })
+        }
+      }
     } catch { /* 关窗路上失败不值得拦用户 */ }
+
+    const trayReady = ensureSystemTray()
+    if (hideToTrayOnClose({ event, window: win, quitting: appIsQuitting, trayAvailable: Boolean(trayReady) })) {
+      mainWindowHiddenToTray = true
+    }
   })
 
   if (bounds.maximized) win.maximize()
@@ -662,9 +725,7 @@ if (!app.isPackaged && !process.argv.some((a) => a === '--user-data-dir' || a.st
 // 同一个数据根只开一个实例：两个实例会各拉一份本地服务（抢端口）、各写一遍 config.json。
 if (!app.requestSingleInstanceLock()) app.quit()
 else {
-  app.on('second-instance', () => {
-    if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus() }
-  })
+  app.on('second-instance', () => { if (app.isReady()) showMainWindow() })
 }
 
 /* ── 崩溃兜底 ──────────────────────────────────────────────────────────────
@@ -984,9 +1045,7 @@ app.whenReady().then(async () => {
       })
   }, 8000)
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
-  })
+  app.on('activate', () => showMainWindow())
 
   // 本机 MCP HTTP 服务：窗口出来之后起，别跟首屏抢 IO。
   // 开关关着时这里什么也不做（mcpSync 自己判 enabled）。
@@ -1003,6 +1062,7 @@ app.whenReady().then(async () => {
 let quitCollected = false
 // 星图是我们 spawn 的子进程：主进程直接退出会把它们留成孤儿（下次启动端口被占）。
 app.on('before-quit', (e) => {
+  appIsQuitting = true
   try { nebula.nebulaStopAll() } catch { /* 已经没了 */ }
   // 本机 MCP 服务是我们自己开的端口：不关就会占着，下次启动要顺延。
   // 状态与停止逻辑都在 core/main-settings.js（拆模块时搬走，2026-12-08）。
@@ -1017,17 +1077,20 @@ app.on('before-quit', (e) => {
   // 被上一轮的进程占着，新版本第一次出图就 OOM。这里补一次「尽力而为」的关停：
   // 不等结果、不拦退出，只是把信号发出去。
   if (updater.isInstalling()) {
+    trayController?.destroy()
     try { localServices.stopAll().catch(() => {}) } catch { /* 已经没了 */ }
     return
   }
 
   // 下载中途用户点关闭：第一次提示，第二次放行（绝不把人困在软件里）。
   if (updater.isBusy() && updater.snapshot().phase === 'downloading' && updater.warnQuitOnce()) {
+    appIsQuitting = false
     e.preventDefault()
     updater.setMessage('正在下载更新，请稍候再关闭（再点一次关闭将放弃本次下载）')
     return
   }
 
+  trayController?.destroy()
   // 本地模型服务同理，而且更贵：ComfyUI / FramePack 占着几 GB 显存，退出不关就一直挂着。
   // stopAll 是异步的，所以这里只拦一次：收完再真退，4 秒还没收完就强退。
   if (quitCollected) return
@@ -1043,7 +1106,8 @@ app.on('before-quit', (e) => {
 
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit()
+  // 有托盘时关闭主窗口只是隐藏，不应因系统的全窗事件把后台 Agent 一起退出。
+  if (process.platform !== 'darwin' && !trayController?.available) app.quit()
 })
 
 // ==================================================================== 自动更新
@@ -1749,9 +1813,12 @@ handle('manuscript:read', async (id, chapterId) => ({
   chapterId,
   text: manuscript.readChapterText(id, chapterId),
 }))
-handle('manuscript:write', async (id, chapterId, text) => manuscript.writeChapterText(id, chapterId, text))
+handle('manuscript:write', async (id, chapterId, text, opts) => {
+  if (opts?.enforceTarget) manuscript.assertChapterLength(text)
+  return manuscript.writeChapterText(id, chapterId, text)
+})
 handle('manuscript:addChapter', async (id, opts) => manuscript.addChapter(id, opts ?? {}))
-handle('manuscript:removeChapter', async (id, chapterId) => manuscript.removeChapter(id, chapterId))
+handle('manuscript:removeChapter', async (id, chapterId, opts) => manuscript.removeChapter(id, chapterId, opts ?? {}))
 handle('manuscript:patchChapter', async (id, chapterId, patch) =>
   manuscript.patchChapterMeta(id, chapterId, patch ?? {}),
 )
@@ -2513,7 +2580,7 @@ handle('novel:listBooks', async () => {
 handle('flow:novelSummary', async (id, extra) =>
   runAbortable((signal) => flow.generateNovelSummary(id, { extra, signal })))
 handle('flow:deleteShots', async (id, shotIds) => flow.deleteShots(id, shotIds))
-handle('flow:deleteChapters', async (id, chapterIds) => flow.deleteChapters(id, chapterIds))
+handle('flow:deleteChapters', async (id, chapterIds, opts) => flow.deleteChapters(id, chapterIds, opts ?? {}))
 /** 批量删角色卡：只摘卡片，磁盘上的立绘/视频/配音不动（可逆）。 */
 handle('flow:deleteCharacters', async (id, characterIds) => flow.deleteCharacters(id, characterIds))
 handle('flow:chapters', async (id) => {
@@ -3206,6 +3273,7 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   }
   const agentEmit = (id, o) => {
     const ev = { ...o, at: Date.now() }
+    showAgentSystemNotification(ev)
     // 发给两处：发起这一轮的那一屏（小说模式窗口，或者短剧主窗口），
     // 以及主窗口。主窗口收到后会按 who 过滤，不是自己那位就只更状态不画。
     //
@@ -3547,6 +3615,7 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   // 事件走同一条 IPC 通道，但带 who:'editor'，前端按人分栏显示。
   const emitEditor = (id, o) => {
     const ev = { ...o, who: 'editor', at: Date.now() }
+    showAgentSystemNotification(ev)
     try {
       win?.webContents.send('agent:event', ev)
     } catch {
@@ -4795,6 +4864,33 @@ async function biliResolve() {
 /** 许愿台自己那份的配置文件 / 数据目录（独立，不与 DSH 共用 sessions 库）。 */
 const BILI_OWN_CONFIG = path.join(BILI_DATA_DIR, 'billion-context.json')
 const BILI_OWN_SESSIONS = path.join(BILI_DATA_DIR, 'sessions')
+
+handle('billion:stats', async () => {
+  const hit = await biliResolve()
+  if (!hit.origin) return { conversationId: biliConvId(), overview: null, session: null }
+
+  const conversationId = biliConvId()
+  const [overview, session] = await Promise.all([
+    bili.overview(hit.origin),
+    bili.status(hit.origin, conversationId),
+  ])
+  const rawBlocks = session?.blocks
+  const folds = Array.isArray(rawBlocks)
+    ? rawBlocks.length
+    : Number(session?.foldCount ?? session?.folds ?? (Number.isFinite(Number(rawBlocks)) ? rawBlocks : 0)) || 0
+
+  return {
+    conversationId,
+    overview,
+    session: session ? {
+      contextTokens: Number(session.contextTokens ?? session.contextView?.contextTokens) || 0,
+      contextLimit: Number(session.contextLimit ?? session.contextWindow) || 0,
+      requests: Number(session.requests) || 0,
+      folds,
+      lastSeen: session.lastSeen || '',
+    } : null,
+  }
+})
 
 handle('billion:status', async () => {
   const hit = await biliResolve()

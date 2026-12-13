@@ -24,6 +24,7 @@ import * as tts from './tts.js'
 import * as novel from './novel.js'
 import * as manuscript from './manuscript.js'
 import { normalizeMode } from './modes.js'
+import { allocateChapterId, reserveChapterIds, assertChapterName } from './chapter-identity.js'
 import {
   emptyCard, pushFileVersion, pushDataVersion, currentOf, currentFile, selectVersion,
   normalizeShot, normalizeProject, normalizeChapter, normalizeCharacter,
@@ -2772,9 +2773,19 @@ export async function deleteCharacters(projectId, characterIds) {
  * 不是真正删掉几个 —— 勾了 3 个、其中 1 个早就不存在，界面会说删了 3 章。
  * 现在按实际命中的算。
  */
-export async function deleteChapters(projectId, chapterIds) {
-  const p = await readProject(projectId)
+export async function deleteChapters(projectId, chapterIds, { expectedNames } = {}) {
+  // readProject/writeProject 均同步，核名到写记录之间不 await，避免插入重命名动作。
+  const p = readProject(projectId)
   const ids = new Set(Array.isArray(chapterIds) ? chapterIds : [chapterIds])
+  if (!expectedNames || typeof expectedNames !== 'object' || Array.isArray(expectedNames)) {
+    throw new Error('删章缺少 expectedNames：先读取并核对所选章节的完整章名')
+  }
+  for (const id of ids) {
+    const ch = (p.chapters || []).find((c) => c.id === id)
+    if (!ch) throw new Error(`没有这一章：${id}`)
+    assertChapterName(ch, expectedNames[id])
+  }
+  reserveChapterIds(p)
   const goneChapters = (p.chapters ?? []).filter((c) => ids.has(c.id)).map((c) => c.id)
   const shotIds = (p.shots ?? []).filter((s) => ids.has(s.chapterId)).map((s) => s.id)
   if (!goneChapters.length && !shotIds.length) {
@@ -2784,10 +2795,10 @@ export async function deleteChapters(projectId, chapterIds) {
   p.chapters = (p.chapters ?? []).filter((c) => !ids.has(c.id))
   // 一章不剩就留一个空壳，免得界面没地方落脚
   if (!p.chapters.length) {
-    p.chapters = [normalizeChapter({ id: 'C01', name: p.title || '第 1 集' }, 0)]
+    p.chapters = [normalizeChapter({ id: allocateChapterId(p), name: p.title || '第 1 集' }, 0)]
     p.shots = []
   }
-  await writeProject(normalizeProject(p))
+  writeProject(normalizeProject(p))
   for (const id of shotIds) {
     try {
       await removeShotFiles(projectId, id)
@@ -6099,7 +6110,7 @@ export async function importSingleChapter({
  * 两边都写，是因为这个项目接下来可能在任一模式里继续 —— 写两份比留一个坑便宜。
  */
 export async function recognizeNovelInto({ projectId, chapters, title = '', replace = false, onProgress } = {}) {
-  const p = await readProject(projectId)
+  const p = readProject(projectId)
   const list = Array.isArray(chapters) ? chapters.filter((c) => c && String(c.text || '').trim()) : []
   if (!list.length) throw new Error('没有可识别的正文（一本书都没有章节内容）')
 
@@ -6141,20 +6152,16 @@ export async function recognizeNovelInto({ projectId, chapters, title = '', repl
   }
 
   const keep = replace ? [] : (p.chapters ?? [])
-  const baseNum = keep.reduce((m, c) => {
-    const n = Number(String(c.id || '').replace(/^C/, ''))
-    return Number.isFinite(n) ? Math.max(m, n) : m
-  }, 0)
-
+  reserveChapterIds(p)
   const added = []
   list.forEach((c, i) => {
-    const id = `C${String(baseNum + i + 1).padStart(2, '0')}`
+    const id = allocateChapterId(p)
     const text = String(c.text || '')
     const chars = text.replace(/\s/g, '').length
     const card = normalizeChapter(
       {
         id,
-        name: String(c.name || `第 ${baseNum + i + 1} 章`).trim(),
+        name: String(c.name || `第 ${keep.length + i + 1} 章`).trim(),
         summary: '',
         chars,
         duration: novel.estimateDuration(chars),
@@ -6179,6 +6186,9 @@ export async function recognizeNovelInto({ projectId, chapters, title = '', repl
     chars: p.chapters.reduce((n, c) => n + (Number(c.chars) || 0), 0),
   }
 
+  // 先登记新 ID/章名与高水位，再由 manuscript 按这份记录定位正文目录。
+  // 整段读→分配→登记保持同步，两个识别任务也不会分配到同一 ID。
+  writeProject(normalizeProject(p))
   onProgress?.({ phase: 'recognize-write', message: '正在把正文写进手稿…' })
   for (const c of added) {
     try {
@@ -6188,7 +6198,6 @@ export async function recognizeNovelInto({ projectId, chapters, title = '', repl
     }
   }
 
-  await writeProject(normalizeProject(p))
   return {
     projectId,
     chapters: added.map((c) => ({ id: c.id, name: c.name, chars: c.chars })),

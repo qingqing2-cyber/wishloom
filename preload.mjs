@@ -410,6 +410,7 @@ const api = {
 
   // billion-context 压缩代理（设置页「上下文压缩」标签页）
   billionStatus: () => call('billion:status'),
+  billionStats: () => call('billion:stats'),
   billionStart: () => call('billion:start'),
   billionOpenWeb: (origin) => call('billion:openWeb', origin),
   billionOpenConfig: () => call('billion:openConfig'),

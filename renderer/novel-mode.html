@@ -883,7 +883,7 @@
 
       <section class="settings-section wide" data-cat="writing">
         <h3>单章目标字数</h3>
-        <p class="hint">Agent 写正文时按这个控制篇幅。写不到一半或超出一倍，它会被要求重写。</p>
+        <p class="hint">Agent 和文本线生成正文都会检查最低字数；少于目标会退回重写，重试仍不达标就不保存。</p>
         <div class="set-line">
           <div class="sl-head"><b>每章</b><span class="sl-val" id="set-words-val">2200 字</span></div>
           <input id="set-words" class="slider" type="range" min="800" max="6000" step="100" />
@@ -1458,6 +1458,7 @@
           <span id="bili-acp-note" class="bili-acp-note"></span>
         </div>
         <pre id="bili-acp-out" class="bili-acp-out" hidden></pre>
+        <div id="bili-stats" class="bili-stats" aria-live="polite"></div>
 
         <div class="bili-bar">
           <div class="bili-tabs" id="bili-tabs">

@@ -75,6 +75,14 @@ function request(origin, path, { method = 'GET', body, timeoutMs = TIMEOUT_MS } 
   })
 }
 
+/** Bili 全局账本概览；接口不可用时返回 null，避免把缺失统计伪装成 0。 */
+export async function overview(origin) {
+  if (!origin) return null
+  const r = await request(origin, '/__bili/overview', { timeoutMs: STATUS_TIMEOUT_MS })
+  if (!r.ok || !r.data?.ok || !r.data.overview || typeof r.data.overview !== 'object') return null
+  return r.data.overview
+}
+
 /** 会话账目 + 可压缩区间。会话不存在时 bili 回 404，这里当成「还没有可压的东西」。 */
 export async function status(origin, conversationId) {
   if (!origin || !conversationId) return null

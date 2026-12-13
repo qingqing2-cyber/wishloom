@@ -12,6 +12,7 @@
  */
 
 import { normalizeMode } from './modes.js'
+import { allocateChapterId, reserveChapterIds } from './chapter-identity.js'
 
 /** 空卡。current=0 表示一版都没有。 */
 export function emptyCard() {
@@ -650,10 +651,12 @@ export function normalizeProject(p) {
 
   // 章节：没有就兜底一个默认章，老项目直接挂进去，别让界面空着。
   if (!Array.isArray(p.chapters)) p.chapters = []
-  p.chapters = p.chapters.map((c, i) => normalizeChapter(c, i))
+  reserveChapterIds(p)
+  p.chapters = p.chapters.map((c, i) => normalizeChapter({ ...c, id: c?.id || allocateChapterId(p) }, i))
   if (!p.chapters.length) {
-    p.chapters = [normalizeChapter({ id: 'C01', name: p.title || '第 1 集', summary: p.idea || '', duration: Number(p.duration) || 120 }, 0)]
+    p.chapters = [normalizeChapter({ id: allocateChapterId(p), name: p.title || '第 1 集', summary: p.idea || '', duration: Number(p.duration) || 120 }, 0)]
   }
+  reserveChapterIds(p)
   const ids = new Set(p.chapters.map((c) => c.id))
   // 没有 chapterId 的镜（老项目 / 模型漏填）归到第一章
   for (const s of p.shots) {

@@ -26,8 +26,9 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { projectPath, readProject, writeProject } from './store.js'
+import { projectPath, readProject, writeProject, loadConfig } from './store.js'
 import * as novelFs from './novel-fs.js'
+import { allocateChapterId, reserveChapterIds, chapterPosition, assertChapterName, CHAPTER_ORDER_NOTE } from './chapter-identity.js'
 
 /** 章节 id 只允许 C01 / C02 这种形状，防止拼路径时跑出项目目录。 */
 function safeChapterId(raw) {
@@ -97,6 +98,28 @@ export function chapterStats(text) {
     paragraphs: countParagraphs(s),
     dialogue: countDialogue(s),
   }
+}
+
+/** 当前全局小说设置中的单章目标，和提示词使用同一份配置与夹取范围。 */
+export function targetChapterChars(config = loadConfig()) {
+  const raw = Number(config?.writing?.wordsPerChapter)
+  const target = Number.isFinite(raw) && raw !== 0 ? raw : 2200
+  return Math.max(300, Math.min(20000, Math.floor(target)))
+}
+
+/** 模型正文的硬性下限检查；手工编辑/导入仍可保存短章。 */
+export function validateChapterLength(text, target = targetChapterChars()) {
+  const floor = Math.max(0, Math.floor(Number(target) || 0))
+  const chars = countChars(text)
+  return { chars, target: floor, missing: Math.max(0, floor - chars), ok: chars >= floor }
+}
+
+export function assertChapterLength(text, target = targetChapterChars()) {
+  const result = validateChapterLength(text, target)
+  if (!result.ok) {
+    throw new Error(`章节正文字数不足：当前 ${result.chars} 字，目标至少 ${result.target} 字，还差 ${result.missing} 字。系统已拒绝保存，请重写后再提交。`)
+  }
+  return result
 }
 
 /**
@@ -243,8 +266,7 @@ export function listManuscript(projectId) {
       /* 没写过就是没有 */
     }
     return {
-      id: c.id,
-      name: c.name,
+      ...chapterPosition(p.chapters, c.id),
       summary: c.summary || '',
       chars: Number(c.chars) || 0,
       // 派生，不读字段：字数就是唯一的真相，文件在不在只是补充信息。
@@ -257,7 +279,7 @@ export function listManuscript(projectId) {
   const total = chapters.reduce((n, c) => n + c.chars, 0)
   const written = chapters.filter((c) => c.chars > 0).length
   const volumes = [...new Set(chapters.map((c) => c.volume))].sort((a, b) => a - b)
-  return { chapters, total, written, count: chapters.length, volumes }
+  return { chapters, total, written, count: chapters.length, volumes, orderNote: CHAPTER_ORDER_NOTE }
 }
 
 /**
@@ -267,14 +289,10 @@ export function listManuscript(projectId) {
 export function addChapter(projectId, { name = '', afterId = '', volume = 0 } = {}) {
   const p = readProject(projectId)
   const list = Array.isArray(p.chapters) ? p.chapters : []
-  // 新 id 用「最大编号 + 1」，不按位置算 —— 中间插一章不该让后面全部重编号
-  let maxN = 0
-  for (const c of list) {
-    const m = /^C(\d+)$/.exec(String(c.id || ''))
-    if (m) maxN = Math.max(maxN, Number(m[1]))
-  }
-  const id = `C${String(maxN + 1).padStart(2, '0')}`
-  const after = afterId ? list.find((c) => c.id === afterId) : null
+  const at = afterId ? list.findIndex((c) => c.id === afterId) : -1
+  if (afterId && at < 0) throw new Error(`插入位置不存在：${afterId}，请重新列章节确认 after`)
+  const id = allocateChapterId(p)
+  const after = at >= 0 ? list[at] : null
   const ch = {
     id,
     name: String(name || '').trim() || `第 ${list.length + 1} 章`,
@@ -286,23 +304,25 @@ export function addChapter(projectId, { name = '', afterId = '', volume = 0 } = 
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   }
-  const at = afterId ? list.findIndex((c) => c.id === afterId) : -1
   if (at >= 0) list.splice(at + 1, 0, ch)
   else list.push(ch)
   p.chapters = list
   writeProject(projectId, p)
-  return ch
+  return { ...ch, ...chapterPosition(list, id) }
 }
 
 /** 删一章：连它那个文件夹（正文 + 章纲）一起删。删完至少留一章。 */
-export function removeChapter(projectId, chapterId) {
+export function removeChapter(projectId, chapterId, { expectedName } = {}) {
   const id = safeChapterId(chapterId)
   const p = readProject(projectId)
   const list = Array.isArray(p.chapters) ? p.chapters : []
   if (list.length <= 1) throw new Error('至少得留一章')
   const i = list.findIndex((c) => c.id === id)
   if (i < 0) throw new Error(`没有这一章：${id}`)
-  const { folder } = folderOf(projectId, id)
+  // 界面与 Agent 都必须传确认时读到的完整章名，避免确认期间改名后误删。
+  assertChapterName(list[i], expectedName)
+  reserveChapterIds(p)
+  const { folder } = folderOf(projectId, id, p)
   list.splice(i, 1)
   p.chapters = list
   writeProject(projectId, p)

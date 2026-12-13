@@ -1,6 +1,6 @@
 {
   "name": "manju-studio",
-  "version": "0.1.6",
+  "version": "1.0.7",
   "private": true,
   "description": "许愿台 - 从小说到短剧的一体化创作台",
   "author": "wishloom",
@@ -191,6 +191,10 @@
           "!unins*",
           "!*.ico"
         ]
+      },
+      {
+        "from": "build/icon.png",
+        "to": "tray-icon.png"
       }
     ]
   },

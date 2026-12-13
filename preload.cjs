@@ -213,7 +213,7 @@ const api = {
   novelSummary: (id, extra) => call('flow:novelSummary', id, extra),
   deleteShots: (id, shotIds) => call('flow:deleteShots', id, shotIds),
   deleteCharacters: (id, characterIds) => call('flow:deleteCharacters', id, characterIds),
-  deleteChapters: (id, chapterIds) => call('flow:deleteChapters', id, chapterIds),
+  deleteChapters: (id, chapterIds, opts) => call('flow:deleteChapters', id, chapterIds, opts),
   chapters: (id) => call('flow:chapters', id),
   patchChapter: (id, chapterId, patch) => call('flow:patchChapter', id, chapterId, patch),
   chapterText: (id, chapterId) => call('flow:chapterText', id, chapterId),
@@ -721,9 +721,9 @@ const api = {
    */
   manuscriptList: (projectId) => call('manuscript:list', projectId),
   manuscriptRead: (projectId, chapterId) => call('manuscript:read', projectId, chapterId),
-  manuscriptWrite: (projectId, chapterId, text) => call('manuscript:write', projectId, chapterId, text),
+  manuscriptWrite: (projectId, chapterId, text, opts) => call('manuscript:write', projectId, chapterId, text, opts),
   manuscriptAddChapter: (projectId, opts) => call('manuscript:addChapter', projectId, opts),
-  manuscriptRemoveChapter: (projectId, chapterId) => call('manuscript:removeChapter', projectId, chapterId),
+  manuscriptRemoveChapter: (projectId, chapterId, opts) => call('manuscript:removeChapter', projectId, chapterId, opts),
   manuscriptPatchChapter: (projectId, chapterId, patch) =>
     call('manuscript:patchChapter', projectId, chapterId, patch),
   manuscriptExport: (projectId) => call('manuscript:export', projectId),

@@ -17,6 +17,57 @@
 /** bili 自己的 Web UI 认这几个页签；写错会回落总览。 */
 const BILI_PAGES = ['overview', 'sessions', 'config', 'logs', 'updates', 'blog']
 
+const countFmt = new Intl.NumberFormat('en-US')
+function displayCount(value) {
+  const n = Number(value)
+  return value !== null && value !== undefined && Number.isFinite(n) ? countFmt.format(n) : '暂不可用'
+}
+
+/** 将 token-meter 与 Bili 两本账并列呈现；故障/缺数保留为「暂不可用」，绝不补 0。 */
+export function formatBillionStats({ tokenUsage = null, status = null, refreshedAt = 0 } = {}) {
+  const total = tokenUsage && Number.isFinite(Number(tokenUsage.total))
+    ? Number(tokenUsage.total)
+    : tokenUsage && Number.isFinite(Number(tokenUsage.prompt)) && Number.isFinite(Number(tokenUsage.completion))
+      ? Number(tokenUsage.prompt) + Number(tokenUsage.completion)
+      : null
+  const overview = status?.overview || null
+  const session = status?.session || null
+  const time = Number(refreshedAt) > 0 ? new Date(Number(refreshedAt)).toLocaleString('zh-CN', { hour12: false }) : '—'
+  const sessionName = status?.conversationId ? esc(status.conversationId) : '当前会话未登记'
+
+  return `<section class="bili-stats-card" aria-label="上下文与用量统计">
+    <div class="bili-stats-title"><div><b>统计概览</b><span>来源与口径分开显示</span></div><span class="bili-stats-time">刷新于 ${esc(time)}</span></div>
+    <div class="bili-stats-grid">
+      <article class="bili-stat"><span>累计模型用量</span><strong data-stat="usage-total">${displayCount(total)}</strong><small>输入 ${displayCount(tokenUsage?.prompt)} · 输出 ${displayCount(tokenUsage?.completion)} · ${displayCount(tokenUsage?.calls)} 次请求</small></article>
+      <article class="bili-stat"><span>Bili 全局历史折叠</span><strong data-stat="global-folds">${displayCount(overview?.foldsTotal)}</strong><small>${displayCount(overview?.sessions)} 个会话 · ${displayCount(overview?.requests)} 次请求</small></article>
+      <article class="bili-stat"><span>当前会话折叠</span><strong data-stat="session-folds">${displayCount(session?.folds)}</strong><small>${sessionName} · 上下文 ${displayCount(session?.contextTokens)} / ${displayCount(session?.contextLimit)}</small></article>
+    </div>
+    <p class="bili-stats-note">累计模型用量来自 token-meter；折叠次数来自 Bili 压缩账本。Bili 全局历史沿用已有记录，不区分早期测试与实际使用。</p>
+  </section>`
+}
+
+/** 并行读取两个独立账本；某一来源失败时只让该卡片显示不可用。 */
+export async function loadBillionStats(api) {
+  const [usageResult, statsResult] = await Promise.all([
+    Promise.resolve().then(() => api.capCall('token-meter', 'snapshot')).catch(() => null),
+    Promise.resolve().then(() => api.billionStats()).catch(() => null),
+  ])
+  return {
+    tokenUsage: usageResult?.ok === false ? null : (usageResult?.data || null),
+    status: statsResult?.ok === false ? null : (statsResult?.data || null),
+    refreshedAt: Date.now(),
+  }
+}
+
+/** 把最新两本账渲染进页面节点；与打开页面、手动刷新共用同一路径。 */
+export async function renderBillionStats(api, target) {
+  if (!target) return null
+  target.innerHTML = '<section class="bili-stats-card"><div class="bili-stats-title"><b>统计概览</b><span>正在读取账本…</span></div></section>'
+  const data = await loadBillionStats(api)
+  target.innerHTML = formatBillionStats(data)
+  return data
+}
+
 /**
  * @param {object} ctx
  * @param {object} ctx.api      window.manju（preload 暴露的桥接对象）
@@ -149,6 +200,12 @@ export function bindBillionCat(ctx) {
     `
   }
 
+  async function refreshStats() {
+    const box = $('#bili-stats')
+    if (!box) return null
+    return renderBillionStats(api, box)
+  }
+
   function bind() {
     if (bound) return
     bound = true
@@ -236,7 +293,10 @@ export function bindBillionCat(ctx) {
       const frame = $('#bili-frame')
       if (btn) btn.disabled = true
       try {
-        const r = await api.billionStatus().catch((err) => ({ ok: false, error: friendly(err) }))
+        const [r] = await Promise.all([
+          api.billionStatus().catch((err) => ({ ok: false, error: friendly(err) })),
+          refreshStats().catch(() => null),
+        ])
         // 强制重载：先把 src 抹掉，paint 的「同地址不重设」才不会挡住刷新
         frame?.removeAttribute('src')
         paint(r?.ok === false ? null : r?.data)
@@ -285,6 +345,7 @@ export function bindBillionCat(ctx) {
       const state = $('#bili-state')
       if (!frame || !state) return
       bind()
+      refreshStats().catch(() => {})
 
       state.hidden = false
       state.textContent = '正在连 billion-context…'
@@ -303,5 +364,6 @@ export function bindBillionCat(ctx) {
     },
     paint,
     fitHeight,
+    refreshStats,
   }
 }

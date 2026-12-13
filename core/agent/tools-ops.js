@@ -35,6 +35,7 @@ import {
 import { normalizeCharacter, normalizeProject } from '../cards.js'
 import { deleteCharacters, deleteChapters } from '../project-flow.js'
 import { exportManuscript, addChapter } from '../manuscript.js'
+import { assertChapterName, CHAPTER_ORDER_NOTE } from '../chapter-identity.js'
 import { listServices, startService, stopService, startAll, stopAll } from '../local-services.js'
 
 const ok = (summary, extra = {}) => ({ ok: true, summary, ...extra })
@@ -358,7 +359,7 @@ export const OPS_TOOLS = [
     name: 'new_chapter',
     kind: 'text',
     label: '加一章',
-    desc: '给项目加一章（短剧的一集 / 小说的一章）。after 填某一章之后插，不填就追加到最后。返回新的章 id。',
+    desc: '给项目加一章（短剧的一集 / 小说的一章）。after 填某一章之后插，不填就追加到最后。返回稳定 ID、实际位置和前后章节。' + CHAPTER_ORDER_NOTE,
     params: { name: '章名，不填自动编号', after: '插在哪一章之后（章 id），不填追加', volume: '第几卷，默认 0' },
     run: async (ctx, a) => {
       try {
@@ -367,7 +368,7 @@ export const OPS_TOOLS = [
           afterId: String(a?.after ?? '').trim(),
           volume: Number(a?.volume) || 0,
         })
-        return ok(`加了《${ch.name}》（${ch.id}）`, { chapterId: ch.id })
+        return ok(`加了《${ch.name}》（${ch.id}），实际第 ${ch.position} 位；前章 ${ch.previousId || '无'}，后章 ${ch.nextId || '无'}`, { chapterId: ch.id, chapter: ch, orderNote: CHAPTER_ORDER_NOTE })
       } catch (e) {
         return bad(`加不了：${e?.message || e}`)
       }
@@ -377,18 +378,22 @@ export const OPS_TOOLS = [
     name: 'delete_chapter',
     kind: 'write',
     label: '删一章',
-    desc: '删掉一章，**连带它下面的分镜与分镜产出的图/视频**。只剩一章时软件会拒（至少留一章）。删之前跟用户确认删的是哪一章。',
-    params: { chapter: '章 id 或章名', confirm: '必须写 true' },
+    desc: '删掉一章，连带其分镜与分镜产物；至少留一章。先 list_chapters/list_manuscript 读取当前完整章名，expectedName 必须与实际章名完全一致；ID 不是章序，排序疑问先核对位置。是否询问用户由当前审批模式决定。',
+    params: { chapter: '章 id 或完整章名', expectedName: '必填：最新列表中的完整章名，用于删除前核对', confirm: '必须写 true' },
     run: async (ctx, a) => {
-      if (a?.confirm !== true) return bad('要删章节必须传 confirm: true —— 会连带删掉这一章的分镜和素材，先跟用户确认。')
+      if (a?.confirm !== true) return bad('要删章节必须传 confirm: true；先读取当前章名并传 expectedName 核对。')
       const key = String(a?.chapter ?? '').trim()
       if (!key) return bad('要给 chapter')
       const p = await readProject(ctx.projectId)
-      const ch = (p.chapters ?? []).find((c) => c.id === key || c.name === key)
+      const exactId = (p.chapters ?? []).find((c) => c.id === key)
+      const matches = (p.chapters ?? []).filter((c) => c.name === key)
+      if (!exactId && matches.length > 1) return bad('章名重复，请列章节后使用明确的 chapter ID。')
+      const ch = exactId || matches[0]
       if (!ch) return bad(`没有这一章：${key}`)
       if ((p.chapters ?? []).length <= 1) return bad('只剩一章了，删完就没地方落脚 —— 先加一章再删。')
       try {
-        const r = await deleteChapters(ctx.projectId, [ch.id])
+        assertChapterName(ch, a?.expectedName)
+        const r = await deleteChapters(ctx.projectId, [ch.id], { expectedNames: { [ch.id]: a.expectedName } })
         return ok(`删了《${ch.name}》（连带 ${r.removedShots} 个分镜）`)
       } catch (e) {
         return bad(`删不了：${e?.message || e}`)

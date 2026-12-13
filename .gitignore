@@ -216,11 +216,13 @@ desktop.ini
 # ── 发布前补漏（2026-12-06）─────────────────────────────────────────
 # scripts/ 里三百多个是一次性开发脚本（探针 / 打补丁 / 截图 / 备份），多数写死了
 # 本机盘符（E:/AI短剧、D:/ComfyUI、C:/Users/Administrator），公开仓库不带出去。
-# 只放行被 README 与使用手册引用、且实测 0 处本机路径的 6 个。
+# 只放行发布/开发手册引用且无本机凭据的脚本；check 脚本是 CI 与 prepack:check 必需项。
 # 注意用 /scripts/* 而不是 /scripts/：目录整体排除后 git 不允许再放行里面的文件。
 /scripts/*
 !/scripts/make-icon.py
 !/scripts/pack-win.mjs
+!/scripts/check-syntax.mjs
+!/scripts/check-package.mjs
 !/scripts/smoke.mjs
 # snapshot.mjs 是「开软件前自动备份」的实现，snapshot.cmd 与 启动漫剧工坊.cmd
 # 都调它；实测 0 处本机路径（数据根走 core/data-root.js，备份落用户目录）。

@@ -4672,14 +4672,17 @@ async function deleteChaptersSelected() {
   if (!state.project) return
   const ids = [...state.sel].filter((id) => (state.project.chapters ?? []).some((c) => c.id === id))
   if (!ids.length) return toast('没有勾中章节', 'warn')
+  const projectId = state.project.id
+  const selected = ids.map((id) => state.project.chapters.find((c) => c.id === id))
+  const expectedNames = Object.fromEntries(selected.map((c) => [c.id, c.name]))
   if (!(await askConfirm({
     title: `删掉这 ${ids.length} 章？`,
-    desc: '章里的镜头和它们的图、视频、音频会一起删掉，恢复不了。',
+    desc: selected.map((c) => `${c.id}｜${c.name}`).join('\n') + '\n章里的镜头和它们的图、视频、音频会一起删掉，恢复不了。',
     okText: `删除 ${ids.length} 章`,
     danger: true,
   }))) return
   const r = await withProgress('delete', '删除章节', `正在删 ${ids.length} 章…`,
-    () => api.deleteChapters(state.project.id, ids))
+    () => api.deleteChapters(projectId, ids, { expectedNames }))
   if (!r.ok) return toast(r.error, 'error')
   state.sel.clear()
   if (ids.includes(state.chapterId)) state.chapterId = ''

@@ -28,6 +28,7 @@ import * as styleProfile from './style-profile.js'
 import { overlay } from './prompt-loader.js'
 import { extractJson } from './prompt.js'
 import { novelRoot, LAYOUT } from './novel-fs.js'
+import { generateChapterAtLeastTarget } from './chapter-length.js'
 
 /** 这一条线认的五个动作。键就是 IPC 的 action 名。 */
 export const ACTIONS = Object.freeze(['brief', 'draft', 'check', 'refine', 'refineFromReview'])
@@ -67,9 +68,23 @@ function llmFor(projectId, stage) {
 }
 
 function wordNumber() {
-  const cfg = store.loadConfig()
-  const n = Number(cfg?.writing?.wordsPerChapter) || 2200
-  return Math.max(300, Math.min(20000, n))
+  return manuscript.targetChapterChars()
+}
+
+function chapterLengthSpec(spec, target, feedback = '') {
+  const requirement = `【篇幅硬性要求】本章完整正文去空白后至少 ${target} 字；低于目标的模型稿会被系统退回，且不会保存。`
+  return {
+    ...spec,
+    user: [String(spec?.user || ''), requirement, feedback].filter(Boolean).join('\n\n'),
+  }
+}
+
+async function onceChapterAtLeastTarget(projectId, stage, spec, target) {
+  return generateChapterAtLeastTarget({
+    target,
+    countChars: manuscript.countChars,
+    generate: ({ feedback }) => once(projectId, stage, chapterLengthSpec(spec, target, feedback)),
+  })
 }
 
 /** 项目现状：书名、进度、章节清单、人物、文风、线索。 */
@@ -313,6 +328,7 @@ export async function draft(projectId, opts = {}) {
       '【项目现状】\n{{projectCtxText}}\n\n【本章】\n{{chapterInfo}}\n\n' +
       '【上一章结尾】\n{{previousEnding}}\n\n写第 {{chapterNo}} 章正文。',
   }
+  const target = wordNumber()
   const spec = lineSpec('novelFirstDraft', builtin, {
     projectCtxText: projectCtx(projectId),
     historyText: historyText(projectId, chapterId),
@@ -325,12 +341,11 @@ export async function draft(projectId, opts = {}) {
       blueprint.readBlueprints(projectId)?.byId?.[chapterId] || {},
     ),
     previousEnding: previousEnding(projectId, chapterId) || '（这是第一章）',
-    wordNumber: String(wordNumber()),
+    wordNumber: String(target),
     writingStyle: styleProfile.profileDigest(projectId) || '',
   })
-  const r = await once(projectId, STAGE_OF.draft, spec)
-  const text = r.text.trim()
-  if (!text) throw new Error('模型这次没返回内容，再点一次')
+  const r = await onceChapterAtLeastTarget(projectId, STAGE_OF.draft, spec, target)
+  const text = r.text
   const saved = manuscript.writeChapterText(projectId, chapterId, text)
   return {
     chapterId,
@@ -430,6 +445,7 @@ export async function refine(projectId, opts = {}) {
         '【本章】\n{{chapterInfo}}\n\n【正文】\n{{draftContent}}\n\n' +
         '【要改的地方】\n{{reviewReport}}\n\n{{userRefinePrompt}}',
     }
+    const target = wordNumber()
     const spec = lineSpec('novelRefineFromReview', builtin, {
       projectCtxText: projectCtx(projectId),
       historyText: historyText(projectId, chapterId),
@@ -438,10 +454,10 @@ export async function refine(projectId, opts = {}) {
       reviewReport: notes,
       draftContent: draftText,
       userRefinePrompt: trim(opts.extra || '', 2000),
+      wordNumber: String(target),
     })
-    const r = await once(projectId, STAGE_OF.refineFromReview, spec)
-    const text = r.text.trim()
-    if (!text) throw new Error('模型这次没返回内容，再点一次')
+    const r = await onceChapterAtLeastTarget(projectId, STAGE_OF.refineFromReview, spec, target)
+    const text = r.text
     const saved = manuscript.writeChapterText(projectId, chapterId, text)
     return { chapterId, text, stats: saved, before: draftText.length, mode: 'report', warning: r.warning }
   }
@@ -452,6 +468,7 @@ export async function refine(projectId, opts = {}) {
       '【本章】\n{{chapterInfo}}\n\n【正文】\n{{draftContent}}\n\n' +
       '【要改的地方】\n{{reviewNotes}}\n\n改完只输出完整正文。',
   }
+  const target = wordNumber()
   const spec = lineSpec('novelRefineChapter', builtin, {
     projectCtxText: projectCtx(projectId),
     historyText: historyText(projectId, chapterId),
@@ -461,12 +478,11 @@ export async function refine(projectId, opts = {}) {
     chapterInfo: chapterInfo(projectId, chapterId),
     reviewNotes: notes,
     globalGuidance: styleProfile.profileDigest(projectId) || '',
-    wordNumber: String(wordNumber()),
+    wordNumber: String(target),
     writingStyle: styleProfile.profileDigest(projectId) || '',
   })
-  const r = await once(projectId, STAGE_OF.refine, spec)
-  const text = r.text.trim()
-  if (!text) throw new Error('模型这次没返回内容，再点一次')
+  const r = await onceChapterAtLeastTarget(projectId, STAGE_OF.refine, spec, target)
+  const text = r.text
   const saved = manuscript.writeChapterText(projectId, chapterId, text)
   return { chapterId, text, stats: saved, before: draftText.length, mode: 'issues', warning: r.warning }
 }

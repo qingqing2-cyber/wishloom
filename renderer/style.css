@@ -6796,6 +6796,24 @@ select.mp-native {
 .bili-actions .btn[hidden] { display: none; }
 .bili-accent { color: var(--accent); font-weight: 600; }
 
+.bili-stats { margin: 0 0 12px; }
+.bili-stats-card {
+  padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: var(--bg-1); color: var(--fg-1);
+}
+.bili-stats-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.bili-stats-title > div { display: flex; align-items: baseline; gap: 8px; }
+.bili-stats-title b { font-size: 13px; }
+.bili-stats-title span, .bili-stats-time { color: var(--fg-3); font-size: 11px; }
+.bili-stats-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.bili-stat { min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-2); }
+.bili-stat > span, .bili-stat > strong, .bili-stat > small { display: block; }
+.bili-stat > span { color: var(--fg-2); font-size: 11px; }
+.bili-stat > strong { margin: 4px 0; font-size: 20px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.bili-stat > small { color: var(--fg-3); font-size: 10.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.bili-stats-note { margin: 8px 1px 0; color: var(--fg-3); font-size: 10.5px; line-height: 1.5; }
+@media (max-width: 760px) { .bili-stats-grid { grid-template-columns: 1fr; } }
+
 /* iframe 高度跟 DSH 那边一致：min(640px, 78vh) —— 矮屏也不会顶出可视区 */
 .bili-frame {
   display: block; width: 100%; height: min(640px, 78vh);

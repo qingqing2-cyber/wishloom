@@ -11,6 +11,7 @@
  */
 
 import { normalizeProject } from './cards.js'
+import { reserveChapterIds } from './chapter-identity.js'
 import { normalizeMode, DEFAULT_MODE } from './modes.js'
 import * as novelFs from './novel-fs.js'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, statSync, chmodSync, copyFileSync, cpSync, renameSync, unlinkSync, appendFileSync } from 'node:fs'
@@ -2844,14 +2845,18 @@ export function writeProject(idOrProject, maybeProject) {
   // 真正被盖掉的「更新那版」照样没了。必须在覆盖前把原文抓在手里。
   let onDiskText = ''
   try {
-    if (incomingUpdatedAt && existsSync(join(dir, 'project.json'))) {
+    if (existsSync(join(dir, 'project.json'))) {
       onDiskText = readFileSync(join(dir, 'project.json'), 'utf8')
-      const theirs = Date.parse(JSON.parse(onDiskText)?.updatedAt || '') || 0
-      if (theirs && theirs > incomingUpdatedAt) staleOverwrite = true
+      const onDisk = JSON.parse(onDiskText)
+      // 高水位只增不减，防异步调用方拿旧快照写回后把已用编号重新放出来。
+      reserveChapterIds(project, onDisk)
+      const theirs = Date.parse(onDisk?.updatedAt || '') || 0
+      if (incomingUpdatedAt && theirs && theirs > incomingUpdatedAt) staleOverwrite = true
     }
   } catch {
     /* 盘上那份读不出来（写坏/权限）就不比了，照常写 */
   }
+  reserveChapterIds(project)
   project.updatedAt = new Date().toISOString()
   const f = join(dir, 'project.json')
   const text = JSON.stringify(project, null, 2)
