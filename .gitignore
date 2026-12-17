@@ -224,8 +224,8 @@ desktop.ini
 !/scripts/check-syntax.mjs
 !/scripts/check-package.mjs
 !/scripts/smoke.mjs
-# snapshot.mjs 是「开软件前自动备份」的实现，snapshot.cmd 与 启动漫剧工坊.cmd
-# 都调它；实测 0 处本机路径（数据根走 core/data-root.js，备份落用户目录）。
+# snapshot.mjs 仅由 snapshot.cmd 显式手动调用；启动器不再自动创建整库快照。
+# 与「关于」页共用 core/storage-manager.js，遵循已配置的备份路径。
 !/scripts/snapshot.mjs
 !/scripts/verify-single-chapter.mjs
 !/scripts/verify-chapter-digest.mjs

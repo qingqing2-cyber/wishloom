@@ -19,7 +19,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import { existsSync as fsSyncExists } from 'node:fs'
-import { app, dialog, shell, nativeTheme, BrowserWindow } from 'electron'
+import { app, dialog, shell, nativeTheme, BrowserWindow, net } from 'electron'
 
 import * as store from './store.js'
 import * as memory from './memory.js'

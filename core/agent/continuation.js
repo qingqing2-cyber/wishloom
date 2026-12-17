@@ -143,6 +143,17 @@ function normalizeOptions(raw) {
   return out
 }
 
+const NO_TOOL_INTERFACE_CLAIM = /(?:没有|未提供|未开放|未接入|缺少|无)\s*(?:(?:提供|实际|真正|任何)\s*)*(?:(?:可调用|可以调用|能调用|可用)(?:的)?\s*工具(?:接口|通道)?|工具(?:接口|通道))/i
+const CANNOT_WRITE_CLAIM = /(?:无法|不能够|不能|没法)\s*(?:(?:直接|实际|执行|完成|进行|开展)\s*)*(?:写入|保存|覆盖|机检|体检|进度登记)|(?:未|尚未|没有)\s*(?:(?:实际|真正)\s*)?(?:执行|调用|写入|保存|改稿|修改|取回|读取|核验|核对|进度登记)/i
+
+/** 只纠正与实时工具表矛盾的「没有工具接口/通道、实际没执行」声明，最多重试一次。 */
+export function unavailableWriteClaimDisposition(text, writeToolAvailable, retryCount = 0) {
+  if (writeToolAvailable !== true) return 'none'
+  const raw = String(text || '')
+  if (!NO_TOOL_INTERFACE_CLAIM.test(raw) || !CANNOT_WRITE_CLAIM.test(raw)) return 'none'
+  return Number(retryCount) > 0 ? 'stop' : 'retry'
+}
+
 /**
  * 解析模型动作。比旧 parseAction 多三件事：
  *   ① 保留 progress 字段（字符串或对象都行）

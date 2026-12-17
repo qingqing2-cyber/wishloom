@@ -27,6 +27,8 @@ import { mountCapSide } from './cap-side.js'
 import { installSubagents } from './subagent-ui.js'
 import { renderSkillPanes } from './skill-panes.js'
 import { initModelPicker, mountModelPickers, syncModelPickers, openModelManager, pickedOf } from './model-picker.js'
+import { bindAboutStorage } from './about-storage.js'
+import { agentImagePayload, createAgentImageComposer, releaseAgentImages, renderAgentImages } from './agent-image-input.js'
 
 /** 分组标记的显示名：★ 是「本地」组，'#' 是认不出首字母的杂项。 */
 const groupLabel = (init) => (init === '★' ? '本机' : init === '#' ? '其他' : init)
@@ -2078,7 +2080,7 @@ function queueRender() {
       }, 0)
       continue
     }
-    row.appendChild(el('span', null, q.text))
+    row.appendChild(el('span', null, `${q.text}${q.images?.length ? ` · 📷 ${q.images.length} 张` : ''}`))
     const acts = el('div', 'queue-acts')
     const now = el('button', 'queue-act', '立即发送')
     now.title = '打断当前这一轮，马上发这条'
@@ -2098,6 +2100,7 @@ function queueRender() {
       e.stopPropagation()
       const at = AGENT_QUEUE.indexOf(q)
       if (at >= 0) AGENT_QUEUE.splice(at, 1)
+      releaseAgentImages(q.images)
       queueRender()
     }
     acts.append(now, edit, del)
@@ -2132,15 +2135,16 @@ function agentBusyOf(r) {
  * 用户气泡是不是已经在屏幕上了。
  * abort / refreshAfterRun 重画可能把乐观气泡擦掉，发之前补一次，避免重复。
  */
-function userEchoExists(text) {
+function userEchoExists(text, images = []) {
   const box = $('#messages')
   if (!box) return false
   const last = [...box.querySelectorAll('.bubble.user')].pop()
-  return Boolean(last && last.textContent.trim() === String(text || '').trim())
+  const count = Array.isArray(images) ? images.length : 0
+  return Boolean(last && last.textContent.trim() === String(text || '').trim() && last.querySelectorAll('.bubble-images img').length >= count)
 }
 
-function ensureUserEcho(text) {
-  if (!userEchoExists(text)) appendMessage('user', text)
+function ensureUserEcho(text, images = []) {
+  if (!userEchoExists(text, images)) appendMessage('user', text, '', null, images)
 }
 
 /**
@@ -2155,7 +2159,7 @@ async function queueSendNow(q) {
   q.editing = false
   delete q.draft
   q.sending = true
-  appendMessage('user', q.text)
+  appendMessage('user', q.text, '', null, q.images || [])
   queueRender()
   let busy = agentBusy
   if (!busy) {
@@ -2186,8 +2190,9 @@ async function queueSendNow(q) {
     for (let i = 0; i < 80 && queuePumping; i += 1) await new Promise((r) => setTimeout(r, 100))
   }
   // abort / 重画可能把刚才那条乐观气泡擦掉；发之前补一次。
-  ensureUserEcho(q.text)
-  const ok = await sendNow(q.text, false)
+  ensureUserEcho(q.text, q.images || [])
+  const ok = await sendNow(q.text, false, q.images || [])
+  if (ok) releaseAgentImages(q.images)
   if (!ok) {
     q.sending = false
     const first = AGENT_QUEUE.findIndex((x) => x.who === q.who)
@@ -2197,10 +2202,10 @@ async function queueSendNow(q) {
 }
 
 /** 排一条。Agent 忙的时候调用；不忙就直接发，不走这儿。 */
-function queuePush(text) {
+function queuePush(text, images = []) {
   const t = String(text || '').trim()
-  if (!t) return
-  AGENT_QUEUE.push({ who: state.who, text: t })
+  if (!t && !images.length) return
+  AGENT_QUEUE.push({ who: state.who, text: t, images })
   queueRender()
 }
 
@@ -2227,7 +2232,8 @@ async function queuePump() {
       if (!item) break
       item.sending = true
       queueRender()
-      const ok = await sendNow(item.text)
+      const ok = await sendNow(item.text, true, item.images || [])
+      if (ok) releaseAgentImages(item.images)
       if (!ok) {
         // 发失败就放回原位，别悄悄吞掉用户的话
         item.sending = false
@@ -2501,7 +2507,7 @@ function renderMessages() {
     if (it.group && it.items.length >= 2) box.appendChild(groupCard(it))
     else if (it.group) box.appendChild(stepCard(it.items[0]))
     else if (it.role === 'compact') box.appendChild(compactCard(it))
-    else if (it.role === 'user') box.appendChild(bubble('user', it.text || ''))
+    else if (it.role === 'user') box.appendChild(bubble('user', it.text || '', '', null, false, it.images || []))
     else
       box.appendChild(
         // 后面已经有人说过话 → 这条回复的选项早就选过了，画成禁用态
@@ -2790,7 +2796,7 @@ function optionsUsed(messages, index) {
   return false
 }
 
-function bubble(role, text, thought, options, used = false) {
+function bubble(role, text, thought, options, used = false, images = []) {
   const b = el('div', `bubble ${role}`)
   const body = el('div', 'bubble-text')
   // 助手说的是 Markdown（**重点**、- 并列、### 小标题），排一下才读得下去；
@@ -2799,6 +2805,8 @@ function bubble(role, text, thought, options, used = false) {
   if (role === 'assistant') body.appendChild(renderRich(shown))
   else body.textContent = shown
   b.appendChild(body)
+  const imageStrip = renderAgentImages(images, api.mediaUrl)
+  if (imageStrip) b.appendChild(imageStrip)
   const t = role === 'assistant' ? sanitizeAssistantText(thought).trim() : String(thought || '').trim()
   if (role === 'assistant' && t && t !== shown.trim()) {
     const line = el('div', 'bubble-thought')
@@ -2843,11 +2851,11 @@ async function pickOption(o, bubbleNode) {
   if (queueOf().length) void queuePump()
 }
 
-function appendMessage(role, text, thought, options) {
+function appendMessage(role, text, thought, options, images = []) {
   const box = $('#messages')
   const w = box.querySelector('.welcome')
   if (w) w.remove()
-  box.appendChild(bubble(role, text, thought, options))
+  box.appendChild(bubble(role, text, thought, options, false, images))
   box.scrollTop = box.scrollHeight
 }
 
@@ -2896,6 +2904,7 @@ async function loadAgentTools() {
 
 /** Agent 每一步都从主进程推回来：界面上当场多一张卡，状态栏跟着走。 */
 let agentUnsub = null
+let agentImageComposer = null
 function bindAgentEvents() {
   if (agentUnsub || !api.onAgentEvent) return
   agentUnsub = api.onAgentEvent(async (e) => {
@@ -2912,8 +2921,9 @@ function bindAgentEvents() {
     if (e.type === 'thinking') {
       // 模型是非流式调用，没有思考正文可显示；这里只报「在想第几步」，
       // 选完工具后那次返回的 thought 会挂在工具卡里（现成能力）。
-      setAgentStatus(thinkLabel(e), true)
-      pushTrace({ key: 'think-live', state: 'doing', kind: 'think', text: thinkLabel(e) })
+      const label = e.routeRetry ? String(e.text || '正在切换路由组候选') : thinkLabel(e)
+      setAgentStatus(label, true)
+      pushTrace({ key: 'think-live', state: 'doing', kind: 'think', text: label })
       repaintTrace(box)
       return
     }
@@ -10549,6 +10559,44 @@ function modalBody(tab, p, shot) {
     }
     const v = curVer(shot.video)
     if (v?.srt) box.appendChild(field('字幕文件', 'f-srt', v.srt, 'text', true))
+
+    const lastFrameRel = String(shot.lastFrame || '').trim()
+    box.appendChild(el('h5', 'lines-seg-h', 'Tela H3 FL2VA 收尾帧'))
+    box.appendChild(el('p', 'hint', '选择后会复制进当前项目；启用「Tela · H3 视频 · 首尾帧（FL2VA）」时，镜头图作为首帧、此图作为收尾帧。'))
+    if (lastFrameRel) {
+      const lastFrame = el('img', 'modal-thumb')
+      lastFrame.src = api.mediaUrl(absOf(lastFrameRel))
+      lastFrame.alt = 'FL2VA 收尾帧'
+      box.appendChild(lastFrame)
+      box.appendChild(el('div', 'meta-line', `已设置：${lastFrameRel}`))
+    } else {
+      box.appendChild(el('p', 'muted', '尚未设置收尾帧'))
+    }
+    const frameActions = el('div', 'lines-seg-acts')
+    const pickLast = el('button', 'mini', lastFrameRel ? '更换收尾帧' : '选择收尾帧')
+    pickLast.onclick = async () => {
+      const picked = await api.pickImage().catch((e) => ({ ok: false, error: e.message }))
+      if (!picked?.ok) return toast(picked?.error || '选择图片失败', 'error')
+      if (picked.data?.canceled || !picked.data?.filePath) return
+      const saved = await api.setShotLastFrame(state.project.id, shot.id, picked.data.filePath).catch((e) => ({ ok: false, error: e.message }))
+      if (!saved?.ok) return toast(saved?.error || '保存收尾帧失败', 'error')
+      await refreshProject()
+      openCardModal('video', shot.id)
+      toast('收尾帧已复制到项目')
+    }
+    frameActions.appendChild(pickLast)
+    if (lastFrameRel) {
+      const clearLast = el('button', 'mini', '清除收尾帧')
+      clearLast.onclick = async () => {
+        const saved = await api.setShotLastFrame(state.project.id, shot.id, '').catch((e) => ({ ok: false, error: e.message }))
+        if (!saved?.ok) return toast(saved?.error || '清除收尾帧失败', 'error')
+        await refreshProject()
+        openCardModal('video', shot.id)
+        toast('已清除收尾帧')
+      }
+      frameActions.appendChild(clearLast)
+    }
+    box.appendChild(frameActions)
     return box
   }
 
@@ -12396,6 +12444,13 @@ $('#modal-provider').onclick = (e) => { if (e.target && e.target.id === 'modal-p
       }
     }
   }
+  agentImageComposer ||= createAgentImageComposer({
+    input: $('#input'),
+    button: $('#agent-image-pick'),
+    fileInput: $('#agent-image-files'),
+    preview: $('#agent-image-preview'),
+    onError: (message) => toast(message, 'warn'),
+  })
   $('#input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() }
   })
@@ -12667,7 +12722,7 @@ $('#modal-provider').onclick = (e) => { if (e.target && e.target.id === 'modal-p
       const r = await api.getPaths().catch(() => null)
       const d = r?.ok ? r.data : null
       pre.textContent = d
-        ? `数据目录：${d.dataRoot}\n项目目录：${d.projectsRoot}\n配置文件：${d.configFile}`
+        ? `数据目录：${d.dataRoot}\n项目目录：${d.projectsRoot}\n配置文件：${d.configFile}\n备份目录：${d.backupDir || '—'}`
         : '读不到路径'
       pre.hidden = false
     }
@@ -12717,15 +12772,19 @@ $('#modal-provider').onclick = (e) => { if (e.target && e.target.id === 'modal-p
 
 async function send() {
   const input = $('#input')
-  const text = input.value.trim()
-  if (!text) return
+  const images = agentImageComposer?.take() || []
+  const typed = input.value.trim()
+  if (!typed && !images.length) return
+  const text = typed || '请查看我附上的图片，并根据图片内容回应。'
   input.value = ''
-  // Agent 正忙：这句话排进队列，等这一轮跑完自动发出去（不打断它）
+  // Agent 正忙：文字和图片一起排队，等这一轮跑完自动发出去（不打断它）
   if (agentBusy) {
-    queuePush(text)
+    queuePush(text, images)
     return
   }
-  await sendNow(text)
+  const sent = await sendNow(text, true, images)
+  if (sent) releaseAgentImages(images)
+  else agentImageComposer?.restore(images)
 }
 
 /**
@@ -12734,10 +12793,10 @@ async function send() {
  * 拆出来的原因：排队消息要能复用它（queuePump），而且返回 true/false
  * 让队列知道这条发出去了没有 —— 发失败了就留在队列里，不能悄悄吞掉。
  */
-async function sendNow(text, echo = true) {
+async function sendNow(text, echo = true, images = []) {
   // 队列里发出来的话也要有用户气泡；直接 submit 的那条已经在外面画过了，
   // 传 echo=false 避免出现两条一模一样的消息。
-  if (echo) appendMessage('user', text)
+  if (echo) appendMessage('user', text, '', null, images)
   // 新一句话就是新的一步活：上一段已经做完的清单先收走，
   // 别让旧任务的 ☑ 一直挂在侧栏上。
   if (state.project?.id) {
@@ -12750,7 +12809,7 @@ async function sendNow(text, echo = true) {
 
   // 总梗概刚出来、章节卡还没出：这时候说话就是在对梗概提意见，直接改梗概。
   const cur = state.project
-  if (cur && cur.novelSummary && !(cur.chapters || []).some((c) => chapterHasText(c))) {
+  if (!images.length && cur && cur.novelSummary && !(cur.chapters || []).some((c) => chapterHasText(c))) {
     await runNovelSummary(text)
     // 这条也走完了，排着的接着发（不然排队的话会卡在「改梗概」这一步后面不动）
     if (queueOf().length) void queuePump()
@@ -12781,7 +12840,7 @@ async function sendNow(text, echo = true) {
   // 不在 try 里直接 return：那样 finally 后面的刷新和重画就整段跳过了
   let sent = true
   try {
-    const r = await a.send(state.project.id, text)
+    const r = await a.send(state.project.id, text, agentImagePayload(images))
     if (!r.ok) {
       toast(r.error, 'error')
       sent = false
@@ -13406,6 +13465,12 @@ function bindSettingsAdvanced() {
   }
 
   // ---- 关于页
+  bindAboutStorage({
+    api,
+    toast,
+    confirmPath: ({ title, body, okText }) => askConfirm({ title, desc: body, okText }),
+    onPathsUpdated: (paths) => { state.paths = paths },
+  })
   const aboutCopy = $('#btn-about-copy')
   if (aboutCopy) {
     aboutCopy.onclick = async () => {
@@ -13788,6 +13853,8 @@ function bindSettings() {
 
   // 本地服务总控：全部启停 + 刷新 + 「启动时自动关闭」开关
   $('#btn-local-refresh').onclick = () => renderLocalServices()
+  const restoreLocalCardsBtn = $('#btn-local-restore-hidden')
+  if (restoreLocalCardsBtn) restoreLocalCardsBtn.onclick = () => restoreLocalServiceCards()
   $('#btn-local-stop-all').onclick = async () => {
     const btn = $('#btn-local-stop-all')
     btn.disabled = true
@@ -17807,9 +17874,54 @@ function osThreadsLabel() {
  * 状态一律来自后端按端口真探（不是读缓存），所以这个面板实际上是一张
  * 「netstat 的翻译」——看到的绿点就是那个端口真的有人监听。
  */
+function hiddenLocalServiceCardIds() {
+  const ids = state.config?.ui?.hiddenLocalServiceCards
+  return new Set(Array.isArray(ids) ? ids.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()) : [])
+}
+
+async function removeLocalServiceCard(id, label) {
+  const hidden = hiddenLocalServiceCardIds()
+  if (hidden.has(id)) return
+  const ok = await askConfirm({
+    title: `移除「${label || id}」卡片？`,
+    desc: '只从本地服务面板隐藏这张卡片。服务配置、模型文件和路径都保留；可用“恢复已移除卡片”找回。',
+    okText: '移除卡片',
+  })
+  if (!ok) return
+  hidden.add(id)
+  const saved = await patchCfg({ ui: { hiddenLocalServiceCards: [...hidden] } }, '本地服务卡片')
+  if (!saved) return
+  toast(`已移除「${label || id}」卡片`, 'info')
+  await refreshPathPanels()
+}
+
+async function restoreLocalServiceCards() {
+  const hidden = hiddenLocalServiceCardIds()
+  if (!hidden.size) return
+  const ok = await askConfirm({
+    title: '恢复已移除的本地服务卡片？',
+    desc: `会恢复 ${hidden.size} 张卡片。不会启动服务，也不会更改路径或模型文件。`,
+    okText: '全部恢复',
+  })
+  if (!ok) return
+  const saved = await patchCfg({ ui: { hiddenLocalServiceCards: [] } }, '本地服务卡片')
+  if (!saved) return
+  toast(`已恢复 ${hidden.size} 张卡片`, 'info')
+  await refreshPathPanels()
+}
+
+function syncLocalServiceRestoreButton() {
+  const button = $('#btn-local-restore-hidden')
+  if (!button) return
+  const count = hiddenLocalServiceCardIds().size
+  button.hidden = count === 0
+  button.textContent = count ? `恢复已移除卡片（${count}）` : '恢复已移除卡片'
+}
+
 async function renderLocalServices() {
   const list = $('#local-services-list')
   if (!list) return
+  syncLocalServiceRestoreButton()
   let r
   try { r = await api.localServices() } catch (e) { r = { ok: false, error: friendly(e) } }
   if (!r.ok) {
@@ -17820,13 +17932,18 @@ async function renderLocalServices() {
     return
   }
   const services = r.data || []
-  // 存一份给「启动」按钮做互斥检查用（不用每次都再问后端）
+  // 保存完整服务清单，隐藏卡片不影响互斥、状态监控和「全部关闭」。
   state.localServices = services
+  syncLocalServiceRestoreButton()
   list.innerHTML = ''
-  let deploying = 0
-  for (const s of services) {
-    list.appendChild(localServiceCard(s))
-    if (s.deploying) deploying += 1
+  const hidden = hiddenLocalServiceCardIds()
+  const visibleServices = services.filter((s) => !hidden.has(s.id))
+  const deploying = services.filter((s) => s.deploying).length
+  for (const s of visibleServices) list.appendChild(localServiceCard(s))
+  if (!visibleServices.length) {
+    list.appendChild(el('div', 'ls-empty', services.length
+      ? '所有服务卡片都已移除，可点上方“恢复已移除卡片”找回。'
+      : '没有可显示的本地服务卡片。'))
   }
   if (deploying) pollDeploy()
 
@@ -17885,6 +18002,15 @@ function addModelRow(box) {
   box.appendChild(row)
 }
 
+function localCardDeleteButton(id, label) {
+  const button = el('button', 'btn ghost ls-mini ls-card-delete', '×')
+  button.type = 'button'
+  button.title = `移除「${label || id}」卡片`
+  button.setAttribute('aria-label', button.title)
+  button.onclick = () => removeLocalServiceCard(id, label)
+  return button
+}
+
 function localServiceCard(s) {
   const card = el('div', 'ls-card' + (s.online ? ' on' : '') + (s.custom ? ' custom' : ''))
   card.dataset.id = s.id
@@ -17937,6 +18063,7 @@ function localServiceCard(s) {
     acts.appendChild(start)
     acts.appendChild(stop)
   }
+  acts.appendChild(localCardDeleteButton(s.id, s.label))
   head.appendChild(acts)
   card.appendChild(head)
 
@@ -17954,17 +18081,6 @@ function localServiceCard(s) {
   add.title = '给它再加一条模型路径（例如多一套 LoRA / 多一个音色库）'
   add.onclick = () => openModelForm(card, s)
   foot.appendChild(add)
-  if (s.custom) {
-    const del = el('button', 'btn ghost ls-mini', '删除这个服务')
-    del.type = 'button'
-    del.onclick = async () => {
-      const rr = await api.localServiceRemove(s.id)
-      if (!rr.ok) return toast(rr.error, 'error')
-      toast(`已删掉「${s.label}」`, 'info')
-      await refreshPathPanels()
-    }
-    foot.appendChild(del)
-  }
   card.appendChild(foot)
 
   if (s.detail) card.title = s.detail
@@ -18157,6 +18273,7 @@ function localExtraCard(item) {
   const head = el('div', 'ls-card-head')
   head.appendChild(el('span', 'ls-name', item.label || item.id))
   head.appendChild(el('span', 'ls-port', '不占端口'))
+  head.appendChild(localCardDeleteButton(item.id, item.label || item.id))
   card.appendChild(head)
   if (item.hint) card.appendChild(el('div', 'ls-what', item.hint))
   const chips = pathChips({ id: item.id, label: item.label || item.id, paths: item.slots || [] })
@@ -18171,11 +18288,16 @@ async function renderLocalExtraPaths() {
   try { r = await api.localPathsExtras() } catch { r = null }
   box.innerHTML = ''
   const items = r?.ok ? r.data || [] : []
-  if (!items.length) {
-    box.appendChild(el('div', 'ls-empty', r?.ok ? '没有额外要配的路径。' : `读不到额外路径：${r?.error || '未知错误'}`))
+  const hidden = hiddenLocalServiceCardIds()
+  const visibleItems = items.filter((it) => !hidden.has(it.id))
+  if (!visibleItems.length) {
+    const allHidden = items.length > 0
+    box.appendChild(el('div', 'ls-empty', r?.ok
+      ? (allHidden ? '这些路径卡片都已移除，可点上方“恢复已移除卡片”找回。' : '没有额外要配的路径。')
+      : `读不到额外路径：${r?.error || '未知错误'}`))
     return
   }
-  for (const it of items) box.appendChild(localExtraCard(it))
+  for (const it of visibleItems) box.appendChild(localExtraCard(it))
 }
 
 /** 路径改完要同时刷两处：服务卡片 + 额外路径卡片。 */
@@ -19825,6 +19947,8 @@ function paintPresetBlock(box, items, byRunner, emptyText) {
     const loopLabel =
       p.flavor === 'maintain'
         ? '维护'
+        : p.flavor === 'tomato-publish'
+          ? '番茄发布'
         : sc === 'any'
           ? '通用'
           : p.runner === 'editor'
@@ -20021,6 +20145,7 @@ function renderAboutCat() {
     set('#about-dataroot', d.dataRoot)
     set('#about-projroot', d.projectsRoot)
     set('#about-cfgfile', d.configFile)
+    set('#about-backupdir', d.backupDir)
     // 2026-12-05：版本号原来写死在 HTML 里（0.1.0），改了 package.json 这里不跟着变。
     // 主进程 config:paths 带了 app.getVersion()，直接用它。
     set('#about-ver', d.version ? `v${d.version}` : '—')
@@ -20497,6 +20622,7 @@ function providerSelect(selSel, dotsSel, providers, active, onPick) {
 /** 本地通道（不需要 key）的 kind，别处也要用同一份判断。 */
 const LOCAL_KINDS = [
   'comfyui', 'comfyui-video', 'framepack',   // 视频/生图本地服务
+  'tela-h3-image', 'tela-h3-ref2va', 'tela-h3-fl2va', // Tela 本地 MiniMax H3
   'edge', 'gpt-sovits',                       // 本地配音
   'doubao-desktop', 'doubao-desktop-image',   // 豆包桌面版（两个不同的 kind）
   'doubao-canvas-image',                      // 豆包工作区画布（纯 HTTP）
@@ -20729,8 +20855,8 @@ function providerNote(noteSel, p) {
 
 /** 本地模型 / 账号型免费通道不填 Key —— 整行藏掉，别留一个填不进去的框。 */
 const LOCAL_NO_KEY_KINDS = {
-  image: ['comfyui', 'doubao-desktop-image', 'doubao-canvas-image', 'kling-image', 'dreamina-image', 'loomy-image', 'magpie-image'],
-  video: ['comfyui-video', 'comfyui-video-cloud', 'doubao-desktop', 'kling-video', 'framepack', 'magpie-video'],
+  image: ['comfyui', 'tela-h3-image', 'doubao-desktop-image', 'doubao-canvas-image', 'kling-image', 'dreamina-image', 'loomy-image', 'magpie-image'],
+  video: ['comfyui-video', 'comfyui-video-cloud', 'tela-h3-ref2va', 'tela-h3-fl2va', 'doubao-desktop', 'kling-video', 'framepack', 'magpie-video'],
   tts: ['edge', 'gpt-sovits', 'local-tts', 'moss-voicegen', 'voxcpm2'],
 }
 

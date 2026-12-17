@@ -20,11 +20,6 @@ if not exist "%MANJU_EXE%" (
   exit /b 1
 )
 
-if exist "%~dp0snapshot.cmd" (
-  start "" /b cmd /c ""%~dp0snapshot.cmd""
-) else if exist "%~dp0scripts\snapshot.mjs" (
-  start "" /b "%MANJU_EXE%" --run-as-node "scripts\snapshot.mjs"
-)
-
+rem 整库快照不再随启动自动执行；请在「关于」页手动备份。
 start "" "%MANJU_EXE%" .
 exit /b 0

@@ -91,6 +91,13 @@ const BASE_SERVICES = [
     wait: (ms) => waitFramepackOnline(ms),
     startHint: '约 2-4 分钟（要加载大模型）',
   },
+  {
+    id: 'tela',
+    label: 'Tela（MiniMax H3）',
+    port: 0,
+    what: '本地 H3 图片 / Ref2VA / FL2VA 引擎，按需由生成任务调用，无需常驻启动。',
+    status: async () => ({ online: false, detail: 'Tela 是按需运行的 CLI 引擎，不提供常驻端口。' }),
+  },
 ]
 
 /**

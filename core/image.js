@@ -15,6 +15,7 @@ import { loadConfig } from './store.js'
 import { comfyCache, markComfyProbe } from './comfyui.js'
 import { comyflashImage } from './comyflash.js'
 import { generateH3Image, testH3Image } from './h3image.js'
+import { generateTelaImage, testTelaImage, telaImageReady } from './tela-h3.js'
 import { loomyImage, loomyImageModels } from './account-media.js'
 import { magpieImage, magpieImageFromGroup } from './magpie.js'
 import * as doubaoAcct from './doubao-accounts.js'
@@ -38,22 +39,23 @@ export function listImageProviders() {
     // 它的真实状态来自 comfyui.js 里缓存的探测结果（启动 / 停止 / 测试时刷新）。
     // 注意：只有 comfyui 这一家看探测结果，别把别的通道也一起放行。
     const isComfy = p.kind === 'comfyui'
+    const isTela = p.kind === 'tela-h3-image'
     // 不需要 key 的三类：
     //   comfyui              本地服务，看探测结果
     //   comfyui-cloud        云端 T4，看 tunnels + 探测缓存（cloudt4.js）
     //   doubao-desktop-image 本机豆包
     //   loomy-image          账号型免费额度（Our Free Model 的登录态）
-    const noKey = ['doubao-desktop-image', 'doubao-canvas-image', 'kling-image', 'dreamina-image', 'qwen-desktop-image', 'loomy-image', 'magpie-image', 'comyflash-image', 'h3-ncnn-image'].includes(p.kind)
+    const noKey = ['doubao-desktop-image', 'doubao-canvas-image', 'kling-image', 'dreamina-image', 'qwen-desktop-image', 'loomy-image', 'magpie-image', 'comyflash-image', 'h3-ncnn-image', 'tela-h3-image'].includes(p.kind)
     const isCloud = p.kind === 'comfyui-cloud'
     const cloudSt = isCloud ? cloudProbeCached(p.profile || 'kaggle') : null
-    const ready = isCloud ? Boolean(cloudSt?.online) : isComfy ? comfy.online : noKey ? true : Boolean(p.apiKey)
+    const ready = isCloud ? Boolean(cloudSt?.online) : isComfy ? comfy.online : isTela ? telaImageReady() : noKey ? true : Boolean(p.apiKey)
     out.push({
       id,
       label: p.label,
       kind: p.kind,
       model: p.model,
       ready,
-      offline: isCloud ? !cloudSt?.online : isComfy ? !comfy.online : false,
+      offline: isCloud ? !cloudSt?.online : isComfy ? !comfy.online : isTela ? !ready : false,
       active: cfg.image.active === id,
     })
   }
@@ -66,7 +68,7 @@ function resolve(providerId) {
   const p = cfg.image.providers[id]
   if (!p) throw new Error(`没有这个生图 provider：${id}`)
   // 不要 Key 的通道：ComfyUI / 云端 T4 / 豆包桌面版 / Loomy 账号型 / magpie 网关（免鉴权）
-  const isLocal = ['comfyui', 'comfyui-cloud', 'doubao-desktop-image', 'doubao-canvas-image', 'kling-image', 'dreamina-image', 'qwen-desktop-image', 'loomy-image', 'magpie-image', 'comyflash-image', 'h3-ncnn-image'].includes(p.kind)
+  const isLocal = ['comfyui', 'comfyui-cloud', 'doubao-desktop-image', 'doubao-canvas-image', 'kling-image', 'dreamina-image', 'qwen-desktop-image', 'loomy-image', 'magpie-image', 'comyflash-image', 'h3-ncnn-image', 'tela-h3-image'].includes(p.kind)
   if (!isLocal && !p.apiKey) {
     throw new Error(`${p.label} 还没填 API Key`)
   }
@@ -239,6 +241,8 @@ export async function generateImage({
       // H3 本地图片（h3image-ncnn-vulkan）：单文件 exe，免 CUDA，3GB 显存能出图。
       // 参考图走 -i（编辑模式），没参考图走纯文生图。
       return generateH3Image(p, { prompt, width, height, seed, refImages, initImage, signal, onProgress })
+    case 'tela-h3-image':
+      return generateTelaImage(p, { prompt, negative, width, height, seed, refImages, initImage, signal, onProgress })
     default:
       throw new Error(`未知的生图 kind：${p.kind}`)
   }
@@ -1969,6 +1973,7 @@ function guessExt(url) {
 /** 连通性测试：只测有没有 key / ComfyUI 在不在，不真的出图。 */
 export async function testImageProvider(providerId) {
   const p = resolve(providerId)
+  if (p.kind === 'tela-h3-image') return testTelaImage()
   if (p.kind === 'comfyui') {
     const base = p.baseUrl.replace(/\/+$/, '')
     let r

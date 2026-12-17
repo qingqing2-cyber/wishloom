@@ -57,3 +57,64 @@ export function dispatchAgentNotification(event, {
     return false
   }
 }
+
+/**
+ * 只有整轮真正空闲后才发完成通知。
+ *
+ * Agent 的 `reply` 也会在自动续跑的轮次边界发出；它只是阶段性文字，不代表任务已结束。
+ * 主进程的 `idle` 才表示本次 agentSend / approve 已退出。再等一小段静默窗口，
+ * 可吞掉 IPC 返回后立即开始的排队任务；如果期间有新活动，撤销这次完成通知。
+ */
+export function createAgentNotificationGate(notify, {
+  quietMs = 2000,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
+} = {}) {
+  if (typeof notify !== 'function') throw new TypeError('notify must be a function')
+
+  const pending = new Map()
+  const keyOf = (event, scope) => `${event?.who === 'editor' ? 'editor' : 'agent'}:${String(scope ?? '')}`
+  const clear = (key) => {
+    const state = pending.get(key)
+    if (state?.timer != null) clearTimer(state.timer)
+    pending.delete(key)
+  }
+  const safeNotify = (event) => {
+    try { notify(event) } catch { /* 通知失败不能中断 Agent */ }
+  }
+
+  return {
+    handle(event, scope = '') {
+      const type = String(event?.type || '')
+      const key = keyOf(event, scope)
+
+      if (type === 'need-confirm') {
+        clear(key)
+        safeNotify(event)
+        return
+      }
+      if (type === 'reply' || type === 'error') {
+        clear(key)
+        pending.set(key, { event, timer: null })
+        return
+      }
+      if (type === 'idle') {
+        const state = pending.get(key)
+        if (!state || state.timer != null) return
+        state.timer = setTimer(() => {
+          if (pending.get(key) !== state) return
+          pending.delete(key)
+          safeNotify(state.event)
+        }, Math.max(0, Number(quietMs) || 0))
+        state.timer?.unref?.()
+        return
+      }
+
+      // thinking / progress / tool-pick / tool-done 等活动都说明还没真正收工。
+      clear(key)
+    },
+    clear(scope, who = 'agent') {
+      clear(`${who === 'editor' ? 'editor' : 'agent'}:${String(scope ?? '')}`)
+    },
+  }
+}

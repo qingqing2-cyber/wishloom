@@ -37,6 +37,19 @@ test('上下文预算：整条都放得下时一个字都不截', () => {
   assert.equal(/已截断/.test(all), false, '没超预算就不该出现截断标记')
 })
 
+test('用户图片随对话消息透传，并限制为最近 6 张 / 18 MB', () => {
+  const history = [
+    { role: 'user', text: '旧图', images: [{ name: 'old.png', path: 'C:/project/.agent/images/old.png', sizeBytes: 10 }] },
+    { role: 'assistant', text: '收到' },
+    { role: 'user', text: '看这些图', images: Array.from({ length: 7 }, (_, i) => ({ name: `image-${i}.png`, path: `C:/project/.agent/images/${i}.png`, sizeBytes: 10 })) },
+  ]
+  const { messages } = agent.buildWireMessagesForTest(history, { budget: 5000 })
+  const images = messages.flatMap((message) => message.images || [])
+  assert.equal(images.length, 6)
+  assert.deepEqual(images.map((image) => image.name), Array.from({ length: 6 }, (_, i) => `image-${i}.png`))
+  assert.ok(messages.some((message) => message.content.includes('附带图片 7 张')))
+})
+
 test('子任务取结论：停在你确认 / 已停止 都不能被当成「做完了」', async () => {
   const fs = await import('node:fs')
   const os = await import('node:os')

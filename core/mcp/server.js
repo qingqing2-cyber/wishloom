@@ -15,6 +15,7 @@
  * 零新增依赖、零模型、零网络。
  */
 import readline from 'node:readline'
+import { storageOperations } from '../storage-operation.js'
 
 export const PROTOCOL_VERSION = '2025-11-25'
 export const FALLBACK_PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
@@ -108,7 +109,7 @@ export function createMcpServer({
           const name = s(params.name)
           if (!toolMap.has(name)) return err(id, -32602, `未知工具：${name}`)
           try {
-            const r = await callTool(name, params.arguments)
+            const r = await storageOperations.run('mcp:tool', () => callTool(name, params.arguments))
             return ok(id, { content: [{ type: 'text', text: safeText(r) }], isError: false })
           } catch (e) {
             return ok(id, { content: [{ type: 'text', text: safeText(`工具 ${name} 执行失败：${s(e?.message || e)}`) }], isError: true })

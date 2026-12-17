@@ -23,6 +23,7 @@ import { mkdirSync, writeFileSync, unlinkSync, renameSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { readStoragePathSettings } from './storage-paths.js'
 
 /** 软件根目录（core/ 的上一层）。打包成 asar 时同样成立。 */
 export const APP_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -105,8 +106,12 @@ function portableHome() {
  *   4. 软件目录不可写时（安装版装在 Program Files）→ %APPDATA%/许愿台
  */
 export function homeRoot() {
+  // 运行测试或明确指定数据根时完全隔离用户级路径设置，避免测试串到真实数据。
   const envHome = process.env.MANJU_STUDIO_HOME
   if (envHome) return envHome
+
+  const configured = readStoragePathSettings().dataRoot
+  if (configured) return configured
 
   const portable = portableHome()
   if (portable) return portable
@@ -127,7 +132,8 @@ export function dataRoot() {
 }
 
 export function projectsRoot() {
-  return join(dataRoot(), 'projects')
+  if (process.env.MANJU_STUDIO_HOME) return join(dataRoot(), 'projects')
+  return readStoragePathSettings().projectsRoot || join(dataRoot(), 'projects')
 }
 
 /** 测试用：清掉可写探测缓存（切了 MANJU_STUDIO_HOME 之后想重探时调用）。 */

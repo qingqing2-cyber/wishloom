@@ -65,6 +65,24 @@ export function guessType(fileName) {
 const MAX_FILE = 20 * 1024 * 1024
 const MAX_PROVIDER = 2 * 1024 * 1024
 
+/**
+ * Windows may briefly deny a directory rename while Defender/search indexing opens
+ * newly extracted files. Retry only transient sharing/permission errors; keep the
+ * final error intact so a real permission failure still reaches the UI.
+ */
+function renameWithRetrySync(from, to) {
+  const waitCell = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(from, to)
+      return
+    } catch (error) {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(error?.code) || attempt >= 4) throw error
+      Atomics.wait(waitCell, 0, 0, 25 * (attempt + 1))
+    }
+  }
+}
+
 /** 插件根目录：<数据根>/plugins。 */
 export function pluginsRoot(dataRoot) {
   return path.join(dataRoot, 'plugins')
@@ -493,16 +511,16 @@ export function installFile(dataRoot, type, fileName, source, opts = {}) {
     if (fs.existsSync(dest)) {
       const bak = `${dest}.bak`
       try { fs.unlinkSync(bak) } catch { }
-      fs.renameSync(dest, bak)
+      renameWithRetrySync(dest, bak)
       try {
-        fs.renameSync(tmp, dest)
+        renameWithRetrySync(tmp, dest)
         fs.unlinkSync(bak)
       } catch (e) {
-        fs.renameSync(bak, dest) // 回滚
+        renameWithRetrySync(bak, dest) // 回滚
         throw e
       }
     } else {
-      fs.renameSync(tmp, dest)
+      renameWithRetrySync(tmp, dest)
     }
   } catch (e) {
     try { fs.unlinkSync(tmp) } catch { }
@@ -602,16 +620,16 @@ export function installZip(dataRoot, type, zipBuf, opts = {}) {
     const bak = `${dest}.bak`
     if (fs.existsSync(dest)) {
       try { fs.rmSync(bak, { recursive: true, force: true }) } catch { }
-      fs.renameSync(dest, bak)
+      renameWithRetrySync(dest, bak)
       try {
-        fs.renameSync(inner, dest)
+        renameWithRetrySync(inner, dest)
         fs.rmSync(bak, { recursive: true, force: true })
       } catch (e) {
-        fs.renameSync(bak, dest)
+        renameWithRetrySync(bak, dest)
         throw e
       }
     } else {
-      fs.renameSync(inner, dest)
+      renameWithRetrySync(inner, dest)
     }
   } finally {
     try { fs.rmSync(staging, { recursive: true, force: true }) } catch { }

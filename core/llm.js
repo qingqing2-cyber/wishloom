@@ -10,7 +10,7 @@
  */
 
 import * as accountChannels from './account-channels.js'
-import { loadConfig, resolveLlm, dataRoot } from './store.js'
+import { loadConfig, resolveLlm, dataRoot, projectPath } from './store.js'
 import * as tokenUsage from './token-usage.js'
 import { isThinkingModel } from './model-traits.js'
 import { fetchRetry } from './http.js'
@@ -18,6 +18,9 @@ import { friendly, isQuotaError } from './errors.js'
 import { keysOf, withKeyRotation } from './multi-key.js'
 import { reasoningBody, reasoningOffOf, effortOf } from './reasoning.js'
 import { windowOf } from './context-window.js'
+import { readGroups as readMagpieGroups } from './magpie-bridge.js'
+import { toDataUrl, supportsVision } from './vision.js'
+import path from 'node:path'
 
 function pick(override) {
   // 传了 providerId 就按那个通道解析，否则用当前 active ——
@@ -186,10 +189,89 @@ function outLimit(llm) {
   return Number.isFinite(n) && n > 0 ? Math.round(n) : 0
 }
 
+async function prepareImageMessages(messages, llm, projectId) {
+  const hasImages = (messages || []).some((message) => Array.isArray(message?.images) && message.images.length)
+  if (!hasImages) return messages
+
+  const cfg = loadConfig()
+  if (!supportsVision(llm.providerId, llm.model, cfg)) {
+    throw new Error(`当前模型「${llm.model || llm.label}」不支持图片输入。切换到支持视觉的模型后再发送。`)
+  }
+  if (!projectId) throw new Error('图片消息缺少所属项目，无法读取附件')
+  const root = path.resolve(projectPath(projectId))
+  const allowedRoots = ['.agent/images/', '.editor/images/']
+  const out = []
+  for (const message of messages || []) {
+    const images = []
+    for (const image of Array.isArray(message?.images) ? message.images : []) {
+      const rawPath = String(image?.path || '')
+      const file = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(root, rawPath)
+      const relative = path.relative(root, file).replace(/\\/g, '/')
+      if (!allowedRoots.some((prefix) => relative.startsWith(prefix))) {
+        throw new Error('图片附件路径不在当前项目的图片目录内')
+      }
+      images.push(await toDataUrl(file))
+    }
+    out.push(images.length ? { ...message, images } : message)
+  }
+  return out
+}
+
+function openaiImageMessages(messages) {
+  return messages.map((message) => {
+    if (!Array.isArray(message.images) || !message.images.length) {
+      return { role: message.role, content: message.content }
+    }
+    const parts = [{ type: 'text', text: String(message.content ?? '') }]
+    for (const url of message.images) parts.push({ type: 'image_url', image_url: { url } })
+    return { role: message.role, content: parts }
+  })
+}
+
+function anthropicImageMessages(messages) {
+  return messages.map((message) => {
+    if (!Array.isArray(message.images) || !message.images.length) {
+      return { role: message.role === 'system' ? 'user' : message.role, content: message.content }
+    }
+    const content = []
+    for (const url of message.images) {
+      const match = /^data:(image\/(?:jpeg|png|webp|gif));base64,(.+)$/i.exec(url)
+      if (match) content.push({ type: 'image', source: { type: 'base64', media_type: match[1], data: match[2] } })
+    }
+    content.push({ type: 'text', text: String(message.content ?? '') })
+    return { role: message.role === 'assistant' ? 'assistant' : 'user', content }
+  })
+}
+
+function responsesInput(messages) {
+  return messages.filter((message) => message.role !== 'system').map((message) => ({
+    role: message.role === 'assistant' ? 'assistant' : 'user',
+    content: [
+      { type: 'input_text', text: String(message.content ?? '') },
+      ...(Array.isArray(message.images) ? message.images.map((image_url) => ({ type: 'input_image', image_url })) : []),
+    ],
+  }))
+}
+
+function ollamaMessages(messages) {
+  return messages.map((message) => ({
+    role: message.role,
+    content: String(message.content ?? ''),
+    ...(message.images?.length ? { images: message.images.map((url) => String(url).replace(/^data:[^;]+;base64,/, '')) } : {}),
+  }))
+}
+
+export const imageSerializersForTest = Object.freeze({
+  openai: openaiImageMessages,
+  anthropic: anthropicImageMessages,
+  responses: responsesInput,
+  ollama: ollamaMessages,
+})
+
 async function chatOllama({ llm, messages, jsonMode, signal }) {
   const body = {
     model: llm.model,
-    messages,
+    messages: ollamaMessages(messages),
     stream: false,
     // JSON 模式：ollama 的 format 字段直接给 'json' 就是强制 JSON
     ...(jsonMode ? { format: 'json' } : {}),
@@ -290,13 +372,105 @@ export async function chat(args) {
   return r
 }
 
-async function chatInner({ messages, llm: override, jsonMode = false, signal, tools, toolChoice }) {
+const MAGPIE_GROUP_LAST_GOOD = new Map()
+const MAGPIE_GROUP_RETRY_BASE_MS = 1000
+const MAGPIE_GROUP_RETRY_MAX_MS = 30000
+
+function abortError() {
+  const error = new Error('已取消')
+  error.name = 'AbortError'
+  return error
+}
+
+function waitForRetry(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError())
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort)
+      resolve()
+    }, ms)
+    function onAbort() {
+      clearTimeout(timer)
+      reject(abortError())
+    }
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+  })
+}
+
+function magpieGroupMembers(groupKey, preferredStart = '') {
+  const routes = readMagpieGroups()
+  if (!routes.ok) throw new Error(`读取 magpie 路由组失败：${routes.reason || '路由账本不可用'}`)
+  const group = routes.groups.find((item) => item.key === groupKey)
+  if (!group) throw new Error(`magpie 路由组「${groupKey}」不存在；请刷新模型列表后重试`)
+  const members = [...new Set(group.members.map((member) => String(member || '').trim()).filter(Boolean))]
+  if (!members.length) throw new Error(`magpie 路由组「${group.name}」没有成员`)
+  const start = preferredStart && members.includes(preferredStart)
+    ? preferredStart
+    : MAGPIE_GROUP_LAST_GOOD.get(groupKey)
+  const startIndex = start ? members.indexOf(start) : 0
+  const ordered = [...members.slice(startIndex), ...members.slice(0, startIndex)]
+  return { group, members: ordered }
+}
+
+/** Magpie 的 order 路由只会请求当前排在前面的组成员；由客户端逐个换模型并循环重试。 */
+async function chatMagpieGroup({ llm, messages, jsonMode, signal, tools, toolChoice, onEvent }) {
+  let cycle = 0
+  let preferredStart = ''
+  while (true) {
+    if (signal?.aborted) throw abortError()
+    const { group, members } = magpieGroupMembers(llm.model, preferredStart)
+    for (let index = 0; index < members.length; index += 1) {
+      if (signal?.aborted) throw abortError()
+      const member = members[index]
+      onEvent?.({
+        type: 'thinking',
+        routeRetry: true,
+        text: `路由组「${group.name}」第 ${cycle + 1} 轮：尝试 ${index + 1}/${members.length} · ${member}`,
+      })
+      try {
+        const result = await chatOpenai({
+          llm: { ...llm, model: member },
+          messages,
+          jsonMode,
+          signal,
+          tools,
+          toolChoice,
+          retryAttempts: 1,
+        })
+        MAGPIE_GROUP_LAST_GOOD.set(group.key, member)
+        return { ...result, model: member }
+      } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError' || /已取消/.test(String(error?.message || error))) {
+          throw signal?.aborted ? abortError() : error
+        }
+        console.warn(`[magpie] 路由组 ${group.key} 成员 ${member} 失败，继续尝试下一成员：${error?.message || error}`)
+      }
+    }
+    preferredStart = members.length > 1 ? members[1] : members[0]
+    cycle += 1
+    const waitMs = Math.min(MAGPIE_GROUP_RETRY_MAX_MS, MAGPIE_GROUP_RETRY_BASE_MS * 2 ** Math.min(cycle - 1, 5))
+    onEvent?.({
+      type: 'thinking',
+      routeRetry: true,
+      text: `路由组「${group.name}」本轮 ${members.length} 个成员都失败；${Math.ceil(waitMs / 1000)} 秒后开始第 ${cycle + 1} 轮重试`,
+    })
+    await waitForRetry(waitMs, signal)
+  }
+}
+
+async function chatInner({ messages, llm: override, jsonMode = false, signal, tools, toolChoice, onEvent, ctx }) {
   const llm = pick(override)
   assertReady(llm)
+  messages = await prepareImageMessages(messages, llm, ctx?.projectId)
 
   // 账号登录型通道（TRAE / MiniMax / Loomy / Raccoon）：由 account-channels 负责
   // 协议差异、多账号轮换与额度冷却，这里只管转发。
   if (llm.kind === 'account') return chatAccount({ llm, messages, jsonMode, signal })
+
+  // Magpie 路由组里按组成员逐个切换；一个成员失败后不把错误直接交给 Agent。
+  if (llm.providerId === 'magpie' && /^group\//.test(String(llm.model || ''))) {
+    return chatMagpieGroup({ llm, messages, jsonMode, signal, tools, toolChoice, onEvent })
+  }
 
   // 多 Key 轮换：填了多个 key 时，额度用尽（429/quota）自动换下一个。
   const keys = keysOf(llm)
@@ -320,7 +494,7 @@ async function chatInner({ messages, llm: override, jsonMode = false, signal, to
  */
 async function chatAccount({ llm, messages, jsonMode, signal }) {
   const id = llm.accountChannel || llm.providerId
-  const msgs = messages.map((m) => ({ role: m.role, content: String(m.content ?? '') }))
+  const msgs = openaiImageMessages(messages)
   if (jsonMode) {
     msgs.unshift({
       role: 'system',
@@ -419,10 +593,7 @@ async function chatResponses({ llm, messages, jsonMode, signal }) {
   const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n')
   const rest = messages.filter((m) => m.role !== 'system')
 
-  const input = rest.map((m) => ({
-    role: m.role === 'assistant' ? 'assistant' : 'user',
-    content: [{ type: 'input_text', text: String(m.content ?? '') }],
-  }))
+  const input = responsesInput(rest)
 
   // 推理型模型把「思考」和「正文」算在同一份 max_output_tokens 里。
   // 8000 常常光思考就吃光（表现为 status=incomplete、正文为空），所以这里给足；
@@ -495,10 +666,10 @@ async function chatResponses({ llm, messages, jsonMode, signal }) {
   return { text, usage: data?.usage ?? null, raw: data }
 }
 
-async function chatOpenai({ llm, messages, jsonMode, signal, tools, toolChoice }) {
+async function chatOpenai({ llm, messages, jsonMode, signal, tools, toolChoice, retryAttempts = 6 }) {
   const body = {
     model: llm.model,
-    messages,
+    messages: openaiImageMessages(messages),
     temperature: llm.fixedTemperature ?? llm.temperature ?? 0.8,
     stream: false,
   }
@@ -531,7 +702,7 @@ async function chatOpenai({ llm, messages, jsonMode, signal, tools, toolChoice }
       },
       body: JSON.stringify(body),
     },
-    { label: llm.label, signal, attempts: 6, rpm: llm.rpmLimit, paceKey: llm.baseUrl }
+    { label: llm.label, signal, attempts: retryAttempts, rpm: llm.rpmLimit, paceKey: llm.baseUrl }
   )
 
   if (!res.ok) {
@@ -590,7 +761,7 @@ async function chatAnthropic({ llm, messages, signal, maxTokens }) {
         max_tokens: maxTokens ?? 32000,
         temperature: llm.fixedTemperature ?? llm.temperature ?? 0.8,
         ...(sys ? { system: sys } : {}),
-        messages: rest.map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })),
+        messages: anthropicImageMessages(rest),
       }),
     },
     { label: llm.label, signal, attempts: 6, rpm: llm.rpmLimit, paceKey: llm.baseUrl }

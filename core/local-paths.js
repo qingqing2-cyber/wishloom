@@ -269,6 +269,38 @@ export const SPECS = {
     ],
   },
 
+  tela: {
+    label: 'Tela（MiniMax H3）',
+    home: {
+      label: 'Tela 引擎目录',
+      hint: '里面有 bin/tela.exe 的那一层',
+      names: [/^tela([-_ .].*)?$/i],
+      validate: (d) => isFile(join(d, 'bin', 'tela.exe')) || isFile(join(d, 'bin', 'tela')),
+    },
+    models: [
+      {
+        key: 'h3Image',
+        label: 'H3 图片 Models 目录',
+        hint: '包含 diffusion_models/minimax-h3-image-int4.safetensors 的 Models 根目录',
+        names: [/^models$/i],
+        validate: (d) => isFile(join(d, 'diffusion_models', 'minimax-h3-image-int4.safetensors'))
+          && isFile(join(d, 'text_encoders', 'qwen3vl_32b_minimax_h3_int4.safetensors'))
+          && isFile(join(d, 'vae', 'ostris_h3_image_vae_fp16.safetensors')),
+      },
+      {
+        key: 'h3Video',
+        label: 'H3 视频 Models 目录',
+        hint: '包含 diffusion_models/minimax-h3-ref2va-int4.safetensors 与 minimax-h3-fl2va-int4.safetensors 的 Models 根目录',
+        names: [/^models$/i],
+        validate: (d) => isFile(join(d, 'diffusion_models', 'minimax-h3-ref2va-int4.safetensors'))
+          && isFile(join(d, 'diffusion_models', 'minimax-h3-fl2va-int4.safetensors'))
+          && isFile(join(d, 'text_encoders', 'qwen3vl_32b_minimax_h3_int4.safetensors'))
+          && isFile(join(d, 'vae', 'minimax_h3_video_vae_int8_convrot.safetensors'))
+          && isFile(join(d, 'loras', 'pika_h3_flex_ref2va_v1_bf16.safetensors')),
+      },
+    ],
+  },
+
   enhance: {
     label: '超分 HQV',
     home: {

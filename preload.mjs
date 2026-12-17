@@ -34,6 +34,12 @@ const api = {
   syncTitleBar: (dark) => call('ui:titlebar', dark),
   resetConfig: () => call('config:reset'),
   getPaths: () => call('config:paths'),
+  storagePickDirectory: (payload) => call('storage:pickDirectory', payload),
+  storagePickConfigFile: (payload) => call('storage:pickConfigFile', payload),
+  storageMigrate: (kind, target) => call('storage:migrate', kind, target),
+  storageSetBackupDir: (target) => call('storage:setBackupDir', target),
+  storageBackup: (backupDir) => call('storage:backup', backupDir),
+  storageRestart: () => call('storage:restart'),
 
   // 测试
   llmList: () => call('llm:list'),
@@ -434,7 +440,7 @@ const api = {
   // ── 漫剧 Agent（取代中间对话框：它自己动手做完整条链）──
   agentState: (id) => call('flow:agentState', id),
   compactBlock: (id, blockId) => call('agent:compactBlock', id, blockId),
-  agentSend: (id, text) => call('flow:agentSend', id, text),
+  agentSend: (id, text, images = []) => call('flow:agentSend', id, text, images),
   // pendingId：界面上那张卡对应哪一步。带上它，另一个窗口先处理过就会被拒。
   agentApprove: (id, pendingId) => call('flow:agentApprove', id, pendingId || ''),
   agentSkip: (id, pendingId) => call('flow:agentSkip', id, pendingId || ''),
@@ -498,7 +504,7 @@ const api = {
 
   // ── 剪辑师 Agent（独立于上面那个：只会剪，碰不到拆镜/出图）──
   editorState: (id) => call('edit:editorState', id),
-  editorSend: (id, text) => call('edit:editorSend', id, text),
+  editorSend: (id, text, images = []) => call('edit:editorSend', id, text, images),
   editorApprove: (id) => call('edit:editorApprove', id),
   editorSkip: (id) => call('edit:editorSkip', id),
   editorAbort: (id, opts) => call('edit:editorAbort', id, opts),

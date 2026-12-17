@@ -84,6 +84,7 @@ export function normalizeShot(shot, index = 0) {
   s.visualZh = s.visualZh || ''
   s.visualEn = s.visualEn || ''
   s.videoPromptZh = s.videoPromptZh || ''
+  s.lastFrame = typeof s.lastFrame === 'string' ? s.lastFrame : ''
   s.subtitle = s.subtitle || ''
   // 分镜卡上手填的心里话 / 手动台词（一行一句）。AI 认不出内心独白，用户自己填，
   // 点「生成台词卡」才落成 lines；在此之前不进 lines，免得台词页/配音/字幕提前认到它。

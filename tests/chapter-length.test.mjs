@@ -46,6 +46,8 @@ test('普通小说文本线会把不达标初稿退回，达标后才交给调�
   assert.equal(result.text, '甲乙丙丁戊')
   assert.equal(result.rewritesUsed, 1)
   assert.match(seen[1].feedback, /上一稿不合格，未保存/)
+  assert.match(seen[1].feedback, /上一稿去空白后 2 字/)
+  assert.doesNotMatch(seen[1].feedback, /undefined/)
   assert.match(seen[1].feedback, /还差 3 字/)
   // 生成器自己并不落盘；只有合格结果由调用方继续处理。
   persisted = result.text

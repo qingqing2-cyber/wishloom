@@ -25,10 +25,12 @@ import { readAccountToken as readCredToken } from './credentials.js'
 // 「软件目录不可写就退 %APPDATA%」的逻辑，否则装进 Program Files 之后它们会
 // 往 asar 里 mkdirSync。这里只做 re-export，全仓仍只有一套优先级。
 import { APP_ROOT, homeRoot, dataRoot, projectsRoot } from './data-root.js'
+import { readStoragePathSettings } from './storage-paths.js'
 export { APP_ROOT, homeRoot, dataRoot, projectsRoot, resetWriteProbe } from './data-root.js'
 
 export function configFile() {
-  return join(dataRoot(), 'config.json')
+  if (process.env.MANJU_STUDIO_HOME) return join(dataRoot(), 'config.json')
+  return readStoragePathSettings().configFile || join(dataRoot(), 'config.json')
 }
 
 function ensureDir(p) {
@@ -649,6 +651,18 @@ export const DEFAULT_CONFIG = {
         note: 'Kaggle 免费 T4（20GB 盘，只装 MOSS 出图）。全自动：调 cloudEndpoint("kaggle") 会在隧道失效时自己 spawn kaggle-ensure.ps1（push kernel → 轮询日志拿新 URL → 经 Clash 探活 → 写 tunnels_kaggle.json），不需要手动跑 cell。注意 baseUrl 故意留空，真实地址每次由 cloudt4.js 从 tunnels_kaggle.json 动态解析；别把「空字符串」当成「没配置」。',
         archParams: {},
       },
+      'tela-h3-image': {
+        label: '本机 · Tela · H3 图片',
+        baseUrl: '',
+        apiKey: '',
+        model: 'minimax-h3-image-int4.safetensors',
+        kind: 'tela-h3-image',
+        steps: 6,
+        width: 1024,
+        height: 1024,
+        capLabel: '文字生图 · 参考图编辑',
+        note: 'MiniMax H3 Image（Tela 本地引擎），与旧的 h3image-ncnn-vulkan 通道分开。路径在「设置 → 本地服务 → Tela」配置；模型目录使用独立的 H3 图片 Models 槽位。',
+      },
       'h3-ncnn-image': {
         label: '本地 H3图片（h3image-ncnn-vulkan · 免 CUDA）',
         baseUrl: '',
@@ -825,6 +839,30 @@ export const DEFAULT_CONFIG = {
         mp4Crf: 18,
         waitTimeoutMs: 60 * 60 * 1000,
         docs: 'https://lllyasviel.github.io/frame_pack_gitpage/',
+      },
+      'tela-h3-ref2va': {
+        label: '本机 · Tela · H3 视频 · 参考图（Ref2VA）',
+        kind: 'tela-h3-ref2va',
+        baseUrl: '',
+        apiKey: '',
+        model: 'minimax-h3-ref2va-int4.safetensors',
+        durations: [3, 5, 8, 10],
+        width: 768,
+        height: 768,
+        steps: 6,
+        note: 'Tela 本地 Ref2VA 参考图生视频，自动挂载 pika_h3_flex_ref2va_v1_bf16.safetensors（strength 1.0，branch）。与旧 h3-ncnn 通道分开。',
+      },
+      'tela-h3-fl2va': {
+        label: '本机 · Tela · H3 视频 · 首尾帧（FL2VA）',
+        kind: 'tela-h3-fl2va',
+        baseUrl: '',
+        apiKey: '',
+        model: 'minimax-h3-fl2va-int4.safetensors',
+        durations: [3, 5, 8, 10],
+        width: 768,
+        height: 768,
+        steps: 6,
+        note: 'Tela 本地 FL2VA 首尾帧生视频：镜头图作为首帧，需在视频卡设置收尾帧；不加载 Ref2VA 专用 Pika LoRA。与旧 h3-ncnn 通道分开。',
       },
       'h3-ncnn': {
         label: '本地 H3（h3-ncnn-vulkan · 免 CUDA）',
@@ -1531,6 +1569,8 @@ export const DEFAULT_CONFIG = {
     cardsWidth: null,
     // Agent 区收着还是展开着。false = 展开（老配置没有这个字段时也当展开）
     agentCollapsed: false,
+    // 本地服务面板移除的卡片；只影响显示，不删路径或改变服务生命周期。
+    hiddenLocalServiceCards: [],
     // 小说模式的两条栏宽。跟上面三个一样是 null = 没存过，界面按出厂比例走。
     // 单独立字段是因为短剧和小说共用一份 config：短剧保存时不该把小说的栏宽清掉。
     novelNavWidth: null,
@@ -1812,6 +1852,16 @@ export function readAccountToken(prefix) {
 
 /** 旧版单 llm 对象 → 新版多 provider。 */
 function migrate(cfg) {
+  // Tela H3 通道从字母组改归本机组：只迁移仍使用旧内置标签的配置，保留用户自定义名称。
+  for (const [channel, id, oldLabel, newLabel] of [
+    ['image', 'tela-h3-image', 'Tela · H3 图片', DEFAULT_CONFIG.image.providers['tela-h3-image'].label],
+    ['video', 'tela-h3-ref2va', 'Tela · H3 视频 · 参考图（Ref2VA）', DEFAULT_CONFIG.video.providers['tela-h3-ref2va'].label],
+    ['video', 'tela-h3-fl2va', 'Tela · H3 视频 · 首尾帧（FL2VA）', DEFAULT_CONFIG.video.providers['tela-h3-fl2va'].label],
+  ]) {
+    const provider = cfg?.[channel]?.providers?.[id]
+    if (provider?.label === oldLabel) provider.label = newLabel
+  }
+
   // 删掉已下线的通道：Jian 里已有的旧 key 不会因为 DEFAULT_CONFIG 改了而消失，
   // 得在这里主动清一次，否则界面上会出现「同一家两个条目」。
   // 旧 loomy（kind=openai 那版）已被 loomy-acct（账号池版）取代。

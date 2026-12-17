@@ -219,6 +219,10 @@
       <button class="nav-item on" data-view="manuscript"><i class="ni"></i>正文</button>
     </nav>
     <div class="nav-foot">
+      <button id="btn-tomato-writer" class="rail-btn wide" type="button" title="在软件内打开番茄作家专区，登录状态会保存在本机">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8C7 5 3 9 3 14c0 4 4 7 9 7s9-3 9-7c0-5-4-9-9-6Z"/><path d="m8 4 4 4 4-4M12 8V2"/></svg>
+        番茄作家专区
+      </button>
       <!-- 回主页：位置和短剧模式一模一样（左栏最下面第一个），图标也一样。
            早先它挂在顶栏右上角，跟「换一本」的下拉挤在一排 —— 那是「有位置就放」
            的位置，不是人找它的位置。短剧那边人已经养成「左下角第一个」的习惯，
@@ -386,7 +390,9 @@
           <header class="editor-head">
             <input id="ch-vol" class="ch-vol" type="number" min="1" step="1" title="这一章属于第几卷（改完会把文件夹搬到对应的「第N卷」下面）" />
             <input id="ch-name" class="ch-name" placeholder="章名" />
+            <span id="ch-selected-stat" class="ch-selected-stat" aria-live="polite" hidden></span>
             <span id="ch-stat" class="ch-stat"></span>
+            <button id="btn-ch-copy" class="btn ghost mini" type="button" title="复制整章正文">复制</button>
             <button id="btn-ch-save" class="btn ghost mini" title="把这一章立刻存盘（平时也会自动保存，Ctrl+S 也行）">保存</button>
             <button id="btn-ch-del" class="btn ghost mini" title="删掉这一章（正文文件一起删）">删章</button>
           </header>
@@ -468,7 +474,13 @@
 
 
     <div class="composer">
+      <div id="agent-image-preview" class="composer-image-preview" hidden></div>
       <textarea id="input" rows="3" placeholder="跟小说家说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+      <div class="composer-image-tools">
+        <button id="agent-image-pick" class="btn ghost mini" type="button" title="选择图片，也可以粘贴或拖入图片">＋ 图片</button>
+        <span>支持粘贴 / 拖入，最多 6 张</span>
+        <input id="agent-image-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+      </div>
       <div id="queue-box" class="queue-box" hidden>
         <button id="queue-head" class="queue-head" type="button">
           <i class="queue-icon"></i>
@@ -1589,15 +1601,18 @@
         </div>
         <div class="about-grid">
           <div class="ag-item"><span>运行环境</span><b id="about-runtime">Electron</b></div>
-          <div class="ag-item"><span>数据目录</span><b id="about-dataroot">—</b></div>
-          <div class="ag-item"><span>项目目录</span><b id="about-projroot">—</b></div>
-          <div class="ag-item"><span>配置文件</span><b id="about-cfgfile">—</b></div>
+          <div class="ag-item"><span>数据目录</span><b id="about-dataroot">—</b><button id="btn-about-change-data" class="btn ghost mini" type="button">修改并迁移</button></div>
+          <div class="ag-item"><span>项目目录</span><b id="about-projroot">—</b><button id="btn-about-change-projects" class="btn ghost mini" type="button">修改并迁移</button></div>
+          <div class="ag-item"><span>配置文件</span><b id="about-cfgfile">—</b><button id="btn-about-change-config" class="btn ghost mini" type="button">修改并迁移</button></div>
+          <div class="ag-item"><span>备份目录（手动）</span><b id="about-backupdir">—</b><button id="btn-about-change-backup" class="btn ghost mini" type="button">修改路径</button></div>
         </div>
         <div class="row">
-          <button id="btn-about-paths" class="btn ghost" type="button">查看数据目录</button>
+          <button id="btn-about-paths" class="btn ghost" type="button">查看路径</button>
           <button id="btn-about-copy" class="btn ghost" type="button">复制环境信息</button>
+          <button id="btn-about-backup" class="btn primary" type="button">立即备份</button>
         </div>
         <pre id="about-paths" class="about-paths" hidden></pre>
+        <div id="about-storage-status" class="about-storage-status" aria-live="polite"></div>
 
         <!-- config.json 读坏了才会出现：告诉用户原文件还在，别以为数据全丢了。 -->
         <div id="about-config-warn" class="about-warn" hidden></div>

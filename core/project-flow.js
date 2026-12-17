@@ -9,6 +9,7 @@
 
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { readProject, writeProject, subDir, subDirIn, projectPath, loadConfig, createProject, writeNovelText, readNovelText } from './store.js'
 import { chat } from './llm.js'
 import { isQuotaError, quotaError, QUOTA_CODE } from './errors.js'
@@ -797,6 +798,35 @@ export async function clearLinesCard(projectId, shotIds) {
   }
   await writeProject(normalizeProject(p))
   return { cleared }
+}
+
+/** 保存或清除某一镜的 FL2VA 收尾帧；图片复制进项目，项目迁移后仍可用。 */
+export async function setShotLastFrame(projectId, shotId, sourceFile = '') {
+  const p = await readProject(projectId)
+  const shot = p.shots.find((s) => s.id === shotId)
+  if (!shot) throw new Error(`没有这一镜：${shotId}`)
+  const source = String(sourceFile || '').trim()
+  if (!source) {
+    shot.lastFrame = ''
+    await writeProject(normalizeProject(p))
+    return { file: '', cleared: true }
+  }
+  const absolute = path.resolve(source)
+  const ext = path.extname(absolute).slice(1).toLowerCase()
+  if (!['png', 'jpg', 'jpeg', 'webp', 'bmp'].includes(ext)) {
+    throw new Error('收尾帧只支持 PNG、JPG、WEBP 或 BMP 图片')
+  }
+  const info = await fs.stat(absolute).catch(() => null)
+  if (!info?.isFile()) throw new Error(`收尾帧图片不存在：${absolute}`)
+  const root = projectPath(p.id)
+  const dir = subDirIn(p.id, 'references', chapterGroupOf(p, shot))
+  await fs.mkdir(dir, { recursive: true })
+  const safeId = String(shot.id).replace(/[^\w.-]/g, '_')
+  const dest = path.join(dir, `${safeId}-last-frame-${Date.now()}-${randomUUID()}.${ext}`)
+  await fs.copyFile(absolute, dest)
+  shot.lastFrame = rel(root, dest)
+  await writeProject(normalizeProject(p))
+  return { file: shot.lastFrame, cleared: false }
 }
 
 /** 手动改台词卡。 */
@@ -1650,7 +1680,7 @@ function refVideoBudgetOf(cfg, providerId) {
 export async function generateShotVideo(
   projectId,
   shotId,
-  { providerId, signal, onProgress, refCharacters, dryRun = false } = {},
+  { providerId, signal, onProgress, refCharacters, lastFrameFile: lastFrameOverride = '', dryRun = false } = {},
 ) {
   const p = await readProject(projectId)
   const shot = p.shots.find((s) => s.id === shotId)
@@ -1660,10 +1690,22 @@ export async function generateShotVideo(
   if (!imgRel) throw new Error(`${shotId} 还没有图，先在图片标签里出一张`)
 
   const cfg = loadConfig()
+  const activeProviderId = providerId || cfg.video.active
+  const videoProvider = cfg.video?.providers?.[activeProviderId] || {}
   const { width, height } = sizeFor(p.aspectRatio || cfg.defaults.aspectRatio)
 
   const root = projectPath(p.id)
   const imageFile = path.join(root, imgRel)
+  const storedLastFrame = String(shot.lastFrame || '').trim()
+  const requestedLastFrame = String(lastFrameOverride || '').trim()
+  const lastFrameFile = requestedLastFrame
+    ? (path.isAbsolute(requestedLastFrame) ? requestedLastFrame : path.resolve(root, requestedLastFrame))
+    : (storedLastFrame ? path.resolve(root, storedLastFrame) : '')
+  if (videoProvider.kind === 'tela-h3-fl2va') {
+    if (!lastFrameFile) throw new Error(`${shotId} 还没有收尾帧，请在视频卡中选择收尾帧图片`)
+    const endFrameStat = await fs.stat(lastFrameFile).catch(() => null)
+    if (!endFrameStat?.isFile()) throw new Error(`${shotId} 的收尾帧文件不存在：${lastFrameFile}`)
+  }
   // 把这一镜的环境音也写进提示词：有声模型会照着这个生成音轨，
   // 不写它只会给一段泛泛的白噪音。
   const sfx = String(shot.sfx || '').trim()
@@ -1755,12 +1797,14 @@ export async function generateShotVideo(
       width,
       height,
       imageFile,
+      lastFrameFile,
     }
   }
 
-  const r = await generateVideo(providerId || cfg.video.active, {
+  const r = await generateVideo(activeProviderId, {
     prompt,
     imageFile,
+    lastFrameFile,
     ...(vRefImages.length ? { refImages: vRefImages } : {}),
     duration: shot.duration,
     outPath,

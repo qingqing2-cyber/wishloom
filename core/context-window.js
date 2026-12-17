@@ -26,6 +26,10 @@ const MODEL_WINDOWS = [
   [/^glm[-_/ ]?4/i, 131072],
   [/^glm[-_/ ]?5/i, 200000],
   [/^(claude|anthropic)/i, 200000],
+  // OpenMinds GPT-6.1 Sol 报错回传的服务端硬上限是 320k token。
+  // 接受 `open-minds/gpt-6.1-sol`、WorkBuddy 的裸别名及 `[1m]` 展示后缀；
+  // 该后缀不是这个路由的真实上下文容量。
+  [/^(?:.*\/)?gpt[-_]?6\.1[-_]sol(?:\[[^\]]+\])?$/i, 320000],
   [/^gpt[-_]?4/i, 128000],
   [/^gpt[-_]?5/i, 256000],
   [/^gemini/i, 1000000],

@@ -124,14 +124,16 @@ export const GEN_TOOLS = [
     name: 'gen_shot_video',
     kind: 'gen',
     label: '出一镜的视频',
-    desc: '把一个镜头的图推成一段视频。**注意**：现在本地视频通道一镜约 2 分钟、只出 3 秒左右，110 镜要跑三四个小时 —— 先跑一小段看看效果再决定要不要全跑。视频用的是这一镜已有的图当首帧。',
+    desc: '把一个镜头的图推成一段视频。默认使用设置里选中的通道；Tela H3 Ref2VA 使用镜头图与角色参考图，FL2VA 使用镜头图作首帧并读取已保存的收尾帧。可用 lastFrameFile 临时指定收尾帧路径。',
     params: {
       shotId: '镜号',
       providerId: '可选，临时换视频通道（默认用设置里选中的那条）',
+      lastFrameFile: '可选，FL2VA 收尾帧图片绝对路径；镜头已保存收尾帧时可省略',
     },
     run: async (ctx, a) => {
       const r = await generateShotVideo(ctx.projectId, a.shotId, {
         providerId: a.providerId || undefined,
+        lastFrameFile: a.lastFrameFile || '',
         onProgress: tick(ctx),
       })
       return ok(`已出 ${a.shotId} 的视频`, { file: r?.file || r?.path || '' })

@@ -29,8 +29,17 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { format as formatLog } from 'node:util'
 
 import * as store from './core/store.js'
-import { dispatchAgentNotification } from './core/agent-notifications.js'
+import {
+  getStoragePathInfo,
+  migrateStoragePath,
+  setBackupDirectory,
+  createManualBackup,
+} from './core/storage-manager.js'
+import { storageOperations } from './core/storage-operation.js'
+import { createAgentNotificationGate, dispatchAgentNotification } from './core/agent-notifications.js'
 import { createTrayController, hideToTrayOnClose, resolveTrayIconPath } from './core/tray-controller.js'
+import { createTomatoWriterWindowController } from './core/main-tomato-writer.js'
+import { attachTomatoWriterBrowser } from './core/tomato-writer-bridge.js'
 import * as updater from './core/main-updater.js'
 import { withLocalService as runLocalService, LOCAL_SERVICE_CHANNELS } from './core/main-local-service.js'
 import { installFileHandlers, safeName } from './core/main-files.js'
@@ -160,6 +169,8 @@ function installSafeConsole() {
     } catch { /* 轮转失败不影响写当前日志 */ }
     for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
       console[level] = (...args) => {
+        // 日志也是源文件；复制校验期间不能让轮询/拒绝提示继续追加日志。
+        if (storageOperations.blocked) return
         try {
           const line = args.map((a) => typeof a === 'string' ? a : formatLog(a)).join(' ')
           fsSyncAppendFileSync(file, `${new Date().toISOString()} [${level}] ${line}\n`, 'utf8')
@@ -275,6 +286,14 @@ function workspaceBroadcast(channel, payload) {
 // 开发模式靠它撑起窗口/任务栏图标；打包后 build/ 不进 asar，图标由 exe 自己带，所以先探一下。
 const APP_ICON = path.join(__dirname, 'build', 'icon.png')
 
+const tomatoWriterBrowser = createTomatoWriterWindowController({
+  BrowserWindow,
+  getParent: () => win,
+  iconPath: APP_ICON,
+  hasIcon: fsSyncExists,
+})
+attachTomatoWriterBrowser(tomatoWriterBrowser)
+
 /** 打包版由 extraResources 带入托盘图标；开发版直接读 build/icon.png。 */
 function trayIconPath() {
   return resolveTrayIconPath({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, developmentPath: APP_ICON })
@@ -324,6 +343,8 @@ function showAgentSystemNotification(event) {
     onError: (error) => console.warn('[agent-notify] 系统通知发送失败：', error?.message || error),
   })
 }
+
+const agentNotificationGate = createAgentNotificationGate(showAgentSystemNotification, { quietMs: 2000 })
 
 const WINDOW_MIN = { width: 1100, height: 700 }
 
@@ -502,7 +523,7 @@ function createWindow() {
         const sh = Number(saved.height)
         const okSize = Number.isFinite(sw) && sw >= WINDOW_MIN.width && Number.isFinite(sh) && sh >= WINDOW_MIN.height
         const okPos = Number.isFinite(Number(saved.x)) && Number.isFinite(Number(saved.y))
-        if ((!okSize || !okPos) && win && !win.isDestroyed()) {
+        if ((!okSize || !okPos) && win && !win.isDestroyed() && !storageOperations.blocked) {
           const b = win.getNormalBounds ? win.getNormalBounds() : win.getBounds()
           store.patchConfig({ ui: { window: { x: b.x, y: b.y, width: b.width, height: b.height, maximized: win.isMaximized() } } })
         }
@@ -744,6 +765,7 @@ function crashLogFile() {
 }
 
 function writeCrash(kind, err) {
+  if (storageOperations.blocked) return
   try {
     const file = crashLogFile()
     fsSyncMkdirSync(path.dirname(file), { recursive: true })
@@ -771,6 +793,7 @@ function writeCrash(kind, err) {
 }
 
 function writeLifecycle(kind, detail = '') {
+  if (storageOperations.blocked) return
   try {
     const file = path.join(store.homeRoot(), 'lifecycle.log')
     fsSyncMkdirSync(path.dirname(file), { recursive: true })
@@ -990,23 +1013,23 @@ app.whenReady().then(async () => {
   // 于是每次重启都回到「还没连上」——这里启动即自愈。
   // 放到 2 秒后：先让窗口画出来，别跟首屏抢 IO。
   setTimeout(() => {
-    biliEnsureOwn()
+    storageOperations.run('startup:billion', () => biliEnsureOwn()
       .then((r) => {
         if (r?.ok) console.log(`[billion] ${r.started ? '已拉起' : '已在运行'} ${r.origin}`)
         else console.warn('[billion] 自动拉起失败：', r?.error || '未知')
         // 不管成没成都要推一次：失败时 llm 那边要退回直连，而不是硬往一个死端口发。
         biliSyncCompress(r?.ok ? r.origin : '')
-      })
+      }))
       .catch((e) => {
         console.warn('[billion] 自动拉起异常：', e?.message || e)
-        biliSyncCompress('')
+        if (!storageOperations.blocked) biliSyncCompress('')
       })
   }, 2000)
 
   // 打开软件后先把本地服务全关掉 —— 8G 显存经不起四个服务一起常驻。
   // 放在窗口出来之后再跑，不挡界面；停不掉也不该拦住软件启动。
   setTimeout(() => {
-    localServices.shutdownOnLaunch()
+    storageOperations.run('startup:localServices', () => localServices.shutdownOnLaunch())
       .then((r) => {
         if (r.changed?.length) console.log(`[local-services] 启动时已关闭：${r.changed.join('、')}`)
       })
@@ -1021,7 +1044,8 @@ app.whenReady().then(async () => {
     // 其余通道等进设置页 / 手动刷新时再探。
     const cfg = store.loadConfig()
     const active = cfg?.llm?.active
-    modelLive.probeModels(active ? { kind: 'llm', providerId: active } : { kind: 'llm' })
+    storageOperations.run('startup:modelProbe', () =>
+      modelLive.probeModels(active ? { kind: 'llm', providerId: active } : { kind: 'llm' }))
       .then((r) => {
         const dead = r.switched ?? []
         if (dead.length) {
@@ -1037,8 +1061,7 @@ app.whenReady().then(async () => {
   // 查不到 / 失败一律只写日志）。放在窗口出来之后，别跟首屏抢 IO。
   // 用户仍然要自己点「下载」和「重启安装」—— autoDownload 关着。
   setTimeout(() => {
-    updater
-      .checkOnStartup()
+    storageOperations.run('startup:updater', () => updater.checkOnStartup())
       .catch((e) => {
         // 启动自检失败（没网 / 仓库没发过 release）不该弹任何东西给用户
         console.warn('[updater] 启动时检查更新失败（不影响使用）：', e?.message || e)
@@ -1050,7 +1073,7 @@ app.whenReady().then(async () => {
   // 本机 MCP HTTP 服务：窗口出来之后起，别跟首屏抢 IO。
   // 开关关着时这里什么也不做（mcpSync 自己判 enabled）。
   setTimeout(() => {
-    mcpSync()
+    storageOperations.run('startup:mcp', () => mcpSync())
       .then((r) => {
         if (r?.up) console.log(`[mcp-http] ${r.url}${r.port !== mcpPort() ? `（配置端口 ${mcpPort()} 被占，已顺延）` : ''}`)
         else if (r?.reason !== 'disabled') console.warn('[mcp-http] 未启动：', r?.error || r?.reason || '未知')
@@ -1251,6 +1274,29 @@ function ipcTrusted(event) {
   }
 }
 
+// IPC、MCP 共用一个存储屏障；生成中的请求、脱离主对话运行的子任务都必须算在内。
+storageOperations.setBackgroundCheck(async () => {
+  if (activeAborts.size) return true
+  const { getBundle } = await import('./core/dsh-lite/registry.js')
+  const stats = getBundle('subagent')?.api?.stats?.()
+  return Boolean(stats?.running || stats?.queued)
+})
+
+let storageRestartTimer = null
+function scheduleStorageRestart(delay = 1000) {
+  if (storageRestartTimer) return
+  storageRestartTimer = setTimeout(async () => {
+    try {
+      app.relaunch()
+      // 沿用正常退出流程：停止本机 MCP、收集子进程，避免强退把端口/服务遗留。
+      app.quit()
+    } catch (error) {
+      storageRestartTimer = null
+      console.error('[storage:restart]', error)
+    }
+  }, delay)
+}
+
 /** 统一包装：把异常转成 {ok:false,error}，避免渲染进程拿到 Electron 的模糊错误。 */
 function handle(channel, fn) {
   ipcMain.handle(channel, async (_e, ...args) => ipcCtx.run(String(args[0] ?? ''), async () => {
@@ -1260,8 +1306,6 @@ function handle(channel, fn) {
       return { ok: false, error: '这个调用不是从软件界面发起的，已拒绝' }
     }
     // 记住这次调用来自哪个窗口：Agent 的过程事件要发回「发起它的那一屏」。
-    // 小说模式和短剧模式是两个 BrowserWindow，事件只发主窗口的话，
-    // 小说模式那边整轮下来一个字都收不到 —— 界面上就像什么都没发生。
     if (channel.startsWith('flow:agent')) {
       try {
         lastAgentWindow = BrowserWindow.fromWebContents(_e.sender)
@@ -1270,12 +1314,16 @@ function handle(channel, fn) {
       }
     }
     try {
-      const domain = LOCAL_SERVICE_CHANNELS[channel]
-      const data = domain
-        ? await withLocalService(domain, () => fn(...args))
-        : await fn(...args)
-      // 生成链自动记账：成功之后记一笔，失败不影响返回值。
-      await noteStageDone(channel, args, data)
+      const data = await storageOperations.run(channel, async () => {
+        const domain = LOCAL_SERVICE_CHANNELS[channel]
+        const result = domain
+          ? await withLocalService(domain, () => fn(...args))
+          : await fn(...args)
+        // 连同生成链自动记账一起等待，不能在文件复制期间还有尾部写入。
+        // 存储操作本身不属于生成步骤；记账反而会在迁移提交后写回旧路径。
+        if (!channel.startsWith('storage:')) await noteStageDone(channel, args, result)
+        return result
+      })
       return { ok: true, data }
     } catch (err) {
       // 所有 IPC 的错误都从这里出去 —— 统一过一遍，别把服务商的原始 JSON 泼到界面上。
@@ -1517,9 +1565,7 @@ handle('config:reset', async () => {
   return { ok: true, config: defaults, dataRoot: store.dataRoot() }
 })
 handle('config:paths', async () => ({
-  dataRoot: store.dataRoot(),
-  projectsRoot: store.projectsRoot(),
-  configFile: store.configFile(),
+  ...getStoragePathInfo(),
   // 版本号给设置页的「关于」用。app.getVersion() 在开发态读 package.json，
   // 打包后读 app 的版本，两种都对。
   version: app.getVersion(),
@@ -1528,6 +1574,42 @@ handle('config:paths', async () => ({
   // 没读坏过就是 null，渲染层不显示任何提示。
   configLoadError: store.lastConfigLoadError(),
 }))
+
+handle('storage:pickDirectory', async (payload = {}) => {
+  const result = await dialog.showOpenDialog(win, {
+    title: payload.title || '选择文件夹',
+    properties: ['openDirectory', 'createDirectory'],
+    defaultPath: payload.defaultPath || undefined,
+  })
+  return { canceled: result.canceled, dir: result.filePaths?.[0] || '' }
+})
+
+handle('storage:pickConfigFile', async (payload = {}) => {
+  const result = await dialog.showSaveDialog(win, {
+    title: payload.title || '选择配置文件位置',
+    defaultPath: payload.defaultPath || undefined,
+    filters: [{ name: 'JSON 配置文件', extensions: ['json'] }],
+  })
+  return { canceled: result.canceled, path: result.filePath || '' }
+})
+
+handle('storage:migrate', async (kind, target) => {
+  const result = await storageOperations.exclusive(
+    () => migrateStoragePath(kind, target),
+    { restartOnChange: true },
+  )
+  // 主进程负责重启，不依赖渲染窗口仍然存活；新业务在重启前保持冻结。
+  if (result.changed) scheduleStorageRestart()
+  return result
+})
+handle('storage:setBackupDir', async (target) => setBackupDirectory(target))
+handle('storage:backup', async (backupDir = '') =>
+  storageOperations.exclusive(() => createManualBackup(backupDir)))
+handle('storage:restart', async () => {
+  if (!storageOperations.pendingRestart) throw new Error('尚未完成路径迁移，无需重启')
+  scheduleStorageRestart(80)
+  return { scheduled: true }
+})
 
 // ------------------------------------------------------------ 双模式与本地账号
 /**
@@ -3219,6 +3301,7 @@ handle('flow:shotVideo', async (id, shotId, opts) => {
   const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'shotVideo' }) } catch { /* 窗口没了 */ } }
   return runAbortable((signal) => flow.generateShotVideo(id, shotId, { ...(opts ?? {}), signal, onProgress: emit }))
 })
+handle('flow:setShotLastFrame', async (id, shotId, file) => flow.setShotLastFrame(id, shotId, file))
 handle('flow:videos', async (id, shotIds, opts) => {
   const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'shotVideo' }) } catch { /* 窗口没了 */ } }
   // 同上：批量出视频原来没有进度回传，几十镜的队列界面一直停在 0%。
@@ -3273,7 +3356,7 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   }
   const agentEmit = (id, o) => {
     const ev = { ...o, at: Date.now() }
-    showAgentSystemNotification(ev)
+    agentNotificationGate.handle(ev, id)
     // 发给两处：发起这一轮的那一屏（小说模式窗口，或者短剧主窗口），
     // 以及主窗口。主窗口收到后会按 who 过滤，不是自己那位就只更状态不画。
     //
@@ -3315,8 +3398,8 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
     try {
       const dir = path.join(store.projectPath(id), '.agent')
       const line = agentLogLine(ev)
-      fs.mkdir(dir, { recursive: true })
-        .then(() => fs.appendFile(path.join(dir, 'run.log'), `${line}\n`, 'utf8'))
+      storageOperations.run('agent:runLog', () => fs.mkdir(dir, { recursive: true })
+        .then(() => fs.appendFile(path.join(dir, 'run.log'), `${line}\n`, 'utf8')))
         .catch((e) => console.error('[agentLog] 写日志失败：', e?.message || e))
     } catch (e) {
       console.error('[agentLog] 组装日志失败：', e?.message || e)
@@ -3338,6 +3421,7 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   const agentRuns = new Map() // projectId -> AbortController
   const guarded = async (id, fn) => {
     const pid = String(id || '')
+    agentNotificationGate.clear(pid)
     if (agentRuns.has(pid)) throw new Error('这个项目的 Agent 正在做上一步，等它做完再说话')
     // 新的一轮从干净的取消标记开始（上一轮点过暂停会把它置位）。只清本项目。
     try { flow.resetSoftCancel(pid) } catch { /* flow 还没加载 */ }
@@ -3395,12 +3479,12 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
       }
     }
   }
-  handle('flow:agentSend', async (id, text) => {
+  handle('flow:agentSend', async (id, text, images = []) => {
     // 让这一轮生成吃「这本书」的提示词覆盖层：项目层 > 我的全局 > 内置。
     // 放在这里是因为主进程没有「当前项目」这个状态，而这次调用的 id 就是它。
     withPromptRoots(id)
     return runOnce(id, async (signal) =>
-      (await getAgent()).agentSend(id, text, { signal, onEvent: (o) => agentEmit(id, o) }))
+      (await getAgent()).agentSend(id, text, { signal, images, onEvent: (o) => agentEmit(id, o) }))
   })
   // pendingId 是「你点的是哪一张卡」：同一个项目可能同时开在两个窗口里，
   // 不校验的话会把另一个窗口没看过的动作放行。见 core/agent/index.js 的 agentApprove。
@@ -3596,6 +3680,7 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   let busy = false
   let busyAbort = null
   const guarded = async (id, fn) => {
+    agentNotificationGate.clear(id, 'editor')
     if (busy) throw new Error('Agent 正在做上一步，等它做完再说话')
     busy = true
     try { flow.resetSoftCancel(id) } catch { /* flow 还没加载 */ }
@@ -3615,7 +3700,7 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   // 事件走同一条 IPC 通道，但带 who:'editor'，前端按人分栏显示。
   const emitEditor = (id, o) => {
     const ev = { ...o, who: 'editor', at: Date.now() }
-    showAgentSystemNotification(ev)
+    agentNotificationGate.handle(ev, id)
     try {
       win?.webContents.send('agent:event', ev)
     } catch {
@@ -3654,8 +3739,8 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
       }
     }
   }
-  handle('edit:editorSend', async (id, text) =>
-    runEditorOnce(id, async (signal) => (await getEditor()).editorSend(id, text, { signal, onEvent: (o) => emitEditor(id, o) })))
+  handle('edit:editorSend', async (id, text, images = []) =>
+    runEditorOnce(id, async (signal) => (await getEditor()).editorSend(id, text, { signal, images, onEvent: (o) => emitEditor(id, o) })))
   handle('edit:editorApprove', async (id) =>
     runEditorOnce(id, async (signal) => (await getEditor()).editorApprove(id, { signal, onEvent: (o) => emitEditor(id, o) })))
   handle('edit:editorSkip', async (id) =>
@@ -4028,6 +4113,11 @@ handle('localPaths:list', async () => {
     const slots = localPaths.slotsFor(s.id)
     if (!slots.length) continue
     out.push({ id: s.id, label: s.label, cloud: Boolean(s.cloud), slots })
+  }
+  // Tela 是按需启动的 CLI 引擎，不是常驻端口服务；仍把它的路径槽显示在本地路径设置页。
+  if (!out.some((s) => s.id === 'tela')) {
+    const slots = localPaths.slotsFor('tela')
+    if (slots.length) out.push({ id: 'tela', label: 'Tela（MiniMax H3）', cloud: false, slots })
   }
   return out
 })
@@ -4570,6 +4660,8 @@ function dshWebUrl() {
   // 复用 safeExternalUrl 的白名单：只放 http/https，别的一律拒绝
   return safeExternalUrl(raw)
 }
+handle('tomatoWriter:open', () => tomatoWriterBrowser.open())
+
 handle('dsh:openWeb', async () => {
   const url = dshWebUrl()
   if (!url) throw new Error('没拿到 DSH 的地址：到「设置 → 开发者」里填一次，或者先把 DSH 打开')

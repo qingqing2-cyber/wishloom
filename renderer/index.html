@@ -440,7 +440,13 @@
           <button class="quick-chip" data-fill="浴室那几镜衣服穿错了，重出">重出这几镜</button>
           <button class="quick-chip" data-fill="第 3 镜你做了什么？">刚才做了什么</button>
         </div>
+        <div id="agent-image-preview" class="composer-image-preview" hidden></div>
         <textarea id="input" rows="3" placeholder="跟 Agent 说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <div class="composer-image-tools">
+          <button id="agent-image-pick" class="btn ghost mini" type="button" title="选择图片，也可以粘贴或拖入图片">＋ 图片</button>
+          <span>支持粘贴 / 拖入，最多 6 张</span>
+          <input id="agent-image-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+        </div>
         <!-- 排队消息：Agent 正在干活时你还能接着说话，说的先排在这儿，等它这一轮跑完再一条条发出去。
              放在输入框下面、按钮上面：它紧挨着你刚打的字，才看得出「这句没发出去、在等」 -->
         <div id="queue-box" class="queue-box" hidden>
@@ -1224,6 +1230,7 @@
               <button id="btn-local-stop-all" class="btn ghost">全部关闭</button>
               <button id="btn-local-refresh" class="btn ghost">刷新状态</button>
               <button id="btn-local-scan" class="btn ghost local-scan-btn" title="从所有硬盘里找这些服务的安装目录和模型目录">自动扫描</button>
+              <button id="btn-local-restore-hidden" class="btn ghost" type="button" hidden>恢复已移除卡片</button>
               <button id="btn-local-add" class="btn primary">＋ 添加本地服务</button>
               <span id="local-services-status" class="hint"></span>
             </div>
@@ -1598,18 +1605,20 @@
         </div>
         <div class="about-grid">
           <div class="ag-item"><span>运行环境</span><b id="about-runtime">Electron</b></div>
-          <div class="ag-item"><span>数据目录</span><b id="about-dataroot">—</b></div>
-          <div class="ag-item"><span>项目目录</span><b id="about-projroot">—</b></div>
-          <div class="ag-item"><span>配置文件</span><b id="about-cfgfile">—</b></div>
+          <div class="ag-item"><span>数据目录</span><b id="about-dataroot">—</b><button id="btn-about-change-data" class="btn ghost mini" type="button">修改并迁移</button></div>
+          <div class="ag-item"><span>项目目录</span><b id="about-projroot">—</b><button id="btn-about-change-projects" class="btn ghost mini" type="button">修改并迁移</button></div>
+          <div class="ag-item"><span>配置文件</span><b id="about-cfgfile">—</b><button id="btn-about-change-config" class="btn ghost mini" type="button">修改并迁移</button></div>
+          <div class="ag-item"><span>备份目录（手动）</span><b id="about-backupdir">—</b><button id="btn-about-change-backup" class="btn ghost mini" type="button">修改路径</button></div>
         </div>
-        <!-- config.json 读坏了才会出现：告诉用户原文件还在，别以为数据全丢了。 -->
         <div id="about-config-warn" class="about-warn" hidden></div>
         <div class="row">
           <button id="btn-about-open-data" class="btn ghost">打开数据目录</button>
-          <button id="btn-about-paths" class="btn ghost">查看数据目录</button>
+          <button id="btn-about-paths" class="btn ghost">查看路径</button>
           <button id="btn-about-copy" class="btn ghost">复制环境信息</button>
+          <button id="btn-about-backup" class="btn primary" type="button">立即备份</button>
         </div>
         <pre id="about-paths" class="about-paths" hidden></pre>
+        <div id="about-storage-status" class="about-storage-status" aria-live="polite"></div>
 
         <!-- 自动更新：三个按钮按 phase 轮流出现，状态文字始终在。 -->
         <div class="about-update">

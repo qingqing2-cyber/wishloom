@@ -23,6 +23,7 @@ import { esc, svgAsImg } from './esc.js'
 import { renderSkillPanes } from './skill-panes.js'
 import { createMarketView } from './market-ui.js'
 import { initModelPicker, mountModelPickers, syncModelPickers } from './model-picker.js'
+import { bindAboutStorage } from './about-storage.js'
 
 const api = window.manju
 
@@ -3870,7 +3871,7 @@ function aboutRuntimeText() {
 function aboutPathsText() {
   const d = aboutPathsCache
   if (!d) return '读不到路径'
-  return `数据目录：${d.dataRoot || '—'}\n项目目录：${d.projectsRoot || '—'}\n配置文件：${d.configFile || '—'}`
+  return `数据目录：${d.dataRoot || '—'}\n项目目录：${d.projectsRoot || '—'}\n配置文件：${d.configFile || '—'}\n备份目录：${d.backupDir || '—'}`
 }
 
 async function paintAbout() {
@@ -3892,6 +3893,7 @@ async function paintAbout() {
     fill($('#about-dataroot'), p?.dataRoot)
     fill($('#about-projroot'), p?.projectsRoot)
     fill($('#about-cfgfile'), p?.configFile)
+    fill($('#about-backupdir'), p?.backupDir)
     // config.json 读坏时主进程会把现场带过来（见 core/store.js noteConfigLoadError）。
     // 这时 API key 全没了、用户只会觉得「软件坏了」，所以必须告诉他原文件还在。
     // 2026-12-05：这段原来只在短剧模式（app.js）有，小说模式这边漏了 ——
@@ -4007,6 +4009,12 @@ function paintUpdaterUi() {
 }
 
 function bindAboutButtons() {
+  bindAboutStorage({
+    api,
+    toast,
+    confirmPath: ({ title, body, okText }) => askConfirm({ title, body, okText }),
+    onPathsUpdated: (paths) => { aboutPathsCache = paths },
+  })
   const btnPaths = $('#btn-about-paths')
   if (btnPaths) {
     btnPaths.onclick = async () => {

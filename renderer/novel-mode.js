@@ -19,11 +19,13 @@ import { bindSettings, openSettings, attachToast, attachProject, applyNovelType,
 import { bindWritingTools } from './novel-writing.js'
 import { bindTextLine } from './novel-line.js'
 import { chapterIdForOutline } from './chapter-identity.js'
+import { agentImagePayload, createAgentImageComposer, releaseAgentImages, renderAgentImages } from './agent-image-input.js'
 
 const api = window.manju
 // 只给离屏自测：真跑一轮要等模型；测试要验「立即发送」的出队/气泡，
 // 用一个假 send 就够，不花钱也不往 history 里写东西。
 let agentSendOverride = null
+let agentImageComposer = null
 
 // ------------------------------------------------------------------ 小工具
 
@@ -180,6 +182,58 @@ function toast(msg, kind = '') {
 }
 
 /** 字数：跟 manuscript.countChars 同一口径（去空白后逐字符），两边数字才对得上。 */
+async function copyChapterText() {
+  const text = String($('#ch-text')?.value ?? state.text ?? '')
+  if (!text.trim()) {
+    toast('本章还没有正文')
+    return false
+  }
+
+  let copied = false
+  const clipboard = globalThis.navigator?.clipboard
+  if (typeof clipboard?.writeText === 'function') {
+    try {
+      await clipboard.writeText(text)
+      copied = true
+    } catch {
+      // Clipboard API 在部分 Electron 窗口或无焦点状态下会拒绝，继续走 DOM 降级路径。
+    }
+  }
+
+  if (!copied) {
+    let temporary
+    const active = document.activeElement
+    const selectionStart = active?.selectionStart
+    const selectionEnd = active?.selectionEnd
+    try {
+      temporary = document.createElement('textarea')
+      temporary.value = text
+      temporary.setAttribute('readonly', '')
+      temporary.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0'
+      document.body.appendChild(temporary)
+      temporary.select()
+      copied = Boolean(document.execCommand('copy'))
+    } catch {
+      copied = false
+    } finally {
+      try { temporary?.remove() } catch { /* 复制已结束，清理失败不改结果 */ }
+      if (active && active !== document.body && typeof active.focus === 'function') {
+        try {
+          active.focus()
+          if (
+            Number.isInteger(selectionStart) &&
+            Number.isInteger(selectionEnd) &&
+            typeof active.setSelectionRange === 'function'
+          ) active.setSelectionRange(selectionStart, selectionEnd)
+        } catch { /* 某些控件不支持恢复选区 */ }
+      }
+    }
+  }
+
+  toast(copied ? '已复制整章正文' : '复制失败', copied ? '' : 'error')
+  return copied
+}
+
 function countChars(text) {
   return String(text || '').replace(/\s/g, '').length
 }
@@ -388,6 +442,23 @@ function paintStat() {
   const chars = countChars(state.text)
   const paras = countParagraphs(state.text)
   n.textContent = `${chars.toLocaleString()} 字 · ${paras} 段`
+  paintSelectedStat()
+}
+
+function paintSelectedStat() {
+  const n = $('#ch-selected-stat')
+  const ta = $('#ch-text')
+  if (!n || !ta) return
+  const start = ta.selectionStart
+  const end = ta.selectionEnd
+  if (document.activeElement !== ta || end <= start) {
+    n.hidden = true
+    n.textContent = ''
+    return
+  }
+  const chars = countChars(ta.value.slice(start, end))
+  n.textContent = `已选中 ${chars.toLocaleString()} 字`
+  n.hidden = false
 }
 
 // ------------------------------------------------------------------ 存盘
@@ -4130,7 +4201,7 @@ function optionsUsed(messages, index) {
   return false
 }
 
-function appendMessage(role, text, thought, options, used = false) {
+function appendMessage(role, text, thought, options, used = false, images = []) {
   const box = $('#nm-messages')
   if (!box) return null
   box.querySelector('.welcome')?.remove()
@@ -4146,6 +4217,8 @@ function appendMessage(role, text, thought, options, used = false) {
     }
   }
   b.appendChild(t)
+  const imageStrip = renderAgentImages(images, api.mediaUrl)
+  if (imageStrip) b.appendChild(imageStrip)
   const shownThought = role === 'user' ? String(thought || '') : sanitizeAssistantText(thought)
   if (shownThought) {
     const th = el('div', 'bubble-thought')
@@ -4604,7 +4677,7 @@ function renderMessages() {
     else if (it.role === 'compact') box.appendChild(compactCard(it))
     else if (it.group && it.items.length >= 2) box.appendChild(groupCard(it))
     else if (it.group) box.appendChild(stepCard(it.items[0]))
-    else if (it.role === 'user') appendMessage('user', it.text || '')
+    else if (it.role === 'user') appendMessage('user', it.text || '', '', null, false, it.images || [])
     else
       // 后面已经有人说过话 → 这条回复的选项早就选过了，画成禁用态
       appendMessage('assistant', it.text || '', it.thought, it.options, optionsUsed(seq, i))
@@ -4612,7 +4685,7 @@ function renderMessages() {
   // 刚发出去、还没写进 history 的那句话：主进程推 tool-done 时 refreshAfterRun
   // 会按 history 重画，乐观气泡会被擦掉。这里补一次，让它在这一轮跑完前一直看得见。
   if (pendingUserEcho && !hist.some((m) => m?.role === 'user' && String(m.text || '').trim() === pendingUserEcho)) {
-    appendMessage('user', pendingUserEcho)
+    appendMessage('user', pendingUserEcho, '', null, false, pendingUserImages)
   }
   // 历史里如果有 pending（上一轮停下等人点头，人关了软件又打开），
   // 必须把它画成可点的卡，否则这轮永远停在「等你点头」而没有任何按钮。
@@ -4693,7 +4766,7 @@ function renderQueue() {
       }, 0)
       continue
     }
-    row.appendChild(el('span', null, q.text))
+    row.appendChild(el('span', null, `${q.text}${q.images?.length ? ` · 📷 ${q.images.length} 张` : ''}`))
     const acts = el('div', 'queue-acts')
     const now = el('button', 'queue-act', '立即发送')
     now.title = '打断当前这一轮，马上发这条'
@@ -4713,6 +4786,7 @@ function renderQueue() {
       e.stopPropagation()
       const at = QUEUE.indexOf(q)
       if (at >= 0) QUEUE.splice(at, 1)
+      releaseAgentImages(q.images)
       renderQueue()
     }
     acts.append(now, edit, del)
@@ -4729,15 +4803,16 @@ function renderQueue() {
  * 还没进 history（刚 abort、刚发出），乐观气泡就被擦掉了。发之前补一次，
  * 已经在了就不重复铺。
  */
-function userEchoExists(text) {
+function userEchoExists(text, images = []) {
   const box = $('#nm-messages')
   if (!box) return false
   const last = [...box.querySelectorAll('.bubble.user')].pop()
-  return Boolean(last && last.textContent.trim() === String(text || '').trim())
+  const count = Array.isArray(images) ? images.length : 0
+  return Boolean(last && last.textContent.trim() === String(text || '').trim() && last.querySelectorAll('.bubble-images img').length >= count)
 }
 
-function ensureUserEcho(text) {
-  if (!userEchoExists(text)) appendMessage('user', text)
+function ensureUserEcho(text, images = []) {
+  if (!userEchoExists(text, images)) appendMessage('user', text, '', null, false, images)
 }
 
 function queueEditSave(q) {
@@ -4783,7 +4858,7 @@ async function queueSendNow(q) {
   delete q.draft
   q.sending = true
   // 先把话铺进对话：不要等主进程、更不要等一轮跑完。
-  appendMessage('user', q.text)
+  appendMessage('user', q.text, '', null, false, q.images || [])
   renderQueue()
   let busy = state.agentBusy
   if (!busy) {
@@ -4814,8 +4889,9 @@ async function queueSendNow(q) {
   }
   // abort / 重画可能把刚才那条乐观气泡擦掉；发之前补一次，别让「已经发出去了」
   // 在界面上看起来像没发。
-  ensureUserEcho(q.text)
-  const ok = await sendNow(q.text, false)
+  ensureUserEcho(q.text, q.images || [])
+  const ok = await sendNow(q.text, false, q.images || [])
+  if (ok) releaseAgentImages(q.images)
   if (!ok) {
     q.sending = false
     QUEUE.unshift(q)
@@ -4828,13 +4904,15 @@ const QUEUE = []
 let queuePumping = false
 // 刚发出去、还没进 history 的用户原话。refreshAfterRun 重画时用它把乐观气泡补回来。
 let pendingUserEcho = ''
+let pendingUserImages = []
 
-async function sendNow(text, echo = true) {
+async function sendNow(text, echo = true, images = []) {
   // 这句话还没进 history 之前，refreshAfterRun 重画时要靠它把气泡补回来。
   pendingUserEcho = String(text || '').trim()
+  pendingUserImages = images
   // 队列里发出来的话也要有用户气泡；直接 submit 的那条已经在外面画过了，
   // 传 echo=false 避免出现两条一模一样的消息。
-  if (echo) appendMessage('user', text)
+  if (echo) appendMessage('user', text, '', null, false, images)
   // 新一句话就是新的一步活：上一段已经做完的清单先收走，
   // 别让旧任务的 ☑ 一直挂在侧栏上（用户 2026-12-10 的现场）。
   if (state.projectId) {
@@ -4848,7 +4926,7 @@ async function sendNow(text, echo = true) {
   renderQueue()
   try {
     const send = agentSendOverride || api.agentSend
-    const r = await send(state.projectId, text)
+    const r = await send(state.projectId, text, agentImagePayload(images))
     if (r && r.ok === false) throw new Error(r.error || '发送失败')
     return true
   } catch (e) {
@@ -4878,6 +4956,7 @@ async function sendNow(text, echo = true) {
       await refreshAfterRun()
     } finally {
       pendingUserEcho = ''
+      pendingUserImages = []
     }
     /*
      * 这一轮跑完，队列里可能还压着话 —— 必须在这里推一把。
@@ -4953,7 +5032,8 @@ async function queuePump() {
       if (!item) break
       item.sending = true
       renderQueue()
-      const ok = await sendNow(item.text)
+      const ok = await sendNow(item.text, true, item.images || [])
+      if (ok) releaseAgentImages(item.images)
       if (!ok) {
         // 发失败就放回原位，别悄悄吞掉用户的话
         item.sending = false
@@ -4969,26 +5049,33 @@ async function queuePump() {
   }
 }
 
-function queuePush(text) {
+function queuePush(text, images = []) {
   const t = String(text || '').trim()
-  if (!t) return
-  QUEUE.push({ text: t })
+  if (!t && !images.length) return
+  QUEUE.push({ text: t, images })
   renderQueue()
 }
 
 /** 发一条：忙就排队，不忙就直接发。 */
 async function submit() {
   const input = $('#input')
-  const text = String(input.value || '').trim()
-  if (!text) return
-  if (!state.projectId) return toast('先选一本书', 'error')
+  const images = agentImageComposer?.take() || []
+  const typed = String(input.value || '').trim()
+  if (!typed && !images.length) return
+  if (!state.projectId) {
+    agentImageComposer?.restore(images)
+    return toast('先选一本书', 'error')
+  }
+  const text = typed || '请查看我附上的图片，并根据图片内容回应。'
   input.value = ''
   if (state.agentBusy) {
-    queuePush(text)
+    queuePush(text, images)
     return
   }
-  appendMessage('user', text)
-  await sendNow(text, false)
+  appendMessage('user', text, '', null, false, images)
+  const ok = await sendNow(text, false, images)
+  if (ok) releaseAgentImages(images)
+  else agentImageComposer?.restore(images)
   await queuePump()
 }
 
@@ -5165,9 +5252,11 @@ function bindAgentEvents() {
     if (e.type === 'thinking') {
       // 不限步数时主进程发 Infinity —— 只报当前步，别拼出「第 3/Infinity 步」。
       const cap = Number(e.maxSteps)
-      const label = Number.isFinite(cap) && cap > 0
-        ? `正在思考（第 ${e.step}/${cap} 步）`
-        : `正在思考（第 ${e.step} 步）`
+      const label = e.routeRetry
+        ? String(e.text || '正在切换路由组候选')
+        : Number.isFinite(cap) && cap > 0
+          ? `正在思考（第 ${e.step}/${cap} 步）`
+          : `正在思考（第 ${e.step} 步）`
       setStatus(label, true)
       pushTrace({ key: 'think-live', state: 'doing', kind: 'think', text: label })
       repaintTrace(box)
@@ -5655,6 +5744,17 @@ function bindNavResizer() {
 function bind() {
   bindAgentResizer()
   bindSplitResizers()
+  const tomatoWriterButton = $('#btn-tomato-writer')
+  if (tomatoWriterButton) tomatoWriterButton.onclick = async () => {
+    tomatoWriterButton.disabled = true
+    try {
+      unwrap(await api.tomatoWriterOpen())
+    } catch (error) {
+      toast(`番茄作家专区打开失败：${error.message || error}`, 'error')
+    } finally {
+      tomatoWriterButton.disabled = false
+    }
+  }
   $('#btn-home').onclick = async () => {
     await flushAll()
     location.replace('home.html')
@@ -5722,6 +5822,9 @@ function bind() {
       toast(e.message, 'error')
     }
   }
+
+  const copyChapterButton = $('#btn-ch-copy')
+  if (copyChapterButton) copyChapterButton.onclick = () => copyChapterText()
 
   // 正文右上角「保存」（用户 m35495）：平时 900ms 自动存一次，这个按钮是「我就要现在存」。
 $('#btn-ch-save').onclick = async () => {
@@ -5799,6 +5902,11 @@ $('#btn-ch-del').onclick = async () => {
   }
 
   const ta = $('#ch-text')
+  ta.addEventListener('select', paintSelectedStat)
+  ta.addEventListener('keyup', paintSelectedStat)
+  ta.addEventListener('pointerup', paintSelectedStat)
+  ta.addEventListener('focus', paintSelectedStat)
+  ta.addEventListener('blur', paintSelectedStat)
   ta.oninput = () => {
     state.text = ta.value
     paintStat()
@@ -5845,6 +5953,13 @@ $('#btn-ch-del').onclick = async () => {
   $('#btn-add-char').onclick = newCharacter
 
   const input = $('#input')
+  agentImageComposer ||= createAgentImageComposer({
+    input,
+    button: $('#agent-image-pick'),
+    fileInput: $('#agent-image-files'),
+    preview: $('#agent-image-preview'),
+    onError: (message) => toast(message, 'warn'),
+  })
   input.onkeydown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()

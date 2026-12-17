@@ -1,0 +1,232 @@
+const MAX_IMAGES = 6
+const MAX_SOURCE_BYTES = 32 * 1024 * 1024
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024
+const MAX_TOTAL_BYTES = 18 * 1024 * 1024
+const MAX_SIDE = 2048
+const ALLOWED_MIME = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+const MIME_BY_EXTENSION = new Map([
+  ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'], ['.png', 'image/png'],
+  ['.webp', 'image/webp'], ['.gif', 'image/gif'],
+])
+
+function imageMime(file) {
+  const declared = String(file?.type || '').toLowerCase()
+  if (ALLOWED_MIME.has(declared)) return declared
+  const name = String(file?.name || '').toLowerCase()
+  const ext = name.slice(name.lastIndexOf('.'))
+  return MIME_BY_EXTENSION.get(ext) || ''
+}
+
+function canvasBlob(canvas, type, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('图片压缩失败')), type, quality)
+  })
+}
+
+function bytesToBase64(bytes) {
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize))
+  }
+  return btoa(binary)
+}
+
+async function normalizedBlob(file, mimeType) {
+  if (file.size > MAX_SOURCE_BYTES) throw new Error(`「${file.name}」超过 32 MB，先缩小图片再添加`)
+  if (typeof createImageBitmap !== 'function') return file
+
+  let bitmap
+  try {
+    bitmap = await createImageBitmap(file)
+    const side = Math.max(bitmap.width, bitmap.height)
+    const scale = Math.min(1, MAX_SIDE / Math.max(1, side))
+    const shouldEncode = scale < 1 || file.size > 5 * 1024 * 1024 || mimeType === 'image/gif'
+    if (!shouldEncode) return file
+
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale))
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+    const ctx = canvas.getContext('2d', { alpha: mimeType === 'image/png' })
+    if (!ctx) throw new Error('无法解码图片')
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+
+    // 保留 PNG 透明通道；其他格式转 JPEG，缩小请求体并兼容更多视觉模型。
+    const outType = mimeType === 'image/png' ? 'image/png' : 'image/jpeg'
+    let blob = await canvasBlob(canvas, outType, 0.86)
+    if (blob.size > MAX_IMAGE_BYTES && outType !== 'image/png') {
+      blob = await canvasBlob(canvas, outType, 0.72)
+    }
+    if (blob.size > MAX_IMAGE_BYTES) {
+      const smaller = document.createElement('canvas')
+      smaller.width = Math.max(1, Math.round(canvas.width * 0.72))
+      smaller.height = Math.max(1, Math.round(canvas.height * 0.72))
+      const smallerCtx = smaller.getContext('2d', { alpha: mimeType === 'image/png' })
+      if (!smallerCtx) throw new Error('无法压缩图片')
+      smallerCtx.drawImage(canvas, 0, 0, smaller.width, smaller.height)
+      blob = await canvasBlob(smaller, outType, 0.72)
+    }
+    return blob
+  } catch (error) {
+    if (error instanceof Error && /超过 32 MB/.test(error.message)) throw error
+    // 某些 GIF/WebP 解码器不支持 createImageBitmap：原图仍可由模型读取。
+    return file
+  } finally {
+    try { bitmap?.close() } catch { /* 已释放 */ }
+  }
+}
+
+async function prepareImage(file) {
+  const mimeType = imageMime(file)
+  if (!mimeType) throw new Error(`「${file.name || '图片'}」格式不支持，请选 JPG、PNG、WebP 或 GIF`)
+  const blob = await normalizedBlob(file, mimeType)
+  if (blob.size > MAX_IMAGE_BYTES) throw new Error(`「${file.name}」压缩后仍超过 12 MB`)
+  const bytes = new Uint8Array(await blob.arrayBuffer())
+  return {
+    name: String(file.name || 'image').slice(0, 160),
+    mimeType: blob.type && ALLOWED_MIME.has(blob.type) ? blob.type : mimeType,
+    dataBase64: bytesToBase64(bytes),
+    previewUrl: URL.createObjectURL(blob),
+    sizeBytes: bytes.byteLength,
+  }
+}
+
+export function releaseAgentImages(images) {
+  for (const image of Array.isArray(images) ? images : []) {
+    if (image?.previewUrl) {
+      try { URL.revokeObjectURL(image.previewUrl) } catch { /* 页面关闭 */ }
+    }
+  }
+}
+
+export function agentImagePayload(images) {
+  return (Array.isArray(images) ? images : []).map(({ name, mimeType, dataBase64 }) => ({
+    name: String(name || 'image'),
+    mimeType: String(mimeType || ''),
+    dataBase64: String(dataBase64 || ''),
+  }))
+}
+
+export function renderAgentImages(images, mediaUrl = () => '') {
+  const rows = (Array.isArray(images) ? images : []).filter((image) => image && (image.previewUrl || image.dataBase64 || image.path))
+  if (!rows.length) return null
+  const wrap = document.createElement('div')
+  wrap.className = 'bubble-images'
+  for (const image of rows) {
+    const img = document.createElement('img')
+    img.alt = String(image.name || '用户图片')
+    img.title = img.alt
+    img.loading = 'lazy'
+    img.src = image.previewUrl || (image.path ? mediaUrl(image.path) : `data:${image.mimeType};base64,${image.dataBase64}`)
+    wrap.appendChild(img)
+  }
+  return wrap
+}
+
+export function createAgentImageComposer({ input, button, fileInput, preview, onError = () => {} } = {}) {
+  let pending = []
+  const report = (error) => {
+    try { onError(String(error?.message || error || '图片添加失败')) } catch { /* 提示故障不影响输入 */ }
+  }
+  const paint = () => {
+    if (!preview) return
+    preview.replaceChildren()
+    preview.hidden = pending.length === 0
+    for (const image of pending) {
+      const chip = document.createElement('div')
+      chip.className = 'composer-image-chip'
+      const img = document.createElement('img')
+      img.src = image.previewUrl
+      img.alt = image.name
+      img.title = image.name
+      chip.appendChild(img)
+      const remove = document.createElement('button')
+      remove.className = 'composer-image-remove'
+      remove.type = 'button'
+      remove.textContent = '×'
+      remove.title = `移除 ${image.name}`
+      remove.onclick = () => {
+        pending = pending.filter((item) => item !== image)
+        releaseAgentImages([image])
+        paint()
+      }
+      chip.appendChild(remove)
+      preview.appendChild(chip)
+    }
+    if (button) button.textContent = pending.length ? `＋ 图片 ${pending.length}/${MAX_IMAGES}` : '＋ 图片'
+  }
+
+  const addFiles = async (fileList) => {
+    const files = Array.from(fileList || []).filter((file) => imageMime(file))
+    if (!files.length) return
+    const room = Math.max(0, MAX_IMAGES - pending.length)
+    if (!room) return report(`一条消息最多附 ${MAX_IMAGES} 张图片`)
+    if (files.length > room) report(`最多再添加 ${room} 张图片，超出的文件已跳过`)
+    let total = pending.reduce((sum, image) => sum + image.sizeBytes, 0)
+    for (const file of files.slice(0, room)) {
+      try {
+        const image = await prepareImage(file)
+        if (total + image.sizeBytes > MAX_TOTAL_BYTES) {
+          releaseAgentImages([image])
+          report('一条消息的图片总大小不能超过 18 MB')
+          continue
+        }
+        total += image.sizeBytes
+        pending.push(image)
+        paint()
+      } catch (error) {
+        report(error)
+      }
+    }
+  }
+
+  if (button && fileInput) button.addEventListener('click', () => fileInput.click())
+  if (fileInput) fileInput.addEventListener('change', () => {
+    void addFiles(fileInput.files)
+    fileInput.value = ''
+  })
+  if (input) {
+    input.addEventListener('paste', (event) => {
+      const items = Array.from(event.clipboardData?.items || [])
+      const files = items.filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+        .map((item) => item.getAsFile()).filter(Boolean)
+      if (!files.length) return
+      const text = event.clipboardData?.getData('text/plain') || ''
+      if (text) input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end')
+      event.preventDefault()
+      void addFiles(files)
+    })
+    input.addEventListener('dragover', (event) => {
+      if (!Array.from(event.dataTransfer?.files || []).some((file) => file.type.startsWith('image/'))) return
+      event.preventDefault()
+      input.classList.add('image-drop-active')
+    })
+    input.addEventListener('dragleave', () => input.classList.remove('image-drop-active'))
+    input.addEventListener('drop', (event) => {
+      input.classList.remove('image-drop-active')
+      const files = Array.from(event.dataTransfer?.files || []).filter((file) => file.type.startsWith('image/'))
+      if (!files.length) return
+      event.preventDefault()
+      void addFiles(files)
+    })
+  }
+
+  return {
+    take() {
+      const result = pending
+      pending = []
+      paint()
+      return result
+    },
+    restore(images) {
+      const restored = Array.isArray(images) ? images : []
+      pending = [...restored, ...pending]
+      paint()
+    },
+    clear() {
+      releaseAgentImages(pending)
+      pending = []
+      paint()
+    },
+  }
+}

@@ -291,10 +291,24 @@ export async function listSkills(mode = 'drama') {
   out.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
   return out
 }
-/** 读一个 skill 的正文。找不到时把现有的列出来，省得它瞎猜名字。 */
-export async function readSkill(name, { maxChars = 12000, mode = 'drama' } = {}) {
+/** 校验 skill 内附文件的相对路径；引用文件只能留在该 skill 自己的目录内。 */
+function safeSkillFilePath(file) {
+  const raw = String(file ?? '').trim().replace(/\\/g, '/')
+  if (!raw || raw.startsWith('/') || /^[a-zA-Z]:/.test(raw) || raw.includes('\0')) {
+    throw new Error('skill 附件路径必须是非空的相对路径')
+  }
+  const parts = raw.split('/')
+  if (parts.some((part) => !part || part === '.' || part === '..')) {
+    throw new Error('skill 附件路径不能包含空目录、. 或 ..')
+  }
+  return parts.join('/')
+}
+
+/** 读一个 skill 的正文或其目录内的附属文件。找不到时列出当前模式已有技能。 */
+export async function readSkill(name, { maxChars = 12000, mode = 'drama', file = '' } = {}) {
   const want = String(name || '').trim().toLowerCase()
   if (!want) throw new Error('要给一个 skill 名字，比如 read_skill("manju-shot-video-prompt")')
+  const relativeFile = file ? safeSkillFilePath(file) : ''
   const off = disabledSet(mode)
   const wantMode = normalizeMode(mode)
   const otherMode = wantMode === 'novel' ? 'drama' : 'novel'
@@ -335,10 +349,40 @@ export async function readSkill(name, { maxChars = 12000, mode = 'drama' } = {})
           : otherMode
     const scope = scopes[hit] || factoryDefault(hit) || home || 'common'
     if (scope !== 'common' && scope !== wantMode) continue
-    const { meta, body } = parseSkill(text)
+    let resultText = ''
+    if (!relativeFile || relativeFile === 'SKILL.md') {
+      resultText = parseSkill(text).body
+    } else {
+      const skillRoot = path.resolve(dir, hit)
+      const target = path.resolve(skillRoot, relativeFile)
+      const rel = path.relative(skillRoot, target)
+      if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        throw new Error('skill 附件路径必须位于该 skill 目录内')
+      }
+      const rootReal = await fs.realpath(skillRoot)
+      const targetReal = await fs.realpath(target)
+      const realRel = path.relative(rootReal, targetReal)
+      if (realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+        throw new Error('skill 附件不能指向 skill 目录以外')
+      }
+      const st = await fs.stat(targetReal)
+      if (!st.isFile()) throw new Error(`skill 附件不是文件：${relativeFile}`)
+      if (st.size > 10 * 1024 * 1024) throw new Error('skill 附件超过 10MB，拒绝载入')
+      resultText = await fs.readFile(targetReal, 'utf8')
+      if (resultText.includes('\0')) throw new Error('skill 附件不是 UTF-8 文本文件')
+    }
     const clipped =
-      body.length > maxChars ? `${body.slice(0, maxChars)}\n\n（正文太长，这里截到 ${maxChars} 字）` : body
-    return { name: meta.name || hit, description: meta.description || '', text: clipped }
+      resultText.length > maxChars
+        ? `${resultText.slice(0, maxChars)}\n\n（正文太长，这里截到 ${maxChars} 字）`
+        : resultText
+    return {
+      name: m0.name || hit,
+      description: m0.description || '',
+      file: relativeFile || 'SKILL.md',
+      chars: resultText.length,
+      truncated: resultText.length > maxChars,
+      text: clipped,
+    }
   }
   const all = await listSkills(mode)
   const where = wantMode === 'novel' ? '小说模式（通用 + 小说专用）' : '短剧模式（通用 + 短剧专用）'

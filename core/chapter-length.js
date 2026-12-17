@@ -1,4 +1,4 @@
-const MAX_REWRITES = 3
+export const MAX_CHAPTER_REWRITES = 3
 
 /** 给模型的拒稿反馈。字数按去空白后的字符数计，与手稿统计同口径。 */
 export function chapterLengthRetryFeedback({ actual, target, missing, rewrite }) {
@@ -14,14 +14,14 @@ export function chapterLengthRetryFeedback({ actual, target, missing, rewrite })
  * 反复请求模型，直到正文达到硬性下限；耗尽预算时抛错，调用方尚未落库。
  * maxRewrites 是初次生成之后的重写次数，硬上限为 3，避免无界模型调用。
  */
-export async function generateChapterAtLeastTarget({ target, generate, countChars, maxRewrites = MAX_REWRITES } = {}) {
+export async function generateChapterAtLeastTarget({ target, generate, countChars, maxRewrites = MAX_CHAPTER_REWRITES } = {}) {
   const floor = Math.max(0, Math.floor(Number(target) || 0))
   if (!floor) throw new Error('章节目标字数无效，无法校验模型正文')
   if (typeof generate !== 'function' || typeof countChars !== 'function') {
     throw new TypeError('章节字数兜底缺少 generate 或 countChars')
   }
 
-  const rewrites = Math.max(0, Math.min(MAX_REWRITES, Math.floor(Number(maxRewrites) || 0)))
+  const rewrites = Math.max(0, Math.min(MAX_CHAPTER_REWRITES, Math.floor(Number(maxRewrites) || 0)))
   let feedback = ''
   let last = { text: '', chars: 0, missing: floor }
 
@@ -35,7 +35,7 @@ export async function generateChapterAtLeastTarget({ target, generate, countChar
 
     last = { text, chars, missing }
     if (attempt === rewrites) break
-    feedback = chapterLengthRetryFeedback({ ...last, target: floor, rewrite: attempt + 1 })
+    feedback = chapterLengthRetryFeedback({ actual: last.chars, target: floor, missing: last.missing, rewrite: attempt + 1 })
   }
 
   throw new Error(

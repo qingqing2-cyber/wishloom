@@ -39,9 +39,11 @@ import {
   generateShotAudio,
 } from '../project-flow.js'
 import * as manuscript from '../manuscript.js'
+import { normalizeMode } from '../modes.js'
 import { chapterPosition, assertChapterName, CHAPTER_ORDER_NOTE } from '../chapter-identity.js'
 import * as blueprint from '../blueprint.js'
 import * as threads from '../threads.js'
+import { TOMATO_BROWSER_TOOLS } from './tools-tomato-browser.js'
 import * as library from '../library.js'
 import * as novelDoc from '../novel-doc.js'
 import { removeDraftWithRecord } from '../jianying/index.js'
@@ -290,11 +292,11 @@ const READ_TOOLS = [
     label: '看有哪些 skill',
     desc:
       '列出这台机器上装好的 skill（一套套成套的做法，比如怎么拆分镜、怎么写视频提示词、怎么修图）。' +
-      '挑不出工具、或不确定某类活该怎么干时，先看这里，再 read_skill 把那一套读进来照着做。' +
-      '**只看得到当前模式自己那套**：短剧模式读 skills/，小说模式读 skills-novel/，两边不互通。',
+      '当前请求已经附带本模式实时可用技能目录；任务匹配描述或用户点名时，无需提醒就主动 read_skill 读正文再做。' +
+      '需要重新查目录时使用本工具。短剧与小说技能按 scope 隔离，标为 common 的技能可跨模式使用。',
     params: {},
     run: async (ctx) => {
-      const mode = ctx?.mode || 'drama'
+      const mode = normalizeMode(ctx?.projectMode || ctx?.mode || 'drama')
       const all = await listSkills(mode)
       const where = mode === 'novel' ? '小说模式（skills-novel/）' : '短剧模式（skills/）'
       const on = all.filter((s) => s.enabled !== false)
@@ -308,11 +310,14 @@ const READ_TOOLS = [
       return ok(`能用 ${on.length} 个 skill${all.length > on.length ? `（另有 ${all.length - on.length} 个被停用）` : ''}`, {
         mode,
         skills: on.map((s) => ({
-          name: s.name,
-          about: clip(s.description || '（这个 skill 没写 description）', 120),
+          name: s.dir,
+          dir: s.dir,
+          displayName: s.name,
+          about: String(s.description || '（这个 skill 没写 description）'),
+          scope: s.scope,
           relevent: s.score > 0 ? (mode === 'novel' ? '跟写作有关' : '跟漫剧有关') : '(可能无关)',
         })),
-        hint: '要看某一个的正文：read_skill({name:"…"})',
+        hint: '按 name/dir 字段调用 read_skill({name:"…"})；displayName 仅用于展示。',
       })
     },
   },
@@ -322,16 +327,22 @@ const READ_TOOLS = [
     label: '读一套做法',
     desc:
       '把一个 skill 的正文读进来（里面有步骤、表格、硬规则、现成的模板），然后照它做。' +
-      '**这是「按某套成熟做法干活」的入口**：拆分镜、写角色描述、写视频提示词、配音、修图，都有对应的 skill。' +
-      '名字不确定就先 list_skills。小说模式读不到短剧那套 skill，反过来也一样。',
-    params: { name: 'skill 名字，例如 manju-shot-video-prompt' },
+      '需要读取该 skill 附带的参考文档时，可传 skill 目录内的相对路径 file（例如 references/pov-guide.md）。' +
+      '**这是「按某套成熟做法干活」的入口**：任务匹配 Skill 适用描述或用户点名时，无需提醒就主动读取并按正文执行。' +
+      'name 使用技能目录调用标识；正文不在当前上下文时重新读取，需要 Skill 内参考文档时传 file 相对路径。',
+    params: { name: 'skill 名字，例如 manju-shot-video-prompt', file: '可选：skill 内相对文件路径，例如 references/pov-guide.md' },
     run: async (ctx, a) => {
       const name = String(a?.name ?? a?.skill ?? '').trim()
       if (!name) return bad('要给名字，例如 read_skill({name:"manju-shot-video-prompt"})')
       try {
-        const s = await readSkill(name, { mode: ctx?.mode || 'drama' })
-        return ok(`skill · ${s.name}`, {
+        const file = String(a?.file ?? '').trim()
+        const mode = normalizeMode(ctx?.projectMode || ctx?.mode || 'drama')
+        const s = await readSkill(name, { mode, file })
+        return ok(`skill · ${s.name}${file ? ` / ${file}` : ''}`, {
           about: clip(s.description, 160),
+          file: s.file,
+          chars: s.chars,
+          truncated: s.truncated,
           text: s.text,
         })
       } catch (e) {
@@ -402,7 +413,7 @@ const READ_TOOLS = [
     name: 'project_info',
     kind: 'read',
     label: '看项目总览',
-    desc: '看一眼这个项目的整体情况：多少章、多少角色、多少镜头、每个阶段做到哪了。**每次开工第一条**，别猜。',
+    desc: '看一眼这个项目的整体情况：多少章、多少角色、多少镜头、每个阶段做到哪了。小说项目还返回本书详情（简介、题材等）。**每次开工第一条**，别猜。',
     params: {},
     run: async (ctx) => {
       const p = await readProject(ctx.projectId)
@@ -419,6 +430,7 @@ const READ_TOOLS = [
             characters: (p.characters ?? []).length, shots: shots.length,
             style: p.style, aspectRatio: p.aspectRatio, stage: p.stage,
             images: withImg, videos: withVid, audios: withAud,
+            ...(ctx?.mode === 'novel' ? { detail: novelDoc.readDoc(ctx.projectId).detail } : {}),
           },
         },
       )
@@ -460,20 +472,23 @@ const READ_TOOLS = [
     label: '读一章正文',
     desc:
       '读一章的正文全文。拆角色、拆分镜、写台词都要先读它。正文很长时会截断并告诉你总字数。' +
-      '（小说模式里读的是 章节/*.md 的手稿，等价于 read_manuscript。）',
-    params: { chapter: '章节 id（如 C01）或名字；不传 = 第一章' },
+      '（小说模式里读的是磁盘手稿，等价于 read_manuscript，可用 offset/limit 分页读全。）',
+    params: {
+      chapter: '章节 id（如 C01）或名字；不传 = 第一章',
+      offset: '小说正文起始字符偏移，默认 0；继续读取时使用上次返回的 nextOffset',
+      limit: '小说正文每次最多返回多少字符，默认 9000，上限 9000',
+    },
     run: async (ctx, a) => {
-      const p = await readProject(ctx.projectId)
-      // 章可以不传（默认第一章），也可以叫 chapterId / ch / chapterName
+      // 章可以不传（默认第一章），也可以叫 chapterId / ch / chapterName。
       const ref = a.chapter ?? a.chapterId ?? a.ch ?? a.chapterName ?? a.id
+      // 小说统一走磁盘手稿与分页，避免另一个入口只读到长章的前半段。
+      if (ctx?.mode === 'novel') {
+        return NOVEL_TOOLS.find((tool) => tool.name === 'read_manuscript').run(ctx, { ...a, chapter: ref })
+      }
+      const p = await readProject(ctx.projectId)
       const ch = pickChapter(p, ref)
       if (!ch) return bad(`找不到这一章：${ref ?? '（没给章）'}。传章名或章 id，不传就写第一章。`)
-      // 双模式：小说项目的正文在磁盘上，短剧项目在卡上的 source 里。
-      // 走错来源的后果不是「读不到」，是「读到空的然后重写一遍」，把作者的稿子盖掉。
-      const novel = ctx?.mode === 'novel'
-      const src = novel
-        ? String(manuscript.readChapterText(ctx.projectId, ch.id) || '').trim()
-        : String(ch.source || '').trim()
+      const src = String(ch.source || '').trim()
       if (!src) return bad(`「${ch.name}」还没有正文`)
       return ok(`读完了「${ch.name}」，正文 ${src.length} 字`, {
         chapter: { id: ch.id, name: ch.name, chars: src.length, shots: (ch.shotIds ?? []).length },
@@ -1113,21 +1128,31 @@ const NOVEL_TOOLS = [
     name: 'read_manuscript',
     kind: 'read',
     label: '读一章正文',
-    desc: '把某一章的正文读进来。接着写、改稿、查前后矛盾之前都要先读。正文很长时会截断并告诉你还剩多少字。',
-    params: { chapter: '章节 id（如 C01）或章名；不传 = 第一章' },
+    desc: '读取磁盘上的章节正文原文，不改稿。长章按 offset/limit 分页；nextOffset 不为 null 时继续读取，按顺序拼接 text 才是完整正文，不得只上传首段。',
+    params: {
+      chapter: '章节 id（如 C01）或章名；不传 = 第一章',
+      offset: '从第几个字符开始读取（从 0 算起），默认 0；下一段用返回的 nextOffset',
+      limit: '每段最多返回的字符数，默认及上限为 9000',
+    },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
       const ch = pickChapter(p, a.chapter)
       if (!ch) return bad(`找不到这一章：${a.chapter}`)
-      const text = manuscript.readChapterText(ctx.projectId, ch.id)
+      const text = manuscript.readChapterText(ctx.projectId, ch.id, p)
       if (!text.trim()) return bad(`「${ch.name}」还是空的，还没写`)
+      const offset = Math.min(text.length, Math.max(0, Math.floor(Number(a.offset) || 0)))
+      const limit = Math.max(1, Math.min(9000, Math.floor(Number(a.limit) || 9000)))
+      const page = text.slice(offset, offset + limit)
+      const end = offset + page.length
+      const nextOffset = end < text.length ? end : null
       const st = manuscript.chapterStats(text)
-      return ok(`读完了「${ch.name}」，${st.chars} 字`, {
+      return ok(`「${ch.name}」全文 ${st.chars} 字，本次读取 ${page.length} 字符${nextOffset === null ? '，已到章末' : `；请用 offset=${nextOffset} 继续读全`}`, {
         chapter: { id: ch.id, name: ch.name, chars: st.chars, paragraphs: st.paragraphs, dialogue: st.dialogue },
-        text:
-          text.length > 9000
-            ? `${text.slice(0, 9000)}\n\n（后面还有 ${text.length - 9000} 字没给。要看后半段，说清楚要哪一段。）`
-            : text,
+        text: page,
+        offset,
+        nextOffset,
+        totalLength: text.length,
+        truncated: nextOffset !== null,
       })
     },
   },
@@ -1155,8 +1180,8 @@ const NOVEL_TOOLS = [
       if (!length.ok) {
         return bad(
           `正文字数不足，系统已拒绝保存：当前 ${length.chars} 字，目标至少 ${length.target} 字，还差 ${length.missing} 字。` +
-          `请补写至至少 ${length.target} 字，再重新调用 write_manuscript 提交完整正文。计数不含空白。`,
-          { length },
+          `请重写本章完整正文至至少 ${length.target} 字，再重新调用 write_manuscript 提交。计数不含空白。`,
+          { code: 'CHAPTER_LENGTH', chapterId: ch.id, length },
         )
       }
       const stats = manuscript.chapterStats(text)
@@ -2811,6 +2836,7 @@ export const TOOLS = [
   ...OPS_TOOLS,
   ...FS_TOOLS,
   ...ALIAS_TOOLS,
+  ...TOMATO_BROWSER_TOOLS,
   // 只读的搜索（grep / glob）：三个模式都能用，所以不进 MAINTAIN_ONLY。
   ...SEARCH_TOOLS,
   // 能力包（core/dsh-lite）的工具。静态拼进来，因为 BY_NAME 在模块加载时就定型了。
@@ -2824,6 +2850,26 @@ export const TOOLS = [
  * audit_manuscript / list_manuscript / write_manuscript 都是纯写作的活。
  */
 const NOVEL_ONLY = new Set(NOVEL_TOOLS.map((t) => t.name))
+const TOMATO_BROWSER_ONLY = new Set(TOMATO_BROWSER_TOOLS.map((t) => t.name))
+/** The Tomato publisher may read only the currently selected local novel project. */
+const TOMATO_PUBLISH_LOCAL_READ_ONLY = new Set([
+  'project_info',
+  'list_chapters',
+  'read_chapter',
+  'list_characters',
+  'read_character',
+  'list_manuscript',
+  'read_manuscript',
+  'read_blueprint',
+  'list_threads',
+  'list_doc_entries',
+  'read_doc_entry',
+  'list_library',
+  'read_library_doc',
+  'search_library',
+  'tool_read',
+])
+const TOMATO_PUBLISH_LOCAL_READ_TOOLS = TOOLS.filter((tool) => TOMATO_PUBLISH_LOCAL_READ_ONLY.has(tool.name) && tool.kind === 'read')
 
 /**
  * 只有短剧模式能用的工具名 —— 出图、出视频、配音、剪辑、拆分镜、章板、流程桥。
@@ -2961,18 +3007,22 @@ function planModeOn() {
   }
 }
 
-export function toolsForMode(mode = 'drama') {
+export function toolsForMode(mode = 'drama', flavor = '') {
   const off = offCapNames()
   const plan = planModeOn()
   const usable = (t) => !off.has(t.name) && !(plan && isWriteTool(t))
   if (mode === 'maintain') return MAINTAIN_ALL.filter(usable)
+  if (mode === 'novel' && flavor === 'tomato-publish') {
+    return [...TOMATO_BROWSER_TOOLS, ...TOMATO_PUBLISH_LOCAL_READ_TOOLS].filter(usable)
+  }
   const novel = mode === 'novel'
   return TOOLS.filter(
-    (t) => usable(t) && (novel ? !DRAMA_ONLY.has(t.name) : !NOVEL_ONLY.has(t.name)) && !MAINTAIN_ONLY.has(t.name),
+    (t) => usable(t) && !TOMATO_BROWSER_ONLY.has(t.name) &&
+      (novel ? !DRAMA_ONLY.has(t.name) : !NOVEL_ONLY.has(t.name)) && !MAINTAIN_ONLY.has(t.name),
   )
 }
 
-export function toolByName(name, mode = 'drama') {
+export function toolByName(name, mode = 'drama', flavor = '') {
   const t = BY_NAME.get(String(name)) || null
   if (!t) return null
   if (offCapNames().has(t.name)) return null
@@ -2980,6 +3030,10 @@ export function toolByName(name, mode = 'drama') {
   // 并附上当前能用的清单 —— 模型下一轮就会改成「先写方案」。
   if (planModeOn() && isWriteTool(t)) return null
   if (mode === 'maintain') return MAINTAIN_ALL.includes(t) ? t : null
+  if (mode === 'novel' && flavor === 'tomato-publish') {
+    return TOMATO_BROWSER_ONLY.has(t.name) || TOMATO_PUBLISH_LOCAL_READ_TOOLS.includes(t) ? t : null
+  }
+  if (TOMATO_BROWSER_ONLY.has(t.name)) return null
   if (MAINTAIN_ONLY.has(t.name)) return null
   const novel = mode === 'novel'
   if (novel && DRAMA_ONLY.has(t.name)) return null
@@ -3017,14 +3071,14 @@ function expandWords(words) {
   return out
 }
 
-export function suggestTools(name, mode = 'drama', limit = 3) {
+export function suggestTools(name, mode = 'drama', limit = 3, flavor = '') {
   const raw = String(name || '').toLowerCase().trim()
   if (!raw) return []
   const parts = raw.split(/[^a-z0-9]+/).filter((p) => p.length >= 3)
   if (!parts.length) return []
   const want = expandWords(parts)
   const scored = []
-  for (const t of toolsForMode(mode)) {
+  for (const t of toolsForMode(mode, flavor)) {
     const nm = t.name.toLowerCase()
     if (nm === raw) continue
     const have = nm.split('_')
@@ -3048,8 +3102,8 @@ export function toolKind(name) {
  * 把工具表写成给模型看的说明书。
  * 只写 name / kind / desc / params —— 不写 run，那是代码，模型不需要看。
  */
-export function toolCatalog({ only = null, mode = 'drama' } = {}) {
-  const pool = toolsForMode(mode)
+export function toolCatalog({ only = null, mode = 'drama', flavor = '' } = {}) {
+  const pool = toolsForMode(mode, flavor)
   const list = only ? pool.filter((t) => only.includes(t.name)) : pool
   return list
     .map((t) => {

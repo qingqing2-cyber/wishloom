@@ -682,6 +682,14 @@ body.nm-dragging * { cursor: col-resize !important; }
 .ch-vol::-webkit-outer-spin-button,
 .ch-vol::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 .ch-vol:focus { color: var(--fg); border-bottom-color: var(--accent-line); outline: none; }
+.ch-selected-stat {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ch-selected-stat[hidden] { display: none; }
 .ch-stat {
   flex: none;
   font-size: 11.5px;

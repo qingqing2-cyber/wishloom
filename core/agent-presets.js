@@ -75,6 +75,16 @@ export const BUILTIN_PRESETS = Object.freeze([
     builtin: true,
   },
   {
+    id: 'tomato-publisher',
+    name: '番茄发布',
+    scope: 'novel',
+    runner: 'novel',
+    flavor: 'tomato-publish',
+    promptFile: 'tomato-publisher-agent',
+    description: '专管番茄作家专区里的建书、章节填写与发布；可只读当前本地小说项目作为上传来源，不修改本地稿件。',
+    builtin: true,
+  },
+  {
     id: 'maintainer',
     name: '维护者',
     scope: 'any',

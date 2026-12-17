@@ -15,7 +15,9 @@
  * 所以 plan 这一档也要停 —— 决定书错了，剪出来的片子就是错到底。
  */
 
-import { readProject, writeProject, loadConfig, resolveLlm, dataRoot } from '../store.js'
+import { readProject, writeProject, loadConfig, resolveLlm, dataRoot, projectPath } from '../store.js'
+import path from 'node:path'
+import { storeAgentImages } from '../agent-images.js'
 import { chat } from '../llm.js'
 import { overlay } from '../prompt-loader.js'
 import { promptFileForRunner } from '../agent-presets.js'
@@ -65,6 +67,7 @@ export async function editorState(projectId) {
     history: (st.history ?? []).map((m) => ({
       role: m.role,
       text: m.text ?? '',
+      images: Array.isArray(m.images) ? m.images.map((image) => ({ name: image.name, mimeType: image.mimeType, path: path.resolve(projectPath(projectId), image.path || ''), sizeBytes: image.sizeBytes })) : [],
       at: m.at,
       tool: m.tool ?? '',
       kind: m.kind ?? '',
@@ -102,10 +105,11 @@ export async function editorSetChapter(projectId, chapterId) {
 
 // ------------------------------------------------------------------ 人说话
 
-export async function editorSend(projectId, userText, { providerId, onEvent, signal } = {}) {
+export async function editorSend(projectId, userText, { providerId, onEvent, signal, images = [] } = {}) {
   const st = await readEditorState(projectId)
   const text = String(userText ?? '').trim()
-  if (text) st.history.push({ role: 'user', text, at: Date.now() })
+  const attachments = await storeAgentImages(projectId, images, 'editor')
+  if (text || attachments.length) st.history.push({ role: 'user', text, images: attachments, at: Date.now() })
   if (providerId) st.providerId = providerId
   st.pending = null
   st.turns = (st.turns ?? 0) + 1
@@ -428,7 +432,7 @@ async function askModel(projectId, st, providerId, signal) {
   const historyText = hist
     .map((m, i) => {
       const near = i >= hist.length - RECENT
-      if (m.role === 'user') return `【人】${near ? m.text : clipText(m.text, 120)}`
+      if (m.role === 'user') return `【人】${near ? m.text : clipText(m.text, 120)}${m.images?.length ? `\n【附带图片 ${m.images.length} 张】` : ''}`
       if (m.role === 'assistant') {
         return m.tool
           ? `【你】${near ? m.text || '' : clipText(m.text, 120)}（接着要做：${m.tool}）`
@@ -438,6 +442,20 @@ async function askModel(projectId, st, providerId, signal) {
       return `【工具结果：${m.tool || '系统'}】${m.ok === false ? '❌ ' : ''}${near ? body : clipText(body, 140)}`
     })
     .join('\n')
+
+  // 把最近的用户附图随上下文一起交给剪辑师；总计最多 6 张 / 18 MB。
+  const requestImages = []
+  let imageBytes = 0
+  for (let i = hist.length - 1; i >= 0 && requestImages.length < 6; i -= 1) {
+    const message = hist[i]
+    if (message?.role !== 'user' || !Array.isArray(message.images)) continue
+    for (const image of message.images) {
+      const size = Math.max(0, Number(image?.sizeBytes) || 0)
+      if (!image?.path || !size || requestImages.length >= 6 || imageBytes + size > 18 * 1024 * 1024) continue
+      requestImages.push(image)
+      imageBytes += size
+    }
+  }
 
   // 人设文件同样跟着「当前选中的预设」走（预设的 runner=editor 才用它的那份）。
   let promptFile = 'editor-agent'
@@ -470,11 +488,12 @@ async function askModel(projectId, st, providerId, signal) {
   const r = await chat({
     messages: [
       { role: 'system', content: spec.system },
-      { role: 'user', content: spec.user },
+      { role: 'user', content: spec.user, images: requestImages },
     ],
     llm,
     jsonMode: true,
     signal,
+    ctx: { projectId },
   })
   return r?.text ?? ''
 }

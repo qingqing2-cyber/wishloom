@@ -20,6 +20,7 @@ import { cloudVideo, cloudTest, cloudProbeCached } from './cloudt4.js'
 import { comyflashVideo, testComyflash } from './comyflash.js'
 import { generateFramepackVideo, testFramepack } from './framepack.js'
 import { generateH3Video, testH3Ncnn } from './h3ncnn.js'
+import { generateTelaVideo, testTelaVideo, telaVideoReady } from './tela-h3.js'
 import { magpieVideoCreate, magpieVideoStatus } from './magpie.js'
 import * as doubaoAcct from './doubao-accounts.js'
 import * as doubaoHost from './doubao-host.js'
@@ -91,9 +92,10 @@ export function listVideoProviders() {
       // 本地通道不需要 API Key：豆包桌面版走本机已登录的豆包，comfyui-video 走本机服务，
       // magpie-video 走本机网关（2026-11-21 新增，免鉴权），
       // comfyui-video-cloud 走云端 T4 隧道（2026-11-26 新增，免鉴权）
-      ready: ['doubao-desktop', 'kling-video', 'comfyui-video', 'comyflash-video', 'comyflash-video-ltx', 'framepack', 'magpie-video', 'comfyui-video-cloud', 'h3-ncnn'].includes(p.kind)
+      ready: ['doubao-desktop', 'kling-video', 'comfyui-video', 'comyflash-video', 'comyflash-video-ltx', 'framepack', 'magpie-video', 'comfyui-video-cloud', 'h3-ncnn', 'tela-h3-ref2va', 'tela-h3-fl2va'].includes(p.kind)
         ? (p.kind === 'doubao-desktop' ? (!!p.headlessPath || doubaoAcct.listAccounts().length > 0)
           : p.kind === 'comfyui-video-cloud' ? Boolean(cloudProbeCached(p.profile || 'kaggle')?.online)
+          : p.kind === 'tela-h3-ref2va' || p.kind === 'tela-h3-fl2va' ? telaVideoReady(p.kind)
           : true)
         : Boolean(p.apiKey),
       note: p.note,
@@ -324,6 +326,7 @@ export async function testVideo(providerId) {
   if (p.kind === 'framepack') return testFramepack(p)
   // H3 本地（h3-ncnn-vulkan）：本地可执行文件，免 key，检查 exe + 权重在不在
   if (p.kind === 'h3-ncnn') return testH3Ncnn(p)
+  if (p.kind === 'tela-h3-ref2va' || p.kind === 'tela-h3-fl2va') return testTelaVideo(p.kind)
   if (!p.apiKey) return { ok: false, detail: `${p.label} 还没填 API Key` }
   if (p.kind === 'siliconflow-video') {
     const r = await fetch(`${p.baseUrl}/v1/models?type=video`, {
@@ -730,10 +733,10 @@ async function asyncVideoStatus(p, id) {
 }
 
 export async function generateVideo(providerId, opts) {
-  const { prompt, imageFile, outPath, srtText, srtPath, signal, onProgress } = opts
+  const { prompt, imageFile, lastFrameFile, outPath, srtText, srtPath, signal, onProgress } = opts
   const p = resolveVideoProvider(providerId)
   // 本地通道不需要 API Key：豆包桌面版走本机已登录的豆包，comfyui-video 走本机服务
-  if (!['doubao-desktop', 'kling-video', 'comfyui-video', 'comfyui-video-cloud', 'comyflash-video', 'comyflash-video-ltx', 'framepack', 'magpie-video', 'h3-ncnn'].includes(p.kind) && !p.apiKey) {
+  if (!['doubao-desktop', 'kling-video', 'comfyui-video', 'comfyui-video-cloud', 'comyflash-video', 'comyflash-video-ltx', 'framepack', 'magpie-video', 'h3-ncnn', 'tela-h3-ref2va', 'tela-h3-fl2va'].includes(p.kind) && !p.apiKey) {
     throw new Error(`${p.label} 还没填 API Key，去「设置 → 视频通道」填一下`)
   }  if (!prompt || !String(prompt).trim()) throw new Error('这一镜没有可用的提示词')
   // 豆包画布支持纯文生视频（不需要首帧）；H3 的 ref2va 能纯文字出片（参考图可选），其余通道必须有首帧
@@ -787,6 +790,28 @@ export async function generateVideo(providerId, opts) {
     if (srtPath && srtText) srtH = writeSrt(srtText, seconds, srtPath)
     onProgress?.({ stage: '完成', pct: 100 })
     return { path: r.path, srt: srtH, seconds: Math.round(seconds * 100) / 100, duration }
+  }
+
+  // Tela MiniMax H3 的 Ref2VA / FL2VA：独立于旧的 h3-ncnn 通道，统一经本地 Tela CLI。
+  if (p.kind === 'tela-h3-ref2va' || p.kind === 'tela-h3-fl2va') {
+    const r = await generateTelaVideo(p, {
+      prompt,
+      imageFile,
+      lastFrameFile,
+      refImages: opts.refImages,
+      outPath,
+      width: opts.width,
+      height: opts.height,
+      duration,
+      seed: opts.seed,
+      signal,
+      onProgress,
+    })
+    const seconds = await probeSeconds(r.path, r.seconds || duration)
+    let srtTela = ''
+    if (srtPath && srtText) srtTela = writeSrt(srtText, seconds, srtPath)
+    onProgress?.({ stage: '完成', pct: 100 })
+    return { path: r.path, srt: srtTela, seconds: Math.round(seconds * 100) / 100, duration }
   }
 
   // ComyFlash 引擎（常驻进程，不走 ComfyUI HTTP）

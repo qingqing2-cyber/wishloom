@@ -1,5 +1,5 @@
 @echo off
-rem Data snapshot: copy the whole manju-studio data root (keep latest 5).
+rem Manual full backup only. Uses the backup directory configured in About.
 rem Keep this file pure ASCII: cmd.exe reads .cmd as GBK and mangles UTF-8 Chinese.
 setlocal
 cd /d "%~dp0"
@@ -9,5 +9,5 @@ if not exist "%EL%" (
   exit /b 1
 )
 set "ELECTRON_RUN_AS_NODE=1"
-"%EL%" "%~dp0scripts\snapshot.mjs"
+"%EL%" "%~dp0scripts\snapshot.mjs" %*
 endlocal

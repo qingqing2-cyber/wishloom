@@ -36,7 +36,9 @@ const AGENT_BLOCK = `${MARK}
 2. tool 必须是工具表里**确切**的名字，不要自己编、不要简写。表里没有就是做不到。
 3. 没有工具可调、只是要说话时，用 reply；说完就停，等人回。
 4. 整件事做完用 done:true，别用 reply 说「完成了」—— 那只会让循环继续。
-5. 拿不准就先调只读工具看一眼，别猜。`
+5. 拿不准就先调只读工具看一眼，别猜。
+6. 本软件会执行工具表中的 JSON 动作：{"tool":"工具名","args":{}}。即使本次 API 没有原生 function-calling/tools 字段，这个 JSON 动作协议仍是实际可用的工具通道；不要因此声称没有工具。
+`
 
 const EDITOR_BLOCK = `${MARK}
 你每次只回**一个 JSON 对象**，不要包代码块、不要在前后写解释。只认三个形状：
@@ -49,8 +51,21 @@ const EDITOR_BLOCK = `${MARK}
 1. 一次只调一个工具，tool 必须是工具表里确切的名字。
 2. 只说话时用 reply；整件事做完用 done:true。`
 
+const TOMATO_PUBLISH_BLOCK = `${MARK}
+你每次只回**一个 JSON 对象**，不要包代码块、不要在前后写解释。只用这三种形状：
+
+{"thought":"这一步要做什么","tool":"tomato_browser_read","args":{}}
+{"reply":"要对人说的话"}
+{"done":true,"reply":"这件事做完了"}
+
+规则：
+1. 一次只调一个工具；tool 必须是本轮完整工具表里的确切名字。本地项目工具只用于读取当前小说项目，网页操作只用 tomato_browser_*。
+2. 只说话用 reply；用户交代的操作都完成并核对后用 done:true。
+3. 先读取本地项目或当前页面，再据实操作；每次页面操作后再读取页面确认实际结果。`
+
 /** 给系统提示用的协议段。kind: 'agent'（完整）/ 'editor'（三形状）。 */
 export function protocolBlock(kind = 'agent') {
+  if (kind === 'tomato-publish') return TOMATO_PUBLISH_BLOCK
   return kind === 'editor' ? EDITOR_BLOCK : AGENT_BLOCK
 }
 
@@ -96,8 +111,8 @@ export function toolSchema(tool) {
 }
 
 /** 某个模式下的全部原生工具定义。 */
-export function nativeTools(mode = 'drama') {
-  return toolsForMode(mode).map(toolSchema).filter((t) => t.function.name)
+export function nativeTools(mode = 'drama', flavor = '') {
+  return toolsForMode(mode, flavor).map(toolSchema).filter((t) => t.function.name)
 }
 
 /**
