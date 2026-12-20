@@ -7,12 +7,12 @@
  * 业务接口（/api/*、/ws、/relay）一律不缓存、不拦截 —— 数据永远现取现算，
  * 也不希望中继或配对结果被 Service Worker 插一脚。
  */
-const CACHE = 'xyt-mobile-shell-v6'
+const CACHE = 'xyt-mobile-shell-v7'
 const SHELL = [
   '/',
   '/index.html',
-  '/style.css?v=20261220g',
-  '/app.js?v=20261220g',
+  '/style.css?v=20261220h',
+  '/app.js?v=20261220h',
   '/api.js',
   '/ui.js',
   '/chat.js',
@@ -27,6 +27,8 @@ const SHELL = [
   '/logo/mark-52.png',
   '/logo/mark-76.png',
   '/logo/mark-104.png',
+  '/logo/appletouch-180.png',
+  '/logo/icon-192.png',
 ]
 
 self.addEventListener('install', (e) => {
