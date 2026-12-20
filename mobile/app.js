@@ -114,6 +114,49 @@ export function isNativeApp() {
   return /(^|[\s;])wv([\s;)]|$)/.test(navigator.userAgent || '')
 }
 
+/**
+ * iOS（Safari / 添加到主屏幕）的两条轻提示（2026-12-20 晚，PWA 开工）：
+ *   · 从 Safar 直接打开的（不是主屏 App）：教一下「分享 → 添加到主屏幕」；
+ *   · 用的是局域网 http 地址：iOS 上装不了主屏（Service Worker / 站点存储都要 HTTPS），提示改走中继。
+ * 别的平台一律不出现；关过一次就记住，不再烦。
+ */
+export function iosTips(uaOverride = '') {
+  const ua = String(uaOverride || navigator.userAgent || '')
+  if (!/iPhone|iPad|iod/i.test(ua)) return
+  // 已经是主屏 App（standalone 模式）就不提示
+  const stand = Boolean(navigator.standalone || navigator.standalone) || /standalone|stand-alone/i.test(String(window.matchMedia?.('(display-mode: stand-alone)') || ''))
+  if (stand) return
+  try {
+    if (localStorage.getItem('xyt.ios.tip.off') === '1') return
+  } catch {
+    /* 忽略 */
+  }
+  const secure = location.protocol === 'https:'
+  const tip = U.h('div', { class: `ios-tip${secure ? '' : ' warn'}`, role: 'note' },
+    U.h('span', { class: 'ios-tip-ico', text: secure ? '⬜' : '!' }),
+    U.h('span', {
+      class: 'ios-tip-text',
+      text: secure
+        ? '点底部的「分享」→「添加到主屏幕」，就能全屏当 App 用'
+        : 'iOS 请用中继的 https 地址打开：电脑 设置 → 手机连接 → 生成配对码，用手机扫它',
+    }),
+    U.h('button', {
+      class: 'ios-tip-close',
+      type: 'button',
+      'aria-label': '关闭提示',
+      onclick: () => {
+        try {
+          localStorage.setItem('xyt.ios.tip.off', '1')
+        } catch {
+          /* 忽略 */
+        }
+        tip.remove()
+      },
+    }, '✕'),
+  )
+  document.body.appendChild(tip)
+}
+
 function showPair(reason = '') {
   const wasReady = S.ready
   S.ready = false
@@ -523,6 +566,7 @@ async function main() {
   loadStoredProject()
   S.tab = parseTabFromHash()
   bootShell()
+  iosTips()
   const hasPairHash = /^#pair=/.test(location.hash || '')
   if (hasPairHash) {
     showPair('')
