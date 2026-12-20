@@ -48,6 +48,19 @@ const LINE_SHORT = `你在给一位作者写小说，不是给读者讲故事，
 - 设定一律以【项目现状】里作者已经定下的为准；没定的不替作者补，不新增世界观。
 - 上一章结尾只作边界，不重演；后续蓝图只用于把握发力点，不提前写出来。`
 
+/**
+ * 文本线每次出正文/改正文都带上的去味硬要求（A5）。
+ * 这条线不经过 Agent 循环、模型手上没有工具，所以把 story-deslop 的三层标准直接写进提示词，
+ * 让草稿一次就按可过机检的标准写；落到正文后仍由 story-deslop 的 check-ai-patterns.js 复扫。
+ */
+export const DESLOP_RULE = `【写完必须过 story-deslop 去味（硬规矩）】
+写/改完必须按 story-deslop（references/deslop-guide.md）的表达、用笔、故事三层自检并改到位：
+- 表达：禁用套词与模板腔（仿佛/一丝/深吸一口气/眼中闪过/嘴角勾起 等密度过高）、段尾总结句、空转哲理、无来源比喻；情绪靠动作和细节落。
+- 用笔：句长有呼吸、段落按镜头断；同一角色说话方式稳定，不同角色有辨识度；不堆砌装饰符号。
+- 故事：事件有因果和人物主动选择，不靠巧合与机制硬推；不新增作者没定的设定。
+- 标点与格式：中文全角标点，标准省略号……与标准破折号——可保留但不刷屏，对话用双引号；只输出正文。
+成稿会再用 story-deslop 的 check-ai-patterns.js（--fail-on=review_required --mode=auto）复扫，review_required / blocking 必须清零，不得带着机检命中交付。`
+
 /* ------------------------------------------------------------------ *
  * 小工具
  * ------------------------------------------------------------------ */
@@ -325,8 +338,13 @@ export async function draft(projectId, opts = {}) {
   const builtin = {
     system: '你是这本书的执笔。按章纲写正文，不写大纲、不写剧本。只输出正文。',
     user:
-      '【项目现状】\n{{projectCtxText}}\n\n【本章】\n{{chapterInfo}}\n\n' +
-      '【上一章结尾】\n{{previousEnding}}\n\n写第 {{chapterNo}} 章正文。',
+      '【项目现状】\n{{projectCtxText}}\n\n【历史】\n{{historyText}}\n\n' +
+      '【工具表】\n{{toolCatalog}}\n\n【读者与风格】\n{{systemShort}}\n\n' +
+      '【书名】\n{{title}}\n\n【本章】\n{{chapterInfo}}\n\n' +
+      '【后续章节蓝图】\n{{blueprint}}\n\n【上一章结尾】\n{{previousEnding}}\n\n' +
+      '【写作风格】\n{{writingStyle}}\n\n写第 {{chapterNo}} 章正文，约 {{wordNumber}} 字。' +
+      '后续蓝图只用于把握发力点，不得提前写出后续内容；上一章结尾只作边界，不得重演。\n\n' +
+      DESLOP_RULE,
   }
   const target = wordNumber()
   const spec = lineSpec('novelFirstDraft', builtin, {
@@ -442,8 +460,11 @@ export async function refine(projectId, opts = {}) {
     const builtin = {
       system: '你是这本书的修订者。只按给出的意见改，不改别的。只输出修订后的完整正文。',
       user:
-        '【本章】\n{{chapterInfo}}\n\n【正文】\n{{draftContent}}\n\n' +
-        '【要改的地方】\n{{reviewReport}}\n\n{{userRefinePrompt}}',
+        '【项目现状】\n{{projectCtxText}}\n\n【历史】\n{{historyText}}\n\n' +
+        '【工具表】\n{{toolCatalog}}\n\n【读者与风格】\n{{systemShort}}\n\n' +
+        '【本章】\n{{chapterInfo}}\n\n' +
+        '【正文】\n{{draftContent}}\n\n【要改的地方】\n{{reviewReport}}\n\n' +
+        '{{userRefinePrompt}}\n\n改完只输出完整正文，约 {{wordNumber}} 字。\n\n' + DESLOP_RULE,
     }
     const target = wordNumber()
     const spec = lineSpec('novelRefineFromReview', builtin, {
@@ -451,6 +472,7 @@ export async function refine(projectId, opts = {}) {
       historyText: historyText(projectId, chapterId),
       toolCatalog: '（这条线没有工具表：你不调用工具，只交一版改好的正文）',
       systemShort: LINE_SHORT,
+      chapterInfo: chapterInfo(projectId, chapterId),
       reviewReport: notes,
       draftContent: draftText,
       userRefinePrompt: trim(opts.extra || '', 2000),
@@ -465,8 +487,12 @@ export async function refine(projectId, opts = {}) {
   const builtin = {
     system: '你是这本书的修订者。只按清单里的每一条改，没点到的地方不要动。只输出修订后的完整正文。',
     user:
-      '【本章】\n{{chapterInfo}}\n\n【正文】\n{{draftContent}}\n\n' +
-      '【要改的地方】\n{{reviewNotes}}\n\n改完只输出完整正文。',
+      '【项目现状】\n{{projectCtxText}}\n\n【历史】\n{{historyText}}\n\n' +
+      '【工具表】\n{{toolCatalog}}\n\n【读者与风格】\n{{systemShort}}\n\n' +
+      '【本章】\n{{chapterInfo}}\n\n' +
+      '【全局写作要求】\n{{globalGuidance}}\n\n【写作风格】\n{{writingStyle}}\n\n' +
+      '【正文】\n{{draftContent}}\n\n【要改的地方】\n{{reviewNotes}}\n\n' +
+      '改完只输出完整正文，约 {{wordNumber}} 字。\n\n' + DESLOP_RULE,
   }
   const target = wordNumber()
   const spec = lineSpec('novelRefineChapter', builtin, {

@@ -4,7 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const USAGE = `Usage: node check-degeneration.js [--check] [--json] [--fail-on=blocking|review_required|all] <file...>
+const USAGE = `Usage: node check-degeneration.js [--check] [--json] [--fail-on=blocking|review_required|all] [--ack <rule-id>:<理由>] [--respect-skip] <file...>
 
 Detect model-degeneration fingerprints that a degrading model cannot self-report:
   - verbatim repetition (复读/打转): a long sentence repeated, back-to-back identical lines, or near-repeat (advisory)
@@ -16,6 +16,8 @@ Detect model-degeneration fingerprints that a degrading model cannot self-report
 Each finding carries severity: blocking (复读/截断/占位拒绝语/Markdown粗体/tier1 纯工程词，正文里永不合法，
 命中即重写)、review_required (审查拼音残片/开篇作者元声明，需人工清理或确认) 或 advisory (近距复读/tier2 章节歧义词/对话内工程词，只提示、交人/LLM 判)。
 --fail-on=blocking 只在出现 blocking finding 时退出 1；--fail-on=review_required 在 blocking 或 review_required 时退出 1；默认 --fail-on=all 有任何 finding 即退出 1。
+--ack <rule-id>:<理由> 认可并保留某类 review_required 命中（rule-id 即输出里的 type，如 censored-pinyin-leak / author-meta-header；可多次传）：降为 advisory 并标 acked；blocking 不可用 --ack 豁免。
+--respect-skip 尊重文件前 6 行的 <!-- 去味:跳过 --> 标记：blocking/review_required 降为 advisory 并标 exempted（默认不传 = 照常扫描）。
 
 Report-only. The script never rewrites — the safe response is to regenerate the
 affected unit (chapter / 摘要) with the finding fed back as a constraint, cap retries,
@@ -81,12 +83,27 @@ const CENSORED_PINYIN_RE = /(?:身ti|亲wen|大tui|小tui|胸kou|胸bu|裤dang|�
 const AUTHOR_META_HEADER_RE = /脑子寄存处|大脑寄存处|交出你的大脑|作者有话说|作者说[:：]|(?:^|[【\[（(])作者说(?=\s|$)|作者菌|求(?:五星|一点)?好评|求催更|求(?:推荐票|月票|打赏|收藏|追读)|本书又名|新书求(?:支持|收藏|追读)|评分刚出|不爱看就划走|介意者?慎入|避个雷[，,。！!]?\s*(?:不爱看|介意|慎入)/;
 const AUTHOR_META_HEADER_MAX_CHARS = 500;
 
-const options = { json: false, files: [], failOn: 'all' };
+// 与 check-ai-patterns.js / hooks 同一语法：文件前 6 行含 <!-- 去味:跳过 --> 时，仅在传入 --respect-skip 时
+// 将 blocking/review_required 降为 advisory（带 exempted: '去味:跳过'）；默认不降级，显式去味照常扫描清理标记。
+const DESLOP_SKIP_PATTERN = /<!--[ \t]*去味[ \t]*(：|:)[ \t]*跳过[ \t]*-->/;
+function hasDeslopSkip(input) {
+  const head = String(input || '').replace(/^\ufeff/, '').split(/\r?\n/).slice(0, 6).join('\n');
+  return DESLOP_SKIP_PATTERN.test(head);
+}
+
+const options = { json: false, files: [], failOn: 'all', respectSkip: false, ack: new Map() };
 
 for (let i = 2; i < process.argv.length; i += 1) {
   const arg = process.argv[i];
   if (arg === '--check') {
     // Accepted for symmetry with the other detectors; detection is always check-only.
+  } else if (arg === '--respect-skip') {
+    options.respectSkip = true;
+  } else if (arg === '--ack' || arg.startsWith('--ack=')) {
+    const raw = arg === '--ack' ? process.argv[++i] : arg.slice('--ack='.length);
+    const m = /^([a-z0-9-]+):(.+)$/.exec(String(raw || '').trim());
+    if (!m) die("--ack must be '<rule-id>:<理由>' (e.g. --ack author-meta-header:作者要求保留卷首语)");
+    options.ack.set(m[1], m[2].trim());
   } else if (arg === '--json') {
     options.json = true;
   } else if (arg === '--fail-on') {
@@ -125,7 +142,17 @@ for (const file of options.files) {
     if (!options.json) console.error(`${file}: unable to read (${error.message})`);
     continue;
   }
-  const findings = scanDocument(input).map((finding) => ({ file, ...finding }));
+  const exempt = options.respectSkip && hasDeslopSkip(input);
+  const findings = scanDocument(input).map((finding) => {
+    const row = { file, ...finding };
+    if (exempt && (row.severity === 'blocking' || row.severity === 'review_required')) {
+      return { ...row, severity: 'advisory', exempted: '去味:跳过' };
+    }
+    if (row.severity === 'review_required' && options.ack.has(row.type)) {
+      return { ...row, severity: 'advisory', acked: `${row.type}:${options.ack.get(row.type)}` };
+    }
+    return row;
+  });
   allFindings.push(...findings);
 }
 

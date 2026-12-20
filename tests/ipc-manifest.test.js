@@ -78,6 +78,9 @@ test('执行类通道必须是已知的那批（新增 exec 要显式改测试�
     'market:install',
     'billion:start',
     'cap:diagnose', 'cap:rebuild-index',
+    // 2026-12-19：专家包安装 —— 解析 WorkBuddy 专家包（zip/文件夹）并拷进 <数据根>/experts/。
+    // 参数只有 mode；路径来自系统文件选择框，包体走 readZip 安全校验 + 文件数/体积上限（core/experts/index.js）。
+    'expert:installZip', 'expert:installDir',
   ])
   const actual = ipcByRisk().exec
   const added = actual.filter((x) => !known.has(x))

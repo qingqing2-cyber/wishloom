@@ -15,6 +15,7 @@ import { loadConfig } from './store.js'
 import { comfyCache, markComfyProbe } from './comfyui.js'
 import { comyflashImage } from './comyflash.js'
 import { generateH3Image, testH3Image } from './h3image.js'
+import { generateTelaImage, testTelaImage, telaImageReady } from './tela-h3.js'
 import { loomyImage, loomyImageModels } from './account-media.js'
 import { magpieImage, magpieImageFromGroup } from './magpie.js'
 import * as doubaoAcct from './doubao-accounts.js'
@@ -38,22 +39,23 @@ export function listImageProviders() {
     // 它的真实状态来自 comfyui.js 里缓存的探测结果（启动 / 停止 / 测试时刷新）。
     // 注意：只有 comfyui 这一家看探测结果，别把别的通道也一起放行。
     const isComfy = p.kind === 'comfyui'
+    const isTela = p.kind === 'tela-h3-image'
     // 不需要 key 的三类：
     //   comfyui              本地服务，看探测结果
     //   comfyui-cloud        云端 T4，看 tunnels + 探测缓存（cloudt4.js）
     //   doubao-desktop-image 本机豆包
     //   loomy-image          账号型免费额度（Our Free Model 的登录态）
-    const noKey = ['doubao-desktop-image', 'doubao-canvas-image', 'kling-image', 'dreamina-image', 'qwen-desktop-image', 'loomy-image', 'magpie-image', 'comyflash-image', 'h3-ncnn-image'].includes(p.kind)
+    const noKey = ['doubao-desktop-image', 'doubao-canvas-image', 'kling-image', 'dreamina-image', 'qwen-desktop-image', 'loomy-image', 'magpie-image', 'comyflash-image', 'h3-ncnn-image', 'tela-h3-image'].includes(p.kind)
     const isCloud = p.kind === 'comfyui-cloud'
     const cloudSt = isCloud ? cloudProbeCached(p.profile || 'kaggle') : null
-    const ready = isCloud ? Boolean(cloudSt?.online) : isComfy ? comfy.online : noKey ? true : Boolean(p.apiKey)
+    const ready = isCloud ? Boolean(cloudSt?.online) : isComfy ? comfy.online : isTela ? telaImageReady() : noKey ? true : keysOf(p).length > 0
     out.push({
       id,
       label: p.label,
       kind: p.kind,
       model: p.model,
       ready,
-      offline: isCloud ? !cloudSt?.online : isComfy ? !comfy.online : false,
+      offline: isCloud ? !cloudSt?.online : isComfy ? !comfy.online : isTela ? !ready : false,
       active: cfg.image.active === id,
     })
   }
@@ -66,8 +68,8 @@ function resolve(providerId) {
   const p = cfg.image.providers[id]
   if (!p) throw new Error(`没有这个生图 provider：${id}`)
   // 不要 Key 的通道：ComfyUI / 云端 T4 / 豆包桌面版 / Loomy 账号型 / magpie 网关（免鉴权）
-  const isLocal = ['comfyui', 'comfyui-cloud', 'doubao-desktop-image', 'doubao-canvas-image', 'kling-image', 'dreamina-image', 'qwen-desktop-image', 'loomy-image', 'magpie-image', 'comyflash-image', 'h3-ncnn-image'].includes(p.kind)
-  if (!isLocal && !p.apiKey) {
+  const isLocal = ['comfyui', 'comfyui-cloud', 'doubao-desktop-image', 'doubao-canvas-image', 'kling-image', 'dreamina-image', 'qwen-desktop-image', 'loomy-image', 'magpie-image', 'comyflash-image', 'h3-ncnn-image', 'tela-h3-image'].includes(p.kind)
+  if (!isLocal && !keysOf(p).length) {
     throw new Error(`${p.label} 还没填 API Key`)
   }
   return { id, ...p }
@@ -114,7 +116,7 @@ export async function generateImage({
   const tryKeys = (fn) =>
     keys.length > 1
       ? withKeyRotation(keys, (k) => fn({ ...p, apiKey: k }), { providerId: p.id || p.label })
-      : fn(p)
+      : keys.length === 1 ? fn({ ...p, apiKey: keys[0] }) : fn(p)
   switch (p.kind) {
     case 'openai-images':
       return tryKeys((pp) => openaiImages(pp, { prompt, negative, width, height, seed, signal, refImages, initImage, onProgress }))
@@ -177,6 +179,10 @@ export async function generateImage({
     case 'async-image':
       // 异步任务型生图（腾讯 TokenHub）：提交 → 拿 task_id → 轮询 → 下载。
       return tryKeys((pp) => asyncImage(pp, { prompt, negative, width, height, seed, signal, refImages, initImage, onProgress }))
+    case 'agnes-image':
+      // Agnes Image 2.5 Flash（2026-12-19）：POST /images/generations，同步出图。
+      // 国内版 / 海外版形状一样，只差 baseUrl；海外版可在 provider 上填 proxy 走本机代理。
+      return tryKeys((pp) => agnesImage(pp, { prompt, negative, width, height, signal, refImages, initImage, onProgress }))
     case 'magpie-image': {
       // 2026-11-21：本机 magpie 网关出图。模型名必须带 provider 前缀
       // （nvidia/… / tencent-cloud/… / openrouter/…），裸名字网关本地就拒。
@@ -239,6 +245,8 @@ export async function generateImage({
       // H3 本地图片（h3image-ncnn-vulkan）：单文件 exe，免 CUDA，3GB 显存能出图。
       // 参考图走 -i（编辑模式），没参考图走纯文生图。
       return generateH3Image(p, { prompt, width, height, seed, refImages, initImage, signal, onProgress })
+    case 'tela-h3-image':
+      return generateTelaImage(p, { prompt, negative, width, height, seed, refImages, initImage, signal, onProgress })
     default:
       throw new Error(`未知的生图 kind：${p.kind}`)
   }
@@ -357,6 +365,146 @@ async function asyncImage(p, { prompt, width, height, seed, signal, refImages = 
     onProgress?.({ pct: Math.min(85, 10 + waited), stage: `生成中 ${waited}s` })
     if (Date.now() - t0 > deadline) throw new Error('出图超时（10 分钟）')
   }
+}
+
+/**
+ * Agnes Image 2.5 Flash（2026-12-19 新增）。
+ * POST {baseUrl}/images/generations，国内版 https://api.agnes-ai.cn/v1，
+ * 海外版 https://apihub.agnes-ai.com/v1（国内直连不通，provider 上填 proxy 走本机代理）。
+ * 尺寸用档位 size（1K/2K/3K/4K）+ ratio；参考图放 extra_body.image（URL 或 data URI）。
+ * 注意：response_format 只能放 extra_body 里，放顶层上游会报错；不要传 tags / n。
+ */
+const AGNES_RATIOS = [
+  ['1:1', 1],
+  ['3:4', 0.75],
+  ['4:3', 1.3333],
+  ['16:9', 1.7778],
+  ['9:16', 0.5625],
+  ['2:3', 0.6667],
+  ['3:2', 1.5],
+  ['21:9', 2.3333],
+]
+
+function agnesSize(width, height, sizeTier) {
+  const w = Number(width) || 0
+  const h = Number(height) || 0
+  let ratio = '1:1'
+  if (w > 0 && h > 0) {
+    const target = Math.log(w / h)
+    let best = Infinity
+    for (const [name, r] of AGNES_RATIOS) {
+      const d = Math.abs(target - Math.log(r))
+      if (d < best) { best = d; ratio = name }
+    }
+  }
+  const longEdge = Math.max(w, h)
+  let tier = longEdge <= 0 ? '1K' : longEdge <= 1600 ? '1K' : longEdge <= 3200 ? '2K' : longEdge <= 4800 ? '3K' : '4K'
+  const forced = String(sizeTier || '').trim().toUpperCase()
+  if (['1K', '2K', '3K', '4K'].includes(forced)) tier = forced
+  return { ratio, tier }
+}
+
+/** 合并调用方 signal 与超时；AbortSignal.any 不可用时手动合并。 */
+function withTimeoutSignal(timeoutMs, signal) {
+  if (!signal) return AbortSignal.timeout(timeoutMs)
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+  const c = new AbortController()
+  if (signal.aborted) { c.abort(signal.reason); return c.signal }
+  const onAbort = () => c.abort(signal.reason)
+  signal.addEventListener('abort', onAbort, { once: true })
+  const timer = setTimeout(() => c.abort(new Error('timeout')), timeoutMs)
+  c.signal.addEventListener('abort', () => { clearTimeout(timer); signal.removeEventListener('abort', onAbort) }, { once: true })
+  return c.signal
+}
+
+/**
+ * provider 上填了 proxy 就走 undici 自己的 fetch + ProxyAgent。
+ * 不能把 undici 的 ProxyAgent 传给 Node 全局 fetch（Node 26 会报 invalid onError method）。
+ * agent.close() 放在回调结束之后 —— POST 响应体和返回 url 的下载都在回调里读完再关。
+ */
+async function withProviderFetch(p, fn) {
+  const proxy = String(p?.proxy || '').trim()
+  if (!proxy) return fn((url, init) => fetch(url, init))
+  const { fetch: undiciFetch, ProxyAgent } = await import('undici')
+  const agent = new ProxyAgent(proxy)
+  try {
+    return await fn((url, init) => undiciFetch(url, { ...init, dispatcher: agent }))
+  } finally {
+    try { await agent.close() } catch { /* ignore */ }
+  }
+}
+
+async function agnesImage(p, { prompt, negative, width, height, signal, refImages = [], initImage, onProgress }) {
+  const base = String(p.baseUrl || 'https://api.agnes-ai.cn/v1').replace(/\/+$/, '')
+  const model = p.model || 'agnes-image-2.5-flash'
+  const { ratio, tier } = agnesSize(width, height, p.sizeTier)
+  const warnings = []
+
+  const body = {
+    model,
+    prompt: negative ? `${prompt}\n\n不要出现：${negative}` : prompt,
+    size: tier,
+    ratio,
+    extra_body: { response_format: 'url' },
+  }
+  const refs = initImage ? [initImage, ...refImages] : refImages
+  if (refs.length) body.extra_body.image = refs.map(toDataUri)
+
+  onProgress?.({ pct: 15, stage: '已提交，等出图' })
+  return withProviderFetch(p, async (fetcher) => {
+    const proxy = String(p.proxy || '').trim()
+    const proxyHint = proxy ? `，已通过代理 ${proxy} 访问` : ''
+    let res
+    try {
+      res = await fetcher(`${base}/images/generations`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${p.apiKey}` },
+        body: JSON.stringify(body),
+        signal: withTimeoutSignal(360000, signal),
+      })
+    } catch (e) {
+      if (signal?.aborted) throw new Error('已取消')
+      const why = e?.name === 'TimeoutError' ? '360 秒没响应' : (e?.message || String(e))
+      throw new Error(`${p.label}：连不上 ${base}（${why}）${proxyHint}`)
+    }
+    let raw
+    try {
+      raw = await res.text()
+    } catch (e) {
+      if (signal?.aborted) throw new Error('已取消')
+      throw new Error(`${p.label}：读取响应失败（${e?.message || e}）${proxyHint}`)
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(`${p.label}：API Key 无效或无权限（${res.status}）：${raw.slice(0, 300)}`)
+    }
+    if (res.status === 429 || res.status === 402) {
+      throw new Error(`${p.label}：额度不足或限流（${res.status}）：${raw.slice(0, 300)}`)
+    }
+    if (!res.ok) {
+      throw new Error(`${p.label} 出图失败 HTTP ${res.status}：${raw.slice(0, 300)}`)
+    }
+    let j
+    try { j = JSON.parse(raw) } catch { throw new Error(`${p.label} 返回的不是 JSON：${raw.slice(0, 300)}`) }
+    const item = j?.data?.[0]
+    onProgress?.({ pct: 85, stage: '取回图片' })
+    if (item?.b64_json) {
+      const buffer = Buffer.from(String(item.b64_json), 'base64')
+      return { buffer, ext: 'png', meta: { provider: p.label, warnings } }
+    }
+    const url = item?.url ? String(item.url) : ''
+    if (!url) throw new Error(`${p.label} 没有返回图片`)
+    let dl
+    try {
+      dl = await fetcher(url, { signal: withTimeoutSignal(60000, signal) })
+    } catch (e) {
+      if (signal?.aborted) throw new Error('已取消')
+      const why = e?.name === 'TimeoutError' ? '60 秒没响应' : (e?.message || String(e))
+      throw new Error(`${p.label}：下载图片失败（${why}）${proxyHint}`)
+    }
+    if (!dl.ok) throw new Error(`${p.label}：下载图片失败 HTTP ${dl.status}`)
+    const buffer = Buffer.from(await dl.arrayBuffer())
+    return { buffer, ext: guessExt(url), meta: { provider: p.label, url, warnings } }
+  })
 }
 
 /**
@@ -1969,6 +2117,11 @@ function guessExt(url) {
 /** 连通性测试：只测有没有 key / ComfyUI 在不在，不真的出图。 */
 export async function testImageProvider(providerId) {
   const p = resolve(providerId)
+  // 2026-12-18：apiKey 可能是多行/逗号分隔的多把 Key（跟 core/multi-key.js keysOf 同规则）。
+  // 一把一把试：401/403（Key 无效）和 429/402（额度/限流）时换下一把，其余结果直接返回。
+  // 绝不能把含换行的原始 apiKey 拼进 Authorization —— Node fetch 会直接抛 invalid header value。
+  const keys = keysOf(p)
+  if (p.kind === 'tela-h3-image') return testTelaImage()
   if (p.kind === 'comfyui') {
     const base = p.baseUrl.replace(/\/+$/, '')
     let r
@@ -1996,18 +2149,69 @@ export async function testImageProvider(providerId) {
   // 只报「已填 key」等于什么都没测 —— 那条路要等到用户点了出图才发现 404。
   if (p.kind === 'async-image') {
     const base = String(p.baseUrl || '').replace(/\/+$/, '')
-    const r = await fetch(`${base}${p.submitPath || '/v1/wand/image/generation'}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${p.apiKey}` },
-      body: JSON.stringify({ model: p.model, prompt: '测试连通', n: 1 }),
-      signal: AbortSignal.timeout(20000),
-    })
-    if (r.status === 401 || r.status === 403) return { ok: false, detail: 'API Key 无效或没权限' }
-    if (r.status === 404) return { ok: false, detail: `模型 ${p.model} 未开通（去控制台开通）` }
-    if (r.status === 429) return { ok: false, detail: '额度不足或被限流（429）' }
-    if (r.ok) return { ok: true, detail: `已提交任务，端点与模型都通（${p.model}）` }
-    // 400/422：参数不全但端点通，模型认 —— 这已经能证明配置是对的
-    return { ok: r.status < 500, detail: r.status < 500 ? `端点可达（${r.status}），模型已开通` : `上游 ${r.status}` }
+    let last = null
+    for (const key of keys) {
+      const r = await fetch(`${base}${p.submitPath || '/v1/wand/image/generation'}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+        body: JSON.stringify({ model: p.model, prompt: '测试连通', n: 1 }),
+        signal: AbortSignal.timeout(20000),
+      })
+      if (r.status === 401 || r.status === 403) { last = { ok: false, detail: 'API Key 无效或没权限' }; continue }
+      if (r.status === 404) return { ok: false, detail: `模型 ${p.model} 未开通（去控制台开通）` }
+      if (r.status === 429) { last = { ok: false, detail: '额度不足或被限流（429）' }; continue }
+      if (r.status === 402) { last = { ok: false, detail: '额度不足（402）' }; continue }
+      if (r.ok) return { ok: true, detail: `已提交任务，端点与模型都通（${p.model}）` }
+      // 400/422：参数不全但端点通，模型认 —— 这已经能证明配置是对的
+      return { ok: r.status < 500, detail: r.status < 500 ? `端点可达（${r.status}），模型已开通` : `上游 ${r.status}` }
+    }
+    return last || { ok: false, detail: 'API Key 无效或没权限' }
+  }
+  // Agnes Image 2.5 Flash：真出一张 1K 小图验证「端点 + Key + 模型」三样都对。
+  // 海外版国内直连不通，provider 上填了 proxy 就走代理（withProviderFetch）。
+  if (p.kind === 'agnes-image') {
+    const base = String(p.baseUrl || 'https://api.agnes-ai.cn/v1').replace(/\/+$/, '')
+    const model = p.model || 'agnes-image-2.5-flash'
+    const proxy = String(p.proxy || '').trim()
+    const proxyHint = proxy ? `，已通过代理 ${proxy} 访问` : ''
+    let last = null
+    for (const key of keys) {
+      let r
+      try {
+        r = await withProviderFetch(p, async (fetcher) => {
+          const res = await fetcher(`${base}/images/generations`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+            body: JSON.stringify({
+              model,
+              prompt: 'a small red dot on white background',
+              size: '1K',
+              ratio: '1:1',
+              extra_body: { response_format: 'url' },
+            }),
+            signal: AbortSignal.timeout(120000),
+          })
+          const text = await res.text()
+          return { status: res.status, ok: res.ok, text }
+        })
+      } catch (e) {
+        throw new Error(`连不上 ${base}（${e?.name === 'TimeoutError' ? '120 秒没响应' : e?.message || e}）${proxyHint}`)
+      }
+      const text = String(r.text || '')
+      if (r.status === 401 || r.status === 403) { last = { ok: false, detail: 'API Key 无效或没权限' }; continue }
+      if (r.status === 404) return { ok: false, detail: `模型 ${model} 未开通（去控制台开通，或检查 Base URL 有没有写错）` }
+      if (r.status === 429) { last = { ok: false, detail: '额度不足或被限流（429）' }; continue }
+      if (r.status === 402) { last = { ok: false, detail: '额度不足（402）' }; continue }
+      if (r.ok) {
+        let j = null
+        try { j = JSON.parse(text) } catch { j = null }
+        const item = j?.data?.[0]
+        if (item?.url || item?.b64_json) return { ok: true, detail: `Agnes 出图正常（${model}）` }
+        return { ok: false, detail: `上游返回 200 但没有图片数据：${text.slice(0, 200)}` }
+      }
+      return { ok: false, detail: `上游 HTTP ${r.status}：${text.slice(0, 200)}` }
+    }
+    return last || { ok: false, detail: 'API Key 无效或没权限' }
   }
   // 同步出图通道（openai-images 大类：硅基流动 / 智谱 / 火山方舟 / 自定义兼容端点）：
   // 真提交一次「空 prompt」的请求，看端点认不认。
@@ -2018,35 +2222,40 @@ export async function testImageProvider(providerId) {
   // 用空 prompt 探：上游对空 prompt 一律回 400/422（参数不全但端点通、模型认），
   // 404 才是模型不存在，401/403 是 key 不对 —— 都不会真的建任务、不花钱。
   const base = String(p.baseUrl || '').replace(/\/+$/, '')
-  if (base && p.apiKey) {
-    let r
-    try {
-      r = await fetch(`${base}/images/generations`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${p.apiKey}` },
-        body: JSON.stringify({ model: p.model, prompt: '', n: 1 }),
-        signal: AbortSignal.timeout(20000),
-      })
-    } catch (e) {
-      throw new Error(
-        `连不上 ${base}（${e?.name === 'TimeoutError' ? '20 秒没响应' : e?.message || e}）。` +
-        '检查地址有没有写错、这个端点要不要走代理。',
-      )
-    }
-    if (r.status === 401 || r.status === 403) return { ok: false, detail: 'API Key 无效或没权限' }
-    if (r.status === 404) {
+  if (base && keys.length) {
+    let last = null
+    for (const key of keys) {
+      let r
+      try {
+        r = await fetch(`${base}/images/generations`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+          body: JSON.stringify({ model: p.model, prompt: '', n: 1 }),
+          signal: AbortSignal.timeout(20000),
+        })
+      } catch (e) {
+        throw new Error(
+          `连不上 ${base}（${e?.name === 'TimeoutError' ? '20 秒没响应' : e?.message || e}）。` +
+          '检查地址有没有写错、这个端点要不要走代理。',
+        )
+      }
+      if (r.status === 401 || r.status === 403) { last = { ok: false, detail: 'API Key 无效或没权限' }; continue }
+      if (r.status === 404) {
+        return {
+          ok: false,
+          detail: `模型 ${p.model} 未开通，或地址里少了 /v1（去控制台确认模型名）`,
+        }
+      }
+      if (r.status === 429) { last = { ok: false, detail: '额度不足或被限流（429）' }; continue }
+      if (r.status === 402) { last = { ok: false, detail: '额度不足（402）' }; continue }
+      if (r.ok) return { ok: true, detail: `端点与模型都通（${p.model}）` }
+      // 400/422 = 参数不全但端点通、模型认；5xx = 上游自己出问题
       return {
-        ok: false,
-        detail: `模型 ${p.model} 未开通，或地址里少了 /v1（去控制台确认模型名）`,
+        ok: r.status < 500,
+        detail: r.status < 500 ? `端点可达（${r.status}），模型已开通` : `上游 ${r.status}，稍后再试`,
       }
     }
-    if (r.status === 429) return { ok: false, detail: '额度不足或被限流（429）' }
-    if (r.ok) return { ok: true, detail: `端点与模型都通（${p.model}）` }
-    // 400/422 = 参数不全但端点通、模型认；5xx = 上游自己出问题
-    return {
-      ok: r.status < 500,
-      detail: r.status < 500 ? `端点可达（${r.status}），模型已开通` : `上游 ${r.status}，稍后再试`,
-    }
+    return last || { ok: false, detail: 'API Key 无效或没权限' }
   }
   // 走到这里只剩「账号型通道」（豆包桌面版 / 画布 / 聊天式出图），它们靠登录态
   // 而不是 key，真正的探活在各自的 host 层，这里只能报状态。

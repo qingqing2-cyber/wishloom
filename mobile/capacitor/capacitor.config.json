@@ -1,0 +1,15 @@
+{
+  "appId": "com.wishloom.mobile",
+  "appName": "许愿台",
+  "webDir": "..",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true
+  },
+  "ios": {
+    "contentInset": "automatic"
+  }
+}

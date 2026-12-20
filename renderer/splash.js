@@ -48,6 +48,32 @@
   var root = null
   var bar = null
 
+  // 设置 → 界面 → 启动动画：关了就跳过最短停留，页面一就绪立刻收。
+  // 读配置是异步的（主进程 config:get），没读到前按默认「开」处理；
+  // done() 会等这一次读取落地再决定停留多久，所以不会因竞态漏掉关闭。
+  var skipAnim = false
+  var cfgDone = false
+  var cfgReady = (function () {
+    try {
+      var api = window.manju
+      if (!api || typeof api.getConfig !== 'function') return Promise.resolve()
+      return Promise.resolve(api.getConfig())
+        .then(function (res) {
+          if (res && res.ok === false) return
+          var cfg = res && res.data ? res.data : res
+          skipAnim = !!(cfg && cfg.ui && cfg.ui.launchAnimation === false)
+        })
+        .catch(function () {})
+        .then(function () {
+          cfgDone = true
+        })
+    } catch (e) {
+      return Promise.resolve().then(function () {
+        cfgDone = true
+      })
+    }
+  })()
+
   // 分几段爬：前 40% 快（第一眼要有反应），后面越来越慢，
   // 停在 0.78 —— 剩下的留给真的加载完。
   //
@@ -174,7 +200,30 @@
       // 还没挂就被叫停：不用演了
       return
     }
+    if (!cfgDone) {
+      cfgReady.then(function () {
+        if (root) finishDone()
+      })
+      return
+    }
+    finishDone()
+  }
+
+  function finishDone () {
     var waited = Date.now() - startedAt
+    if (skipAnim) {
+      // 关掉启动动画：不等爬升、不等补满，直接收屏。
+      filled = true
+      clearTimeout(timer)
+      root.style.transition = 'none'
+      root.classList.add('gone')
+      setTimeout(function () {
+        if (root && root.parentNode) root.parentNode.removeChild(root)
+        root = null
+        bar = null
+      }, 20)
+      return
+    }
     // 两件事都要满足才补满：
     // ① 爬升走够 RAMP_MS —— 环得先动起来，补满才是「结束」而不是「跳到底」；
     // ② 总时长够 MIN_MS - 180 —— 补满之后只留 180ms 给人看，不让人对着

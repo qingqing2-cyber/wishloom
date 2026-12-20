@@ -271,6 +271,34 @@ export function bindWritingTools(host) {
     }
   }
 
+  // ------------------------------------------------------------ 全文 TXT 导出
+  // 走 manuscriptExport（之前只有 preload/IPC，没有界面入口）：把所有已写章节拼一份 TXT 下载。
+  const mse = $('#btn-manuscript-export')
+  if (mse) {
+    mse.onclick = async () => {
+      if (!pid()) return host.toast('先选一本书', 'error')
+      mse.disabled = true
+      try {
+        const r = unwrap(await api.manuscriptExport(pid()))
+        const parts = (r.chapters || []).map((c) => `${c.name || c.id}\n\n${String(c.text || '').trim()}`)
+        if (!parts.length) return host.toast('还没有写好的正文可导出', 'warn')
+        const title = String(r.title || book() || '小说')
+        const text = `${title}\n\n${parts.join('\n\n\n')}\n`
+        const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
+        const a = document.createElement('a')
+        a.href = URL.createObjectURL(blob)
+        a.download = `${title.replace(/[\\/:*?"<>|]/g, '_')}-全文.txt`
+        a.click()
+        setTimeout(() => URL.revokeObjectURL(a.href), 4000)
+        host.toast(`已导出 ${parts.length} 章 · ${(Number(r.chars) || 0).toLocaleString()} 字`)
+      } catch (e) {
+        host.toast(e.message, 'error')
+      } finally {
+        mse.disabled = false
+      }
+    }
+  }
+
   // ------------------------------------------------------------ 事件卡
   const ecBox = $('#modal-eventcard')
   const ecValue = $('#ec-value')

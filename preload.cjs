@@ -44,6 +44,12 @@ const api = {
   syncTitleBar: (dark) => call('ui:titlebar', dark),
   resetConfig: () => call('config:reset'),
   getPaths: () => call('config:paths'),
+  storagePickDirectory: (payload) => call('storage:pickDirectory', payload),
+  storagePickConfigFile: (payload) => call('storage:pickConfigFile', payload),
+  storageMigrate: (kind, target) => call('storage:migrate', kind, target),
+  storageSetBackupDir: (target) => call('storage:setBackupDir', target),
+  storageBackup: (backupDir) => call('storage:backup', backupDir),
+  storageRestart: () => call('storage:restart'),
 
   // ---------------------------------------------------------------- 自动更新
   // 主进程握状态（要写安装包、要拦退出），渲染层只发「检查/下载/安装」三个动作
@@ -288,6 +294,7 @@ const api = {
   pickImage: () => call('file:pickImage'),
   images: (id, shotIds, opts) => call('flow:images', id, shotIds, opts),
   shotVideo: (id, shotId, opts) => call('flow:shotVideo', id, shotId, opts),
+  setShotLastFrame: (id, shotId, file) => call('flow:setShotLastFrame', id, shotId, file),
   videos: (id, shotIds, opts) => call('flow:videos', id, shotIds, opts),
   enhanceShot: (id, shotId, opts) => call('flow:enhanceShot', id, shotId, opts),
   enhanceShots: (id, shotIds, opts) => call('flow:enhanceShots', id, shotIds, opts),
@@ -372,6 +379,10 @@ const api = {
   // 剪辑通道：先选供应商再选模型，一个视觉模型兼管看画面和排剪
   editProviders: () => call('edit:providers'),
   editStatus: () => call('edit:status'),
+  editSetRoute: (id, chapterId, route) => call('edit:setRoute', id, chapterId, route),
+  /** HyperFrames 路线：生成工程 → check → 渲染 MP4（进度走 onProgress，phase=hyperframes） */
+  hyperframesRender: (id, chapterId, opts) => call('hyperframes:run', id, chapterId, opts),
+  hyperframesCancel: (id) => call('hyperframes:cancel', id),
   /** 试跑：真发一张图，确认这家认不认图 */
   testEditChannel: () => call('edit:test'),
   /** 跑一遍：先看画面，再排剪（同一次调用） */
@@ -454,11 +465,14 @@ const api = {
   openPath: (p) => call('shell:openPath', p),
   showItem: (p) => call('shell:showItem', p),
   openExternal: (u) => call('shell:openExternal', u),
+  /** 在软件内打开番茄作家专区，使用独立持久登录会话。 */
+  tomatoWriterOpen: () => call('tomatoWriter:open'),
   /** 打开 DSH 的 Web GUI（地址走配置，不再在渲染层写死端口）。 */
   dshOpenWeb: () => call('dsh:openWeb'),
 
   // billion-context 压缩代理（设置页「上下文压缩」标签页）
   billionStatus: () => call('billion:status'),
+  billionStats: () => call('billion:stats'),
   billionStart: () => call('billion:start'),
   billionOpenWeb: (origin) => call('billion:openWeb', origin),
   billionOpenConfig: () => call('billion:openConfig'),
@@ -482,17 +496,19 @@ const api = {
   // ── 漫剧 Agent（取代中间对话框：它自己动手做完整条链）──
   agentState: (id) => call('flow:agentState', id),
   compactBlock: (id, blockId) => call('agent:compactBlock', id, blockId),
-  agentSend: (id, text) => call('flow:agentSend', id, text),
+  agentSend: (id, text, images = []) => call('flow:agentSend', id, text, images),
   // pendingId：界面上那张卡对应哪一步。带上它，另一个窗口先处理过就会被拒。
   agentApprove: (id, pendingId) => call('flow:agentApprove', id, pendingId || ''),
   agentSkip: (id, pendingId) => call('flow:agentSkip', id, pendingId || ''),
   // 暂停 / 现在忙不忙。名字叫 abort 是因为底下就是 AbortController：
   // 掐的是「正在等的那次模型请求」，不是把已经做完的事撤回去。
   agentAbort: (id, opts) => call('flow:agentAbort', id, opts),
-  agentBusy: () => call('flow:agentBusy'),
+  // 不传 id = 有没有任何项目在跑（老调用方兼容）；传 id = 只看这一个项目。
+  agentBusy: (id) => call('flow:agentBusy', id),
   agentSetMode: (id, mode) => call('flow:agentSetMode', id, mode),
   agentSetDraftTarget: (id, v) => call('flow:agentSetDraftTarget', id, v),
   agentReset: (id) => call('flow:agentReset', id),
+  agentTruncate: (id, beforeRef) => call('flow:agentTruncate', id, beforeRef),
   /** 这一轮干过什么的流水账（项目目录/.agent/run.log）在哪。 */
   agentLog: (id) => call('flow:agentLog', id),
 
@@ -546,7 +562,7 @@ const api = {
 
   // ── 剪辑师 Agent（独立于上面那个：只会剪，碰不到拆镜/出图）──
   editorState: (id) => call('edit:editorState', id),
-  editorSend: (id, text) => call('edit:editorSend', id, text),
+  editorSend: (id, text, images = []) => call('edit:editorSend', id, text, images),
   editorApprove: (id) => call('edit:editorApprove', id),
   editorSkip: (id) => call('edit:editorSkip', id),
   editorAbort: (id, opts) => call('edit:editorAbort', id, opts),
@@ -721,6 +737,8 @@ const api = {
    */
   manuscriptList: (projectId) => call('manuscript:list', projectId),
   manuscriptRead: (projectId, chapterId) => call('manuscript:read', projectId, chapterId),
+  /** 读上一版备份（正文.md.bak）：返回 { chapterId, text }，没有备份时 text 为空串。 */
+  manuscriptReadBackup: (projectId, chapterId) => call('manuscript:readBackup', projectId, chapterId),
   manuscriptWrite: (projectId, chapterId, text, opts) => call('manuscript:write', projectId, chapterId, text, opts),
   manuscriptAddChapter: (projectId, opts) => call('manuscript:addChapter', projectId, opts),
   manuscriptRemoveChapter: (projectId, chapterId, opts) => call('manuscript:removeChapter', projectId, chapterId, opts),
@@ -847,6 +865,15 @@ const api = {
   /** Agent 预设：谁坐在导演旁边干活（列 / 选 / 加 / 改 / 删）。 */
   presetList: (runner) => call('preset:list', runner),
   presetSetActive: (id) => call('preset:setActive', id),
+  // 专家包（WorkBuddy 格式的专家 / 专家团，2026-12-19）。mode: 'drama' | 'novel'，两模式互不相通。
+  expertList: (mode) => call('expert:list', mode),
+  expertSetActive: (mode, id) => call('expert:setActive', mode, id),
+  expertRemove: (id) => call('expert:remove', id),
+  expertSetMode: (id, mode) => call('expert:setMode', id, mode),
+  expertInstallZip: (mode) => call('expert:installZip', mode),
+  expertInstallDir: (mode) => call('expert:installDir', mode),
+  expertTeam: (projectId) => call('expert:team', projectId),
+  expertMember: (projectId, memberId) => call('expert:member', projectId, memberId),
   presetAdd: (payload) => call('preset:add', payload),
   presetUpdate: (id, patch) => call('preset:update', id, patch),
   presetRemove: (id) => call('preset:remove', id),
@@ -911,6 +938,16 @@ const api = {
     if (!ALLOW.has(String(ipc))) return Promise.resolve({ ok: false, error: `能力页不允许调这个通道：${ipc}` })
     return call(String(ipc), ...args)
   },
+
+  // ── 手机连接（远程网关，2026-12-20）──
+  // 开关 / 端口 / 局域网 在设置页「手机连接」里改；手机实际调用的业务接口走远程网关，
+  // 不在 preload 这里（白名单见 core/remote/allowlist.js）。
+  remoteStatus: () => call('remote:status'),
+  remoteUpdate: (patch) => call('remote:update', patch),
+  remotePairStart: () => call('remote:pairStart'),
+  remotePairCancel: () => call('remote:pairCancel'),
+  remoteRevokeDevice: (id) => call('remote:revokeDevice', id),
+  remoteRenameDevice: (id, name) => call('remote:renameDevice', id, name),
 
   /**
    * 渲染层错误上报（见 renderer/error-guard.js）。

@@ -26,6 +26,7 @@
 
 import { loadConfig } from './store.js'
 import { groupsFor as bridgeGroupsFor, readGroups as bridgeReadGroups } from './magpie-bridge.js'
+import { firstKey } from './multi-key.js'
 
 export const MAGPIE_DEFAULT_BASE = 'http://127.0.0.1:3425'
 
@@ -34,7 +35,8 @@ export function magpieConf(cfg = null) {
   const m = c?.magpie || {}
   return {
     baseUrl: String(m.baseUrl || MAGPIE_DEFAULT_BASE).replace(/\/+$/, ''),
-    apiKey: String(m.apiKey || ''),
+    // 多行/逗号 key 只取第一把，避免 invalid header value
+    apiKey: firstKey({ apiKey: m.apiKey }),
   }
 }
 

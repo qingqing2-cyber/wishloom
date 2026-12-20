@@ -20,6 +20,7 @@ import * as state from '../state.js'
 import * as mapping from '../mapping.js'
 import { probeAll } from '../probes.js'
 import { dataRoot, loadConfig, resolveLlm } from '../../store.js'
+import { firstKey } from '../../multi-key.js'
 import { listAccountChannels } from '../../account-channels.js'
 import { ok, bad } from '../util.js'
 
@@ -54,7 +55,8 @@ function probeEnv() {
   // 有 /v1 这类版本段就打 /models（最便宜的只读端点）；否则打根地址。
   const url = base ? (/\/(v\d+|openai|api)$/i.test(base) ? `${base}/models` : base) : ''
   return {
-    model: { url, key: String(llm.apiKey || '') },
+    // 多行/逗号/数组形态的 apiKey 归一成第一把，探针把它拼进 header 时不会带换行
+    model: { url, key: firstKey({ apiKey: llm.apiKey }) },
     port: { port: Number(process.env.MANJU_PROBE_PORT) || 0 },
     channels,
     dir: root,

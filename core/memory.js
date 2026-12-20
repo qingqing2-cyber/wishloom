@@ -65,6 +65,18 @@ export const TOPICS = ['见闻', '约定', '坑', '偏好', '事实', '判据', 
 
 const ID_RE = /^[a-z0-9]{8,24}$/
 
+/** 布尔参数容错：字符串 "false"/"0"/"no"/"off" 不能当 true。 */
+function toBool(v) {
+  if (typeof v === 'boolean') return v
+  if (typeof v === 'number') return v !== 0
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase()
+    if (['false', '0', 'no', 'off', ''].includes(s)) return false
+    if (['true', '1', 'yes', 'on'].includes(s)) return true
+  }
+  return Boolean(v)
+}
+
 /** 记忆根：`<数据根>/memory`。 */
 export function memoryRoot() {
   return path.join(dataRoot(), 'memory')
@@ -159,7 +171,9 @@ function parse(text, fallbackId = '') {
     topic: head.topic || '',
     keywords: head.keywords ? head.keywords.split(',').map((s) => s.trim()).filter(Boolean) : [],
     injected: head.injected === 'true',
-    status: head.status === 'suggested' ? 'suggested' : 'approved',
+    // 老文件里可能写着 status: suggested（早期预留、实际从未写入）；
+    // 现在只认 approved，读到时按 approved 处理，避免旧记录被悄悄排除在注入/冷数据之外。
+    status: 'approved',
     hitCount: num(head.hits),
     lastUsedAt: num(head.used),
     createdAt: num(head.created),
@@ -227,7 +241,7 @@ export function save(mode, input) {
     keywords: Array.isArray(input?.keywords)
       ? input.keywords.map((s) => String(s).replace(/[,，]/g, ' ').trim()).filter(Boolean).slice(0, 24)
       : prev?.keywords || [],
-    injected: input?.injected === undefined ? Boolean(prev?.injected) : Boolean(input.injected),
+    injected: input?.injected === undefined ? Boolean(prev?.injected) : toBool(input.injected),
     status: 'approved',
     hitCount: prev?.hitCount || 0,
     lastUsedAt: prev?.lastUsedAt || 0,
@@ -286,6 +300,7 @@ export function update(mode, id, patch = {}) {
   if (patch.content !== undefined) {
     const t = String(patch.content).trim()
     if (!t) throw new Error('记忆内容不能改空')
+    if (t.length > 8000) throw new Error(`一条记忆最多 8000 字，这条 ${t.length} 字。太长就拆成几条，或写进项目手册。`)
     next.content = t
   }
   if (patch.keywords !== undefined) {
@@ -295,7 +310,7 @@ export function update(mode, id, patch = {}) {
   }
   if (patch.level !== undefined && LEVELS.includes(patch.level)) next.level = patch.level
   if (patch.topic !== undefined) next.topic = String(patch.topic).slice(0, 24)
-  if (patch.injected !== undefined) next.injected = Boolean(patch.injected)
+  if (patch.injected !== undefined) next.injected = toBool(patch.injected)
   next.updatedAt = Date.now()
   writeAtomic(path.join(modeDir(mode), `${id}.md`), render(next))
   return next
@@ -609,6 +624,9 @@ export function sweep(mode) {
     if (rec.content.length > 3000) out.oversize.push({ id: rec.id, chars: rec.content.length, summary: deriveSummary(rec.content, 30) })
     if (!rec.keywords.length) out.thin.push({ id: rec.id, summary: deriveSummary(rec.content, 30), note: '没给关键词，将来搜不到' })
     if (!rec.injected && !rec.hitCount) out.orphan.push({ id: rec.id, summary: deriveSummary(rec.content, 30), note: '既没常驻也没被检索命中过' })
+    if (rec.injected && rec.updatedAt && Date.now() - rec.updatedAt > COLD_DAYS * 864e5) {
+      out.stale.push({ id: rec.id, summary: deriveSummary(rec.content, 30), note: `常驻超过 ${COLD_DAYS} 天没更新，确认还准不准` })
+    }
     const full = rec.content.replace(/\s+/g, '')
     // 整段完全相同 —— 门槛低一点（8 字）：一模一样就已经很确定了，
     // 再要求「长到 20 字」会漏掉「字幕用简体」这类短规矩。

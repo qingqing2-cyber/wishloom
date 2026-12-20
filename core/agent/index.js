@@ -17,7 +17,9 @@
  */
 import { readProject, writeProject, loadConfig, resolveLlm, dataRoot, APP_ROOT, listProjectRoots, projectPath } from '../store.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
+import path from 'node:path'
 import { chat, getCompressProxy, biliConversationId } from '../llm.js'
+import { storeAgentImages } from '../agent-images.js'
 import * as bili from '../bili.js'
 import { overlay } from '../prompt-loader.js'
 import { promptFileForRunner, activeFlavor } from '../agent-presets.js'
@@ -28,12 +30,17 @@ import * as routing from '../routing.js'
 import * as styleProfile from '../style-profile.js'
 import * as compact from '../compact.js'
 import * as toolOutput from '../tool-output.js'
+import * as manuscript from '../manuscript.js'
+import { chapterLengthAgentRetryFeedback, MAX_CHAPTER_REWRITES } from '../chapter-length.js'
 import { budgetChars, growthChars } from '../context-window.js'
-import { toolByName, toolCatalog, toolsForMode, suggestTools, TOOLS } from './tools.js'
+import { toolByName, toolCatalog, toolsForMode, suggestTools, teamLeadBlockedHint, TOOLS } from './tools.js'
+import { activeExpertPackage } from '../experts/index.js'
+import { currentMemberRole, buildLeadPrompt, buildMemberPrompt } from '../experts/runtime.js'
 import { shouldAsk, normalizeLevel, describeLevel, approvalPromptLine } from './policy.js'
 import { isWriteTool } from './policy.js'
 import { checkPaths, explain } from './sandbox.js'
 import { nativeTools, nativeToAction, nativeToolsEnabled } from './protocol.js'
+import { buildSkillPrompt, suggestSkillsFor } from './skill-prompt.js'
 import os from 'node:os'
 // hooks.js 是「一堆具名函数」，没有聚合导出 —— 必须整模块导入再点。
 // 写成 `import { hooks as capHooks }` 会让整个 agent 模块在加载期就抛
@@ -46,11 +53,16 @@ import {
   DEFAULT_LIMITS,
   normalizeLimits,
   parseAgentAction,
+  agentActionIssue,
   progressOfAction,
   summarizeProgress,
   decideContinue,
   continuationPrompt,
   progressTextForStatus,
+  isContinueMessage,
+  unavailableWriteClaimDisposition,
+  parseDsmlToolCalls,
+  hasDsmlMarkup,
 } from './continuation.js'
 import { protocolBlock, hasProtocol } from './protocol.js'
 
@@ -249,10 +261,14 @@ function compactHeadOf(b) {
   }
 }
 
-function withCompactHeads(projectId, history) {
+function withCompactHeads(projectId, history, lane = '') {
   const list = Array.isArray(history) ? history : []
+  const laneKey = String(lane || '')
   let archived = []
   try { archived = compact.blocks(projectId) } catch { /* 存档坏了不拦 Agent */ }
+  // 压缩块按车道隔离（A4）：主对话只看 lane 为空的块（老数据没有 lane 字段 = 主对话），
+  // 子任务车道只看自己的块，别把别的车道的摘要/原文塞进这条历史。
+  archived = archived.filter((b) => String(b?.lane || '') === laneKey)
   if (!archived.length) return list
 
   const byId = new Map()
@@ -295,6 +311,8 @@ export async function readAgentState(projectId) {
     return {
       ...EMPTY,
       ...own,
+      // 车道自己的摘要头也要从存档还原（A4）；只取本车道的块。
+      history: withCompactHeads(projectId, own.history ?? [], lane),
       mode: p.agent?.mode ?? EMPTY.mode,
       draftTarget: p.agent?.draftTarget === 'candidate' ? 'candidate' : 'commit',
     }
@@ -348,10 +366,15 @@ async function saveAgentStateNow(projectId, state) {
   if (lane) {
     const lanes = { ...(p.agent?.lanes ?? {}) }
     // mode / draftTarget 不落车道：它们属于「这个项目的人设方向盘」，只有一份。
-    const { mode: _m, draftTarget: _d, ...rest } = state
+    const { mode: _m, draftTarget: _d, history: laneHistory, ...rest } = state
+    const laneHist = Array.isArray(laneHistory) ? laneHistory : []
+    // 和主对话一样，compact 摘要头不能被 80 条尾巴切掉（A4）：
+    // 否则压过一轮的车道下次只剩 wireSkip 旧原文 / 最近几条，模型看不到摘要。
+    const laneHeads = laneHist.filter((m) => m?.role === 'compact')
+    const laneRest = laneHist.filter((m) => m?.role !== 'compact')
     lanes[lane] = {
       ...rest,
-      history: (state.history ?? []).slice(-LANE_HISTORY_KEEP),
+      history: [...laneHeads, ...laneRest.slice(-LANE_HISTORY_KEEP)],
       updatedAt: Date.now(),
     }
     // 只留最近几条道：子任务跑完就没人再读它了，留多会把 project.json 撑大
@@ -408,6 +431,41 @@ export async function agentReset(projectId) {
   return p.agent
 }
 
+/**
+ * 把对话记录截断到 beforeRef 这条消息之前（保留 [0, at)，删掉 at 及之后）。
+ * 给界面的「回退到这条之前 / 编辑后重发 / 重新生成」用（2026-12-19）。
+ * 只动对话历史、待确认与队列；正文、章节、蓝图、角色一个都不碰。
+ */
+export async function agentTruncate(projectId, beforeRef) {
+  const ref = String(beforeRef || '').trim()
+  if (!ref) throw new Error('缺少要截断到的消息标号')
+  const st = await readAgentState(projectId)
+  const hist = Array.isArray(st.history) ? st.history : []
+  const at = hist.findIndex((m) => m && m.ref === ref)
+  if (at < 0) throw new Error('找不到这条消息了（记录可能已被压缩或清理过）')
+  st.history = hist.slice(0, at)
+  st.pending = null
+  st.queue = []
+  await saveAgentState(projectId, st)
+  return { ok: true, kept: at, removed: hist.length - at }
+}
+
+/** 当前配的模型显示名（对话气泡底部的模型标签用；2026-12-19）。 */
+function currentModelLabel() {
+  try {
+    const cfg = loadConfig()
+    const pid = String(cfg?.llm?.active || '')
+    const p = cfg?.llm?.providers?.[pid] || {}
+    const id = String(p.model || cfg?.llm?.model || '').trim()
+    if (!id) return String(p.label || pid || '')
+    if (id.startsWith('group/')) return `${id.slice(6).trim()} · 路由组`
+    const tail = id.split('/').filter(Boolean).pop() || id
+    return tail.replace(/#[0-9a-f]{4,}$/i, '')
+  } catch {
+    return ''
+  }
+}
+
 /** 面板打开时先读一次：历史、有没有卡住的待确认动作、当前模式。 */
 export async function agentState(projectId) {
   const st = await readAgentState(projectId)
@@ -416,9 +474,12 @@ export async function agentState(projectId) {
   // 工具清单也按项目模式给：界面上的「能力」列表不该在小说项目里显示一堆出图工具。
   let mode = 'drama'
   let toolMode = 'drama'
+  let toolFlavor = ''
   try {
     mode = runnerOfProject(await readProject(projectId))
-    toolMode = await toolModeFor(projectId, mode)
+    const selection = await toolSelectionFor(projectId, mode)
+    toolMode = selection.mode
+    toolFlavor = selection.flavor
   } catch {
     /* 项目读不到就按短剧给 */
   }
@@ -429,13 +490,18 @@ export async function agentState(projectId) {
     // agentMode 是「项目属于哪个模式」（'drama' / 'novel'），跟上面的 st.mode（step/auto/full 审批模式）不是一回事
     agentMode: mode,
     providerId: st.providerId || '',
+    modelLabel: currentModelLabel(),
     turns: st.turns ?? 0,
     pending: st.pending ?? null,
+    // 残留的原生工具调用队列（A10）：界面/诊断能看到；新用户消息进来时会被清空。
+    queue: Array.isArray(st.queue) ? st.queue : [],
+    // 最近 10 条动作格式错误（A7）：以前只写不读，界面看不到为什么一直在纠正。
+    formatErrors: Array.isArray(st.formatErrors) ? st.formatErrors : [],
     progress: prog,
     progressText: prog ? progressTextForStatus(prog) : '',
     limits,
     history: (st.history ?? []).map((m) => ({
-      role: m.role, text: m.text ?? '', feed: m.feed ?? '', at: m.at, tool: m.tool ?? '',
+      role: m.role, text: m.text ?? '', images: Array.isArray(m.images) ? m.images.map((image) => ({ name: image.name, mimeType: image.mimeType, path: path.resolve(projectPath(projectId), image.path || ''), sizeBytes: image.sizeBytes })) : [], feed: m.feed ?? '', at: m.at, tool: m.tool ?? '',
       kind: m.kind ?? '', ok: m.ok, media: m.media ?? null,
       // 压缩卡要用：blockId 取存档，foldFrom/foldTo 显示折叠区间，wireSkip 决定发不发。
       blockId: m.blockId ?? '', foldFrom: m.foldFrom ?? '', foldTo: m.foldTo ?? '',
@@ -448,8 +514,8 @@ export async function agentState(projectId) {
       // 候选正文：没落库的那份字，重开窗口还要能「采用」
       candidate: m.candidate ?? null,
     })),
-    tools: toolsForMode(toolMode).map((t) => ({ name: t.name, kind: t.kind, label: t.label })),
-    flavor: toolMode === 'maintain' ? 'maintain' : '',
+    tools: toolsForMode(toolMode, toolFlavor).map((t) => ({ name: t.name, kind: t.kind, label: t.label })),
+    flavor: toolFlavor,
   }
 }
 
@@ -460,13 +526,13 @@ export async function agentState(projectId) {
  * 'maintain'。两处都要用它 —— 人设组装和工具执行 —— 否则会出现最坏的情况：
  * 说明书里列着 web_search，真去调却被拦下说「没这个工具」。
  */
-async function toolModeFor(projectId, runner) {
+async function toolSelectionFor(projectId, runner) {
   try {
     const p = await readProject(projectId)
-    const f = activeFlavor(dataRoot(), runnerOfProject(p))
-    return f === 'maintain' ? 'maintain' : runner
+    const flavor = activeFlavor(dataRoot(), runnerOfProject(p))
+    return { mode: flavor === 'maintain' ? 'maintain' : runner, flavor }
   } catch {
-    return runner
+    return { mode: runner, flavor: '' }
   }
 }
 
@@ -481,17 +547,72 @@ async function toolModeFor(projectId, runner) {
  *   'done'          它说这一轮干完了
  *   'error'         出错了（错误文本也回了它，让它自己想办法）
  */
-export async function agentSend(projectId, userText, { providerId, onEvent, signal, depth = 0, stepLimit = 0 } = {}) {
+export async function agentSend(projectId, userText, { providerId, onEvent, signal, images = [], depth = 0, stepLimit = 0 } = {}) {
   const st = await readAgentState(projectId)
   const text = String(userText ?? '').trim()
-  if (text) st.history.push({ role: 'user', text, at: Date.now() })
+  const attachments = await storeAgentImages(projectId, images, 'agent')
+  if (text || attachments.length) st.history.push({ role: 'user', text, images: attachments, at: Date.now() })
   if (providerId) st.providerId = providerId
   st.pending = null
+  // 新一轮用户消息：上一轮残留的原生工具队列作废（A10），否则系统会先执行上一轮
+  // 没跑完的原生动作，模型还没看到新话。用户这轮说了算。
+  st.queue = []
+  // 新指令 / 新话题到达：上一件事自己记的旧进度立刻作废（item 31）。
+  // 旧进度会被 askModel 每轮塞进【进度】并配一句「接着往下做」，用户明明换了任务，
+  // 模型还是被旧进度拽回去。只有「继续 / 接着做」这类短指令才保留旧进度。
+  if (!isContinueMessage(text) && st.progress) st.progress = null
   st.turns = (st.turns ?? 0) + 1
   await saveAgentState(projectId, st)
+  // 告诉界面「有人刚说了这句话」。手机端 / 另一块屏发的话，电脑端界面不会自己刷新，
+  // 没有这条事件就只看到「正在思考」、看不到人说的那句（2026-12-20 报障）。
+  // 隔离子任务（depth>0）的 userText 是任务指令，不是用户说的话，不发。
+  if (!depth && (text || attachments.length)) {
+    try {
+      onEvent?.({ type: 'user-message', text, images: attachments, at: Date.now() })
+    } catch {
+      /* 事件发不出去不影响主循环 */
+    }
+  }
   // depth 只在「隔离子任务」这条路上非 0：子任务里再 spawn 子任务时，
   // 层级要接着往下数，否则 maxDepth 永远拦不住递归。
   return runLoop(projectId, { providerId, onEvent, signal, depth, stepLimit })
+}
+
+function chapterLengthFailureCount(history, chapterId) {
+  const rows = Array.isArray(history) ? history : []
+  let lastUser = -1
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i]?.role === 'user') {
+      lastUser = i
+      break
+    }
+  }
+  const targetId = String(chapterId ?? '')
+  if (!targetId) return 0
+  let count = 0
+  for (const row of rows.slice(lastUser + 1)) {
+    if (row?.tool !== 'write_manuscript') continue
+    const rowChapterId = String(row.chapterId ?? row.length?.chapterId ?? '')
+    if (rowChapterId !== targetId) continue
+    if (row.errorCode === 'CHAPTER_LENGTH') count++
+    else if (row.ok === true) count = 0
+  }
+  return count
+}
+
+function chapterLengthRetryText(length, rewrite) {
+  // Agent 线用符合 JSON 动作协议的反馈（A12）；纯文本线的「只输出完整正文」不能复用。
+  return chapterLengthAgentRetryFeedback({
+    actual: Number(length?.chars) || 0,
+    target: Number(length?.target) || 0,
+    missing: Number(length?.missing) || 0,
+    rewrite,
+  })
+}
+
+function chapterLengthExhaustedText(length) {
+  return `章节正文连续 ${MAX_CHAPTER_REWRITES + 1} 次未达到单章目标：最后一稿去空白后 ${length?.chars ?? 0} 字，` +
+    `目标至少 ${length?.target ?? 0} 字，还差 ${length?.missing ?? 0} 字。系统已拒绝保存，原有正文未改动。`
 }
 
 /**
@@ -513,16 +634,33 @@ export async function agentApprove(projectId, { providerId, onEvent, signal, ste
   await saveAgentState(projectId, st)
   const res = await execTool(projectId, pend.tool, pend.args, { providerId, onEvent, signal })
   const st2 = await readAgentState(projectId)
+  const chapterLengthReject = pend.tool === 'write_manuscript' && res.code === 'CHAPTER_LENGTH'
+  const chapterId = String(pend.args?.chapter ?? res.chapterId ?? '')
+  const chapterFailures = chapterLengthReject
+    ? chapterLengthFailureCount(st2.history, chapterId) + 1
+    : 0
+  const retryText = chapterLengthReject && chapterFailures <= MAX_CHAPTER_REWRITES
+    ? chapterLengthRetryText(res.length, chapterFailures)
+    : ''
+  const feed = [res.feed || res.summary, retryText].filter(Boolean).join('\n\n')
   st2.history.push({
-    role: 'tool', tool: pend.tool, kind: pend.kind, text: res.summary, feed: res.feed || res.summary,
+    role: 'tool', tool: pend.tool, kind: pend.kind, text: res.summary, feed,
     ok: res.ok, media: res.media ?? null, at: Date.now(),
     thought: pend.thought ?? '', // 当初为什么想这么做，点开这一步还看得到
     key: argsKey(pend.tool, pend.args),
     args: clipArgs(pend.args),
     candidate: res.candidate ?? null,
+    errorCode: res.code || '',
+    chapterId: pend.tool === 'write_manuscript' ? chapterId : '',
+    length: chapterLengthReject ? res.length : null,
   })
   await saveAgentState(projectId, st2)
   onEvent?.({ type: 'tool-done', tool: pend.tool, ok: res.ok, summary: res.summary, media: res.media ?? null, candidate: res.candidate ?? null })
+  if (chapterLengthReject && chapterFailures > MAX_CHAPTER_REWRITES) {
+    const text = chapterLengthExhaustedText(res.length)
+    onEvent?.({ type: 'reply', text })
+    return { action: 'reply', text }
+  }
   return runLoop(projectId, { providerId, onEvent, signal, stepLimit })
 }
 
@@ -613,6 +751,8 @@ async function runLoop(projectId, { providerId, onEvent, signal, depth = 0, step
     limits.autoContinueRounds = 0
   }
   let roundsUsed = 0
+  // 共用给 runOneLoop，确保同一 agentSend 跨自动续跑轮次最多纠偏一次。
+  const unavailableWriteClaimRetry = { count: 0 }
   // 能力层（auto-review）上一轮给的自查提醒，带到下一轮的提示词里。
   // 不带的话它就只在日志里，模型下一轮照样犯同一个错。
   let carry = ''
@@ -621,7 +761,10 @@ async function runLoop(projectId, { providerId, onEvent, signal, depth = 0, step
   for (;;) {
     if (signal?.aborted) return await markPaused(projectId, onEvent)
     const round = roundsUsed + 1
-    const res = await runOneLoop(projectId, { providerId, onEvent, signal, limits, round, roundsUsed, carry, depth })
+    const res = await runOneLoop(projectId, {
+      providerId, onEvent, signal, limits, round, roundsUsed, carry, depth,
+      unavailableWriteClaimRetry,
+    })
     if (res?.action === 'aborted') return res
     // 一轮收尾：让能力层看一眼刚才那几步，返回的提醒进下一轮。
     // 放在「判断续跑」之前 —— 这一轮就算不续跑，提醒也已经记进日志了。
@@ -729,7 +872,41 @@ async function markPaused(projectId, onEvent) {
  * 单轮循环。到顶不再把人踢回来喊「接着做」：
  * 先把同一份 history 压成一句进度写进 project.agent.progress，再交给 runLoop 决定续跑。
  */
-async function runOneLoop(projectId, { providerId, onEvent, signal, limits, round = 1, roundsUsed = 0, carry = '', depth = 0 } = {}) {
+/* ── Skill 前置门（2026-12-19）─────────────────────────────────────────────
+ * 现象：模型（尤其 flash 级）很少主动 read_skill，写出来的正文没按任何文笔/写法 skill 来，
+ * 文笔像默认模板。规则里写了「按需读」，但「需不需要」全靠模型自觉 → 经常不读。
+ * 做法：小说模式下，本轮（最后一条用户消息以来）没成功 read_skill 过，就要调写作落库类工具时
+ * 拦下这次调用（每轮最多 2 次，超过就放行，绝不卡死），并把候选 skill 名递到模型面前。
+ * 只读/查现状的工具不受影响；拦截发生在审批之前，不会先弹审批再拦。
+ */
+// 只门「真正往章节里落字」的两个工具：用户痛点在正文文笔。
+// 大纲/设定/人物/加章/改名不门 —— 那些不是文笔问题所在，也不该打断管理类动作。
+const SKILL_GATED_TOOLS = new Map([
+  ['write_manuscript', 'prose'],
+  ['patch_chapter', 'prose'],
+])
+
+/** 本轮（最后一条用户消息之后）是否成功读过 skill、已经被门拦过几次。 */
+function skillGateInfo(history = []) {
+  let lastUser = -1
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i]?.role === 'user') { lastUser = i; break }
+  }
+  let read = false
+  let blocks = 0
+  for (let i = lastUser + 1; i < history.length; i++) {
+    const m = history[i]
+    if (!m) continue
+    if (m.role === 'tool' && m.tool === 'read_skill' && m.ok !== false) read = true
+    if (m.role === 'tool' && m.skillGate === true) blocks += 1
+  }
+  return { read, blocks }
+}
+
+async function runOneLoop(projectId, {
+  providerId, onEvent, signal, limits, round = 1, roundsUsed = 0, carry = '', depth = 0,
+  unavailableWriteClaimRetry = { count: 0 },
+} = {}) {
   const L = limits || agentLimits()
   // 0 / 负数 = 不限（用户 m16609 要求关掉 200 步上限）。正数才当步数。
   // Infinity 会让 for 循环永远成立，真正停下靠下面的 noOk / sameKey 计数器。
@@ -745,7 +922,7 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
   }
   // 维护者借用 maker 的循环，但工具表是另一张 —— 循环里每一步都要按这张表查，
   // 否则人设里列着 web_search，真去调却被 toolByName 拦下，白跑一轮。
-  const toolMode = await toolModeFor(projectId, runMode)
+  const { mode: toolMode, flavor: toolFlavor } = await toolSelectionFor(projectId, runMode)
   // 审批档位：能力层（审批补强）设了具体档位就全局覆盖，'inherit' 时跟项目自己的。
   // 一轮读一次就够 —— 它是「这台机器现在怎么问」，跑到一半改它属于人的自由，
   // 但一轮之内变来变去只会让模型分不清哪一步该停。
@@ -769,6 +946,7 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
   let thoughtOnly = 0
   // 同上：工具调用的 JSON 写坏了也要打回去，而不是当成「回复完了」。
   let badJson = 0
+  // 重试计数由 runLoop 共享，跨自动续跑轮次也只允许一次。
   // 全自动遇到重复写操作先读现状、换路，纠偏有界；绝不把重复动作自动批准执行。
   let repeatRecoveries = 0
   // 输出被 token 截断时给它两次改法子的机会（见 askModel 的 catch）。
@@ -841,36 +1019,87 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
       if (signal?.aborted) return await markPaused(projectId, onEvent)
 
       act = parseAction(raw)
+      // 2026-12-19：模型漏出 DSML 原生工具调用标记（<｜DSML｜ invoke name="…">）——
+      // 认成标准工具动作（多个就排队），别再当成「一句回复」存进历史毒化后续轮次。
+      if (!act) {
+        const dsml = parseDsmlToolCalls(raw)
+        if (dsml.length) {
+          act = { tool: dsml[0].tool, args: dsml[0].args, thought: '', reply: '', done: false, progress: null, options: [] }
+          if (dsml.length > 1) {
+            try {
+              const sq = await readAgentState(projectId)
+              sq.queue = [...(Array.isArray(sq.queue) ? sq.queue : []), ...dsml.slice(1).map((x) => ({ tool: x.tool, args: x.args, thought: '', via: 'dsml' }))]
+              await saveAgentState(projectId, sq)
+            } catch { /* 排队失败不影响第一个执行 */ }
+          }
+        }
+      }
+      // 检查普通文本和 JSON reply；若已是工具动作，正文参数里引用该句不应触发纠偏。
+      const claimDisposition = !act?.tool
+        ? unavailableWriteClaimDisposition(
+          raw,
+          Boolean(toolByName('write_manuscript', toolMode, toolFlavor)),
+          unavailableWriteClaimRetry.count,
+        )
+        : 'none'
+      if (claimDisposition === 'retry') {
+        unavailableWriteClaimRetry.count += 1
+        const st2 = await readAgentState(projectId)
+        st2.history.push({
+          role: 'tool', ok: false, at: Date.now(),
+          text: '（运行时工具表已确认 write_manuscript 可用。刚才没有实际执行任何写入；请直接调用该工具，并只输出合法 JSON 动作。）',
+        })
+        await saveAgentState(projectId, st2)
+        onEvent?.({ type: 'progress', text: '【动作纠偏】写作工具可用，要求模型按协议重新给出工具动作', round, roundsUsed, limits: L })
+        continue
+      }
+      if (claimDisposition === 'stop') {
+        const msg = '本轮未执行写入：工具表中虽有正文写作工具，但模型连续两次没有发出有效工具动作。'
+        const st2 = await readAgentState(projectId)
+        st2.history.push({ role: 'assistant', text: msg, at: Date.now() })
+        await saveAgentState(projectId, st2)
+        onEvent?.({ type: 'reply', text: msg })
+        return { action: 'stuck', text: msg, reason: 'stuck' }
+      }
       if (!act) {
         // 模型偶尔会吐一段「像工具调用但 JSON 坏了」的字（数组里混进字符串、
         // 末尾多一串 placeholder_ignore 键）。旧代码把这种当成「它回了一句话」
         // 直接收工 —— 用户看到的就是 Agent 莫名其妙停在一个奇怪的 JSON 上。
-        // 这种要打回去让它重说，最多三次。
         const looksLikeAction = looksLikeActionText(raw)
-        if (looksLikeAction && badJson < 3) {
+        if (looksLikeAction) {
           badJson += 1
           const st2 = await readAgentState(projectId)
+          const issue = agentActionIssue(raw)
+          const at = Date.now()
+          st2.formatErrors = [...(st2.formatErrors || []), { at, ...issue, raw: clipText(raw, 4000) }].slice(-10)
           st2.history.push({
             role: 'tool', ok: false,
             // 原文只进日志，不进历史/界面：那串东西人看不懂，还会把对话框刷满（m41633 截图）。
-            text: '（刚才那段不是合法 JSON，没法执行。把 tool/args 重写成合法 JSON，只给需要的字段，别塞 placeholder；内容太长就先写一小段。）',
-            at: Date.now(),
+            text: `（Agent 动作格式错误：${issue.message}。工具未执行，正在第 ${badJson} 次纠正，继续当前任务。${issue.hint}）`,
+            at,
           })
           console.warn('[agent] 坏 JSON：', clipText(raw, 400))
           await saveAgentState(projectId, st2)
+          // 坏 JSON 纠正期间给界面一条可见事件（A7），别让界面全程只显示「正在思考（第 N 步）」。
+          onEvent?.({
+            type: 'progress',
+            text: `【格式纠正】Agent 动作格式错误：${issue.message}（第 ${badJson} 次，工具未执行，正在要求按 JSON 动作协议重发）`,
+            formatError: { code: issue.code, message: issue.message, count: badJson },
+            round,
+            roundsUsed,
+            limits: L,
+          })
           continue
         }
         // 模型没给合法 JSON：把它原话当回复显示出来，顺便记一笔，免得下次它以为没说
         const st2 = await readAgentState(projectId)
-        // 2026-12-09（用户 m41468 截图：气泡里直接是一段 {"thought":"…"} 原文）：
-        // 重说三次仍是坏 JSON 时，别把原始 JSON 甩给人看 —— 那不是「它说的话」。
-        // 能抠出 thought 就只显示想法，抠不出就给一句人话，原文只留在日志里。
         const shown = badActionReplyText(raw)
         st2.history.push({ role: 'assistant', text: shown, at: Date.now() })
         await saveAgentState(projectId, st2)
         onEvent?.({ type: 'reply', text: shown })
         return { action: 'reply', text: shown }
       }
+      badJson = 0
     }
 
     // —— 只有想法、没有下一步：回去接着想，别当成「说完了」 ——
@@ -914,23 +1143,59 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
     // —— 它要动手 ——
     // 工具必须按这个项目的模式解析：小说模式调分镜/出图那批要在这里被拦下来。
     // toolMode 平时等于 runMode，当前预设是维护者时换成维护那张表。
-    const tool = toolByName(act.tool, toolMode)
+    const tool = toolByName(act.tool, toolMode, toolFlavor)
     if (!tool) {
-      const near = suggestTools(act.tool, toolMode)
-      const hint = near.length ? `你是不是想用 ${near.join(' / ')}？` : ''
+      const near = suggestTools(act.tool, toolMode, 3, toolFlavor)
+      const leadHint = teamLeadBlockedHint(act.tool, toolMode, toolFlavor)
+      const hint = leadHint || (near.length ? `你是不是想用 ${near.join(' / ')}？` : '')
       const st2 = await readAgentState(projectId)
       st2.history.push({
         role: 'tool', tool: act.tool,
-        text: `（没有这个工具：${act.tool}。${hint}这个模式下能用的只有这些：${toolsForMode(toolMode).map((t) => t.name).join('、')}）`,
+        text: leadHint
+          ? `（${leadHint}）`
+          : `（没有这个工具：${act.tool}。${hint}这个模式下能用的只有这些：${toolsForMode(toolMode, toolFlavor).map((t) => t.name).join('、')}）`,
         ok: false, at: Date.now(),
       })
       await saveAgentState(projectId, st2)
       continue // 让它自己改
     }
+    // 2026-12-19：专家原文里的别名工具（Write/Edit/Bash/Skill…）在**这里**就把参数映射成
+    // 许愿台规范键（file_path→path 等）。之前只在 execTool 里映射，一旦这一步要审批，
+    // pending 记下的是规范工具名 + 原始参数，点确认后 execTool 按规范名查工具、不会再映射 →
+    // 参数对不上（write_file 报「要给 path」）。在这里改写后，直接执行与审批后执行一致。
+    if (typeof tool.__aliasArgs === 'function') {
+      try { act.args = tool.__aliasArgs(act.args ?? {}) } catch { /* 映射失败就按原参数走，工具自己会报缺参 */ }
+    }
 
     // 到这里模型已经决定了下一步。人在这之前按了暂停就别动手了 ——
     // 「点了暂停它还在出图」是最让人恼火的一种。
     if (signal?.aborted) return await markPaused(projectId, onEvent)
+
+    // —— Skill 前置门（见上方 SKILL_GATED_TOOLS 注释）：本轮还没读过 skill 就写 → 先拦下读一个 ——
+    if (toolMode === 'novel' && SKILL_GATED_TOOLS.has(tool.name)) {
+      const stg = await readAgentState(projectId)
+      const gi = skillGateInfo(stg.history || [])
+      if (!gi.read && gi.blocks < 2) {
+        const kind = SKILL_GATED_TOOLS.get(tool.name) || 'other'
+        let picks = []
+        try { picks = await suggestSkillsFor('novel', kind, 3) } catch { picks = [] }
+        const pickLine = picks.length
+          ? picks.map((s) => `${s.dir}（${s.about}）`).join('；')
+          : '（从上面的 Skill 目录里挑一个最相关的）'
+        const first = picks[0]?.dir || ''
+        const gateMsg =
+          `（先别调「${tool.label}」：本轮还没成功读过任何 Skill。写东西之前先从目录里挑一个最相关的 ` +
+          `read_skill 读完正文再动手。建议先看：${pickLine}。` +
+          `${first ? `例如 read_skill({name:"${first}"})，` : ''}读完再回来调用 ${tool.name}。）`
+        stg.history.push({
+          role: 'tool', tool: tool.name, kind: tool.kind, text: gateMsg, ok: false,
+          at: Date.now(), thought: act.thought ?? '', skillGate: true,
+        })
+        await saveAgentState(projectId, stg)
+        onEvent?.({ type: 'progress', text: `先读一个相关 Skill 再${tool.label}`, round, roundsUsed, limits: L })
+        continue
+      }
+    }
 
     onEvent?.({ type: 'tool-pick', tool: tool.name, label: tool.label, kind: tool.kind, args: act.args, thought: act.thought, round, roundsUsed })
 
@@ -966,7 +1231,9 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
       const k = argsKey(tool.name, act.args)
       const st0 = await readAgentState(projectId)
       const hits = (st0.history ?? []).filter((h) => h.role === 'tool' && h.key === k).length
-      if (hits >= 2) {
+      const chapterLengthRetry = tool.name === 'write_manuscript' &&
+        chapterLengthFailureCount(st0.history, String(act.args?.chapter ?? '')) > 0
+      if (hits >= 2 && !chapterLengthRetry) {
         if (normalizeLevel(mode) === 'never') {
           repeatRecoveries += 1
           const recent = (st0.history ?? [])
@@ -1047,20 +1314,39 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
       return { action: 'reply', text: msg }
     }
     const k = argsKey(tool.name, act.args)
-    sameKey = k === lastKey ? sameKey + 1 : 1
-    lastKey = k
     const res = await execTool(projectId, tool.name, act.args ?? {}, { providerId, onEvent, signal, depth })
     toolCalls += 1
-    noOk = res.ok ? 0 : noOk + 1
+    const chapterLengthReject = tool.name === 'write_manuscript' && res.code === 'CHAPTER_LENGTH'
+    const chapterId = String(act.args?.chapter ?? res.chapterId ?? '')
     const st2 = await readAgentState(projectId)
+    const chapterFailures = chapterLengthReject
+      ? chapterLengthFailureCount(st2.history, chapterId) + 1
+      : 0
+    const retryText = chapterLengthReject && chapterFailures <= MAX_CHAPTER_REWRITES
+      ? chapterLengthRetryText(res.length, chapterFailures)
+      : ''
+    const feed = [res.feed || res.summary, retryText].filter(Boolean).join('\n\n')
+    if (chapterLengthReject) {
+      // 字数短稿有自己明确的重写预算，不让通用「连续失败」或「相同参数」刹车抢先截断。
+      noOk = 0
+      sameKey = 0
+      lastKey = ''
+    } else {
+      sameKey = k === lastKey ? sameKey + 1 : 1
+      lastKey = k
+      noOk = res.ok ? 0 : noOk + 1
+    }
     st2.history.push({
-      role: 'tool', tool: tool.name, kind: tool.kind, text: res.summary, feed: res.feed || res.summary,
+      role: 'tool', tool: tool.name, kind: tool.kind, text: res.summary, feed,
       ok: res.ok, media: res.media ?? null, at: Date.now(),
       thought: act.thought ?? '', // 它为什么做这一步 —— 界面上要能看见
       key: k, // 循环守卫靠它认「同一件事」
       args: clipArgs(act.args), // 界面「点开看详情」要显示它做了什么
       // 候选正文也存进历史：重开窗口那张卡还在，不然「没落库」的字就真没了
       candidate: res.candidate ?? null,
+      errorCode: chapterLengthReject ? res.code : '',
+      chapterId: tool.name === 'write_manuscript' ? chapterId : '',
+      length: chapterLengthReject ? res.length : null,
     })
     await saveAgentState(projectId, st2)
     onEvent?.({ type: 'tool-done', tool: tool.name, ok: res.ok, summary: res.summary, media: res.media ?? null, candidate: res.candidate ?? null, thought: act.thought ?? '', round, roundsUsed })
@@ -1071,13 +1357,19 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
       /* 旁观者出错不连坐 */
     }
 
+    if (chapterLengthReject && chapterFailures > MAX_CHAPTER_REWRITES) {
+      const text = chapterLengthExhaustedText(res.length)
+      onEvent?.({ type: 'reply', text })
+      return { action: 'reply', text }
+    }
+
     // 真正的刹车：不是在推进就停，别等步数用完。
-    if (noOk >= STUCK_NO_PROGRESS) {
+    if (!chapterLengthReject && noOk >= STUCK_NO_PROGRESS) {
       const msg = `连着 ${noOk} 步都没成过，先停下。最后一次是「${tool.label}」：${clipText(res.summary, 200)}`
       onEvent?.({ type: 'reply', text: msg })
       return { action: 'reply', text: msg }
     }
-    if (sameKey >= STUCK_REPEAT) {
+    if (!chapterLengthReject && sameKey >= STUCK_REPEAT) {
       const msg = `「${tool.label}」同样的参数连着做了 ${sameKey} 次，停一下 —— 这条路走不通，换个办法或者跟我说一声。`
       onEvent?.({ type: 'reply', text: msg })
       return { action: 'reply', text: msg }
@@ -1220,20 +1512,23 @@ async function execTool(projectId, name, args, { providerId, onEvent, signal, de
   }
   // 维护者：借用 maker 的循环，工具表换成维护那张（上网搜 / 装 / 卸）。
   // ctx.mode 也传 toolMode —— 维护工具要靠它决定 skill 装到哪个目录、列哪一份清单。
-  const toolMode = await toolModeFor(projectId, mode)
-  const tool = toolByName(name, toolMode)
+  const { mode: toolMode, flavor: toolFlavor } = await toolSelectionFor(projectId, mode)
+  const tool = toolByName(name, toolMode, toolFlavor)
   if (!tool) {
-    const near = suggestTools(name, toolMode)
+    const leadHint = teamLeadBlockedHint(name, toolMode, toolFlavor)
+    if (leadHint) return { ok: false, summary: leadHint }
+    const near = suggestTools(name, toolMode, 3, toolFlavor)
     const hint = near.length ? `你是不是想用 ${near.join(' / ')}？` : ''
     return {
       ok: false,
-      summary: `没有这个工具：${name}。${hint}这个模式下能用的只有这些：${toolsForMode(toolMode).map((t) => t.name).join('、')}`,
+      summary: `没有这个工具：${name}。${hint}这个模式下能用的只有这些：${toolsForMode(toolMode, toolFlavor).map((t) => t.name).join('、')}`,
     }
   }
   const ctx = {
     projectId,
     mode: toolMode,    // 原来那个项目模式也留着：工具要分流 skill 目录时看它，别被 'maintain' 带偏。
     projectMode: mode,
+    flavor: toolFlavor,
     // 候选模式：要写正文/蓝图/角色卡的工具看这个字段决定「真写」还是「只把字回给界面」。
     candidateMode: draftTarget === 'candidate',
     providerId: providerId || undefined,
@@ -1241,20 +1536,26 @@ async function execTool(projectId, name, args, { providerId, onEvent, signal, de
     // 子任务套了几层。dsh_subagent_spawn 靠它拦「无限套娃」——
     // 不传的话它永远看到 0，深度上限形同虚设（方案 §9.2）。
     depth,
-    onProgress: (e) => onEvent?.({ type: 'progress', tool: name, ...(e || {}) }),
+    // 工具的进度一律以 progress 上浮：e 里就算带了 type 也不能把它盖掉 ——
+    // 否则界面会把进度当成主对话的 reply / aborted / idle 处理（2026-12-20 成员车道 reply 事故）。
+    // tool 放最后：e.tool 也不能冒充成别的工具名。
+    onProgress: (e) => onEvent?.({ ...(e || {}), type: 'progress', tool: name }),
   }
   // —— 写操作前先看路径 ——
   // 越界的写一律不执行，并把「允许写在哪儿」说清楚，模型下一轮就会改路径。
   // 读不拦：读要能看模板、手册、prompts，范围比写大得多，而越界读的危害小得多。
+  // 别名工具（WorkBuddy 专家原文里的 Read/Write/Edit/Bash…）参数键可能不同（file_path），
+  // 这里先按别名映射成规范参数，再做路径闸与执行（2026-12-19）。
+  const toolArgs = tool?.__aliasArgs ? tool.__aliasArgs(args ?? {}) : (args ?? {})
   if (isWriteTool(tool)) {
-    const sb = checkPaths(args ?? {}, sandboxRoots(projectId))
+    const sb = checkPaths(toolArgs, sandboxRoots(projectId))
     if (!sb.ok) {
       return { ok: false, summary: `${explain(sb.bad)}（这次没有执行，换个位置再试）` }
     }
   }
   try {
-    const r = await tool.run(ctx, args ?? {})
-    const media = mediaOf(name, r, args)
+    const r = await tool.run(ctx, toolArgs)
+    const media = mediaOf(name, r, toolArgs)
     // 结果要「摘要 + 明细」一起喂给模型：只给 summary 的话，它看不到 problems / rules 这类列表，
     // 会以为这个工具没给明细，然后一模一样地再调一遍（实测吃过这个亏：audit_chapter 连调两次、
     // read_shot 连读两遍同一个镜，最后还是只能凭类型猜答案）。
@@ -1284,6 +1585,9 @@ async function execTool(projectId, name, args, { providerId, onEvent, signal, de
       feed,
       media,
       candidate: r?.candidate ?? null,
+      code: String(r?.code ?? ''),
+      chapterId: String(r?.chapterId ?? ''),
+      length: r?.length ?? null,
       raw: r,
     }
   } catch (e) {
@@ -1361,12 +1665,15 @@ function clipTo(s, n) {
  *
  * @returns {{messages: Array<{role:string,content:string}>, src: Map<object, object[]>}}
  */
-function buildWireMessages(history, { budget = WIRE_HARD_CHARS } = {}) {
+function buildWireMessages(history, { budget = WIRE_HARD_CHARS, imageRoot = '' } = {}) {
   const list = Array.isArray(history) ? history : []
   // 2026-12-08（m40046）：对齐 DSH —— 一条消息要么整条进上下文，要么整条被折叠掉。
   // 以前按位置把正文截到 600/1400 字，模型「看过但说不出细节」；现在只在**单条就超预算**
   // 时截那一条，其余一律完整发送；超预算时从最老的整条丢。
   const picked = new Map() // index → text
+  const pickedImages = new Map() // index → latest image attachments, bounded per request
+  let imageBytesUsed = 0
+  let imageCountUsed = 0
   let used = 0
   const render = (m) => {
     if (m.role === 'compact') {
@@ -1374,13 +1681,35 @@ function buildWireMessages(history, { budget = WIRE_HARD_CHARS } = {}) {
       const head = m.foldFrom && m.foldTo ? `【折叠】${m.foldFrom}–${m.foldTo}（${m.folded || ''}）` : '【此前对话摘要】'
       return `${head}${m.foldFrom ? '' : ''}${String(m.text || '').replace(/^（前面[^）]*）\n?/, '')}`
     }
-    if (m.role === 'user') return `【用户】${m.text || ''}`
+    if (m.role === 'user') return `【用户】${m.text || ''}${m.images?.length ? `\n【附带图片 ${m.images.length} 张】` : ''}`
     if (m.role === 'assistant') {
+      // 2026-12-19：旧版本误存进历史的 DSML 原文别再喂给模型 —— 它看到自己「上次这么写」
+      // 就会照着学，一轮比一轮歪。发的时候换成一句中性占位（界面仍显示原文，可展开看）。
+      const text = hasDsmlMarkup(m.text) ? '（这一步的回复格式坏了，已丢弃；继续按 JSON 动作协议干活）' : String(m.text || '')
       const head = m.tool ? `【你】（接着你要做：${m.tool}）` : '【你】'
-      return `${head}${m.text || ''}`
+      return `${head}${text}`
     }
     const body = m.feed || m.text || ''
     return `【工具结果：${m.tool || '系统'}】${m.ok === false ? '❌ ' : ''}${body}`
+  }
+
+  const imagesFor = (m) => {
+    if (m?.role !== 'user' || !Array.isArray(m.images) || imageCountUsed >= 6) return []
+    const pickedImagesForMessage = []
+    let bytes = imageBytesUsed
+    for (const image of m.images) {
+      const size = Math.max(0, Number(image?.sizeBytes) || 0)
+      if (!image?.path || !size || imageCountUsed + pickedImagesForMessage.length >= 6 || bytes + size > 18 * 1024 * 1024) continue
+      pickedImagesForMessage.push({ ...image, path: path.resolve(imageRoot || process.cwd(), image.path) })
+      bytes += size
+    }
+    return pickedImagesForMessage
+  }
+  const commitImages = (index, images) => {
+    if (!images.length) return
+    pickedImages.set(index, images)
+    imageCountUsed += images.length
+    imageBytesUsed += images.reduce((sum, image) => sum + (Number(image.sizeBytes) || 0), 0)
   }
 
   for (let i = list.length - 1; i >= 0; i -= 1) {
@@ -1399,22 +1728,25 @@ function buildWireMessages(history, { budget = WIRE_HARD_CHARS } = {}) {
         text = `${text.slice(0, room - 40)}…（这一条太长，已截断）`
         used += text.length
         picked.set(i, text)
+        commitImages(i, imagesFor(m))
       }
       break
     }
     used += text.length
     picked.set(i, text)
+    commitImages(i, imagesFor(m))
   }
 
   const src = new Map()
   const messages = []
   for (const i of [...picked.keys()].sort((a, b) => a - b)) {
     const m = list[i]
-    const obj = { role: m.role === 'assistant' ? 'assistant' : 'user', content: picked.get(i) }
+    const obj = { role: m.role === 'assistant' ? 'assistant' : 'user', content: picked.get(i), images: pickedImages.get(i) || [] }
     src.set(obj, [m])
     const last = messages[messages.length - 1]
     if (last && last.role === obj.role) {
       last.content += `\n\n${obj.content}`
+      if (obj.images.length) last.images = [...(last.images || []), ...obj.images]
       src.set(last, [...(src.get(last) || []), m])
     } else {
       messages.push(obj)
@@ -1446,7 +1778,8 @@ async function askModel(projectId, st, providerId, signal, capNote = '', onEvent
     `角色：${(p.characters ?? []).slice(0, 16).map((c) => c.name).join('、')}${(p.characters ?? []).length > 16 ? ' 等' : ''}`,
   ]
   // 断点续跑：上一轮自己记的进度，重启软件也还在（存在 project.agent.progress）。
-  // 统一走 continuation.continuationPrompt()，措辞钉死「接着往下做，别重头再来」。
+  // 统一走 continuation.continuationPrompt()：明确「以用户最新消息为准，旧进度作废」。
+  // 新用户指令到达时 agentSend 已经清掉旧进度，这里清不掉的情况（旧数据 / 重启）靠文案兜底。
   const prog = p.agent?.progress
   if (prog && (prog.task || prog.note)) {
     projectCtx.push(continuationPrompt(prog))
@@ -1476,6 +1809,8 @@ async function askModel(projectId, st, providerId, signal, capNote = '', onEvent
     const cr = await compact.maybeCompact(projectId, st.history ?? [], {
       budget: delegated ? localCompactBudgetFor(llm, true) * 2 : localCompactBudgetFor(llm, false),
       growth: delegated ? growthChars(llm) * 3 : growthChars(llm),
+      // 压缩块按车道落档（A4）：子任务压的块不会跑进主对话的 history。
+      lane: laneOf(),
       llm,
       signal,
       chat: (args) => chat(args),
@@ -1523,7 +1858,7 @@ async function askModel(projectId, st, providerId, signal, capNote = '', onEvent
   // bili 不在场时本地先压到 85%，wire 再用模型预算，给消息头留余量。
   // 以前两边都用同一个 6 万预算，正文刚好卡线时消息头会把两条旧历史挤出去，
   // 于是出现「有 2 条放不进上下文」—— bili 根本没看到那两条，也就无从压缩。
-  const wire = buildWireMessages(st.history ?? [], { budget: wireBudgetFor(llm, delegated) })
+  const wire = buildWireMessages(st.history ?? [], { budget: wireBudgetFor(llm, delegated), imageRoot: projectPath(projectId) })
 
   // 真正发出去的条数 vs 本可以发的条数：差额就是这一轮被裁掉的历史。
   // 只在真裁了的时候报，且同样的数字不重复报（每步都会走这里）。
@@ -1577,26 +1912,50 @@ async function askModel(projectId, st, providerId, signal, capNote = '', onEvent
     /* 预设坏了就按普通 Agent 跑 */
   }
   const isMaint = flavor === 'maintain'
+  const isTomatoPublisher = runner === 'novel' && flavor === 'tomato-publish'
+  // ── 专家包（2026-12-19）──
+  // 当前模式选中了专家包 → 人设改用专家包里的主理人/单人 md（不再用预设）；
+  // 成员车道（core/experts/runtime.js 的 AsyncLocalStorage 角色）→ 用成员的角色 SOP。
+  // 维护者 / 番茄发布预设不吃专家包（它们是专用循环）。
+  const memberRole = currentMemberRole()
+  const expMode = runner === 'novel' ? 'novel' : 'drama'
+  let expertPkg = null
+  if (!memberRole && !isMaint && !isTomatoPublisher) {
+    try { expertPkg = activeExpertPackage(expMode) } catch { expertPkg = null }
+  }
+  if (memberRole || expertPkg) promptFile = 'expert-runtime'
   const toolMode = isMaint ? 'maintain' : runner
   const isNovel = runner === 'novel'
-  const shortBrief = isMaint ? MAINTAIN_SYSTEM_SHORT : isNovel ? NOVEL_SYSTEM_SHORT : SYSTEM_SHORT
+  const shortBrief = isMaint
+    ? MAINTAIN_SYSTEM_SHORT
+    : isTomatoPublisher
+      ? TOMATO_PUBLISH_SYSTEM_SHORT
+      : isNovel
+        ? NOVEL_SYSTEM_SHORT
+        : SYSTEM_SHORT
   const whoLine = isMaint
     ? '你是许愿台里的维护 Agent。'
-    : isNovel
+    : isTomatoPublisher
+      ? '你是番茄作家专区的发布 Agent。'
+      : isNovel
       ? '你是许愿台里的写作 Agent。'
       : '你是许愿台里的制作 Agent。'
   // 工具表也只给它这个模式用得上的那些 —— 说明书里不出现，它就不会照着印象去调。
-  const catalog = toolCatalog({ mode: toolMode })
+  const catalog = toolCatalog({ mode: toolMode, flavor })
   // 共写档位：人在这本书里设的「它握多少方向盘」，每轮写进系统提示。
   // 只对小说项目加 —— 短剧项目没有这个字段，加了等于凭空多一句约束。
   // 维护者也不加：它不写字，给它一个「握多少方向盘」只会让它以为要改稿。
   const cwLine =
-    isNovel && !isMaint ? cowrite.leadLine(cowrite.normalizeMode(p.writing?.coauthor)) : ''
+    isNovel && !isMaint && !isTomatoPublisher ? cowrite.leadLine(cowrite.normalizeMode(p.writing?.coauthor)) : ''
+  const chapterTarget = isNovel && !isMaint && !isTomatoPublisher ? manuscript.targetChapterChars(cfg) : 0
+  const chapterTargetLine = chapterTarget
+    ? `【单章目标字数】每章完整正文去空白后至少 ${chapterTarget} 字，这是最低字数要求；低于目标的正文会被拒绝并要求整章重写。`
+    : ''
   // 子任务跑在**独立项目**里（core/agent/isolate.js 给它单开一本、跑完就删），
   // 所以派给子任务的活不能依赖「这本书」。这条规则必须写在系统提示里，
   // 否则主对话会把「把这本书的第四章写完」派出去，子任务读到空章、写进临时项目，
   // 最后回来报「卡住了」（用户 m37135 贴的那条结论就是这么来的）。
-  const subLine =
+  const subLine = isTomatoPublisher ? '' :
     '【派活给子任务】子任务就在当前这本书里跑，只是对话单独一条 —— 它读到的、写的都是真的。' +
     '所以：只靠你给的材料就能完成的事（查、算、汇总、给方案、按你的明确要求改某一处）才派给它；' +
     '拿不准要改哪里、或者改动会牵连别的章节时，自己动手。' +
@@ -1604,7 +1963,7 @@ async function askModel(projectId, st, providerId, signal, capNote = '', onEvent
   // 2026-12-09（用户 m41212 截图：一个会话里连着几十条「读文件」）：
   // 以前没有搜索工具，模型只能一章一章 read 找线索。现在有 grep / glob / ls 了，
   // 这条写进提示里，它就不会再拿 read 当搜索用。
-  const findLine = isMaint
+  const findLine = isMaint || isTomatoPublisher
     ? ''
     : '【找东西】找内容用 grep（pattern 写正则，include 限定文件名，如 include:"*.md"），' +
       '找文件用 glob（如 **/章纲/*.md），看目录用 ls。**不要一章一章 read 去翻** —— 又慢又占上下文；' +
@@ -1613,17 +1972,32 @@ async function askModel(projectId, st, providerId, signal, capNote = '', onEvent
   // 拿不到就整段不加 —— 记忆坏了不该让这一轮跑不起来。
   // 维护者不贴创作记忆：那里全是「这本书的第三章」之类，跟装插件毫无关系。
   let memBlock = ''
-  if (!isMaint) {
+  if (!isMaint && !isTomatoPublisher) {
     try {
       memBlock = memory.injectionFor(runner).text
     } catch (e) {
       console.error('[memory] 注入失败', e?.message || e)
     }
   }
+  // 专家包人设（2026-12-19）：主理人/单人 = 包内 md + 适配段 + 团队名册；成员车道 = 成员 md + 角色声明 + 适配段。
+  let expertSystem = ''
+  if (memberRole) {
+    expertSystem = buildMemberPrompt({ pkg: memberRole.pkg, member: memberRole.member, mode: memberRole.mode || expMode, catalog })
+  } else if (expertPkg) {
+    expertSystem = buildLeadPrompt({
+      pkg: expertPkg,
+      mode: expMode,
+      catalog,
+      extra: [subLine, findLine].filter(Boolean).join('\n\n'),
+    })
+  }
+  const builtinSystem = expertSystem
+    ? `${expertSystem}${memBlock ? `\n\n${memBlock}` : ''}`
+    : `${whoLine}${shortBrief}${cwLine ? `\n\n${cwLine}` : ''}${subLine ? `\n\n${subLine}` : ''}${findLine ? `\n\n${findLine}` : ''}\n\n【工具表】\n${catalog}${memBlock ? `\n\n${memBlock}` : ''}`
   const spec = overlay(
-    promptFile,
+    expertSystem ? 'expert-runtime' : promptFile,
     {
-      system: `${whoLine}${shortBrief}${cwLine ? `\n\n${cwLine}` : ''}\n\n${subLine}${findLine ? `\n\n${findLine}` : ''}\n\n【工具表】\n${catalog}${memBlock ? `\n\n${memBlock}` : ''}`,
+      system: builtinSystem,
       user: `${projectCtxText}\n\n【到目前为止】\n${historyText || '（刚开始）'}\n\n现在决定下一步。`,
     },
     {
@@ -1639,6 +2013,11 @@ async function askModel(projectId, st, providerId, signal, capNote = '', onEvent
       cowriteLine: cwLine,
     },
   )
+
+  // 单章目标必须确实到达模型：自定义模板可能整段覆盖 SYSTEM，所以 overlay 后补当前数值。
+  if (chapterTargetLine && !String(spec.system || '').includes(`去空白后至少 ${chapterTarget} 字`)) {
+    spec.system = `${spec.system || ''}\n\n${chapterTargetLine}`
+  }
 
   // 共写档位必须真的到达模型：overlay 之后补一次。
   // prompts/novel-agent.md 是「整段覆盖 SYSTEM」的模板，如果把档位只拼进 builtin，
@@ -1668,11 +2047,19 @@ async function askModel(projectId, st, providerId, signal, capNote = '', onEvent
   // user 段 —— 那不是人设写的，拿它当「已经写过了」会把 options / progress 的完整
   // 规则整段吞掉，模型就只剩一句「可用形状：…」。
   if (!hasProtocol(spec.system)) {
-    spec.system = `${spec.system || ''}\n\n${protocolBlock('agent')}`
+    spec.system = `${spec.system || ''}\n\n${protocolBlock(isTomatoPublisher ? 'tomato-publish' : 'agent')}`
   }
 
   // 与本步 shouldAsk 共用有效档位；在 overlay 和协议补写之后注入，避免人设覆盖吞掉设置。
   spec.system = `${spec.system || ''}\n\n${approvalPromptLine(effectiveMode)}`
+
+  // 使用规则属于系统约束；技能描述是本机文件数据，作为 user 上下文传递，避免提升成系统指令。
+  // 每次模型请求实时生成，模板覆盖也不能吞掉规则，正文仍按需 read_skill。
+  if (!isTomatoPublisher) {
+    const skillPrompt = await buildSkillPrompt(runner)
+    spec.system = `${spec.system || ''}\n\n${skillPrompt.instructions}`
+    spec.user = `${skillPrompt.directory}\n\n${spec.user || ''}`
+  }
 
   // 能力层的话（方案模式约束、上一轮自查提醒）放 user 段末尾 —— 所有模板覆盖和
   // 兜底补写都在上面做完了，这里塞进去不会再被整段盖掉。
@@ -1691,13 +2078,6 @@ async function askModel(projectId, st, providerId, signal, capNote = '', onEvent
   // 是逐家试出来的，没验证就默认开，结果往往是「一开就整条通道 400」。
   // 人在设置里明确打开（或设 MANJU_NATIVE_TOOLS=1）才走原生。
   const useNative = nativeToolsEnabled(cfg)
-  let projectMode = 'drama'
-  try {
-    projectMode = runnerOfProject(p)
-  } catch {
-    /* 读不出就按短剧给 */
-  }
-
   const sentMessages = [
     { role: 'system', content: spec.system },
     ...wire.messages,
@@ -1710,7 +2090,8 @@ async function askModel(projectId, st, providerId, signal, capNote = '', onEvent
     // 原生工具开着时不能再要 jsonMode：两个一起发，有的网关直接 400。
     jsonMode: !useNative,
     signal,
-    tools: useNative ? nativeTools(projectMode) : undefined,
+    onEvent,
+    tools: useNative ? nativeTools(toolMode, flavor) : undefined,
     // 用量记账要带上项目 id：token-usage 靠它查 project.json 的 mode 来分
     // 「短剧 / 小说」两本账（core/token-usage.js 的 modeOf）。不带的话
     // 记录里 j 是空串，两个模式的用量页都统计不到 —— 用户 m35795 报的
@@ -1796,7 +2177,7 @@ const SYSTEM_SHORT = `你要一步一步把一章漫剧做出来：读正文 →
 4. 不要自己编正文内容。台词必须照原文抄，一个字都不许改。
 5. 拆分镜、出图这类会留下东西的动作，做完看一眼结果再往下走；不对就改（write_shot / set_shot_ref），不要将就。
 6. 用户是导演，你干活。要动大钱的动作（批量出图出视频）说清楚大概多久。
-7. 看到【进度】就接着往下做，别重头再来；顺手用 progress 记一句「做到哪、下一步是什么」。
+7. 看到【进度】先核对用户最新消息：一致才接着往下做、别重头再来；若不一致，以用户最新消息为准，旧进度作废。顺手用 progress 记一句「做到哪、下一步是什么」。
    要人做选择（两条画风、要不要重出、剪辑节奏）时，给 options 数组：{"thought":"...","reply":"…","options":[{"label":"A. 全部重出","text":"按 A 来，全部重出","detail":"花钱但稳"}]}。label 写清会发生什么，text 是点下去替他发出去的那句话，有代价的写在 detail 里。不需要他选就别给。
 8. 用户要你摆画布（中栏「画布模式」那张板）、连线、排版、导入、在板上点生成时：先 board_view 看清板上有什么、卡的 id 是什么，再用 board_act（move / connect / disconnect / addGen / addSource / addBound / tidy / group / undo）改板，用 board_gen 在板上出图/出视频/配音。**连线就是绑定**：角色卡连到图片卡 = 那张图吃这个角色的脸，分镜卡连到图片卡 = 这张卡知道出哪一镜。板上的坐标要自己算开，别把卡叠在一起（tidy 可以一键重排）。`
 
@@ -1836,9 +2217,22 @@ const NOVEL_SYSTEM_SHORT = `你要一步一步把一本小说写出来：定设�
 5. **不要碰短剧那套工具**：不拆分镜（plan_shots / write_shot）、不出图（board_gen / flow_gen 的图/视频）、不配音、不剪辑。这个模式只产文字。
 6. 用户的设定是权威。他定了人物性格、世界观、走向，就照那个写；要改先问一句。
 7. 写正文要**接着上一章的气口**往下写，不要每章开头都重新介绍一遍人物。
-8. 看到【进度】就接着往下做，别重头开始写；顺手用 progress 记一句「写到哪、下一步是什么」。
+8. 看到【进度】先核对用户最新消息：一致才接着往下做、别重头开始写；若不一致，以用户最新消息为准，旧进度作废。顺手用 progress 记一句「写到哪、下一步是什么」。
 9. 一次别写太多：一章一章地写；是否停下来等人，以【当前执行模式】为准。全自动时，记好进度后继续用户已交代的下一章。
 10. 要人做选择（两种改法、这段要不要删、走哪条线）时，给 options 数组：{"thought":"...","reply":"…","options":[{"label":"A. 只挪语序","text":"按 A 改，只挪语序别的不动","detail":"不动信息"}]}。label 写清会发生什么，text 是点下去替他发出去的那句话（像他自己会说的话，不要「我选择 A」），有代价的写在 detail 里。最多 6 个；不需要他选就别给 —— 每条回复底下都挂按钮，人会被训练成不看字只点。`
+
+/** 番茄发布预设使用独立的浏览器工具表，不继承小说创作流程。 */
+const TOMATO_PUBLISH_SYSTEM_SHORT = `你负责操作番茄作家专区网页，按用户要求创建作品、填写章节、发布内容和管理作者中心。
+
+规矩：
+1. 番茄网页操作只用工具表中的 tomato_browser_* 工具。本地只允许使用当前小说项目的只读内容工具：project_info、list_chapters、read_chapter、list_characters、read_character、list_manuscript、read_manuscript、read_blueprint、list_threads、list_doc_entries、read_doc_entry、list_library、read_library_doc、search_library，以及取回本项目工具明细的 tool_read。不得调用本地写入、文件系统、短剧制作或其他项目工具。
+2. 用户要求从本地小说项目上传时，先用 project_info 和 list_manuscript 确认当前项目与章节顺序，再用 read_manuscript、read_doc_entry 等读取实际要上传的正文和资料；保留本地原文，不擅自改写。只读取当前项目，不猜测或切换其他项目。
+3. read_manuscript 每次最多返回 9000 字符。若返回 nextOffset 不为 null，必须继续读取同一章并把 offset 设为 nextOffset，直到 nextOffset 为 null 才算读完全文；不得只上传首段或打乱段落顺序。
+4. 每次只执行一个工具动作。先 tomato_browser_open 打开或聚焦页面，再用 tomato_browser_read 查看当前页面和可见控件；依据实际读到的元素选择器操作，不凭空猜选择器。
+5. 填写或点击后重新读取页面，确认状态已变化。创建作品、发布章节、修改作者资料等操作完成后，再读取页面核对结果；没有核实就不要声称成功。
+6. 页面要求登录时，告知用户先在已打开的番茄窗口登录；登录状态会保存在这个浏览器分区。之后继续从当前页面读取状态并完成用户要求。
+7. 本地章节、书名和设定只是上传来源，不代表已经在番茄创建或发布；是否已发布、审核结果和章节状态以番茄页面实际显示为准。不要编造本地不存在的内容。
+8. 回话必须是一个 JSON 对象：工具动作使用 {"thought":"说明这一步","tool":"tomato_browser_read","args":{}}；只回复用 {"reply":"…"}；做完用 {"done":true,"reply":"…"}。一次只给一个工具动作。`
 
 /**
  * 维护者的短版规矩 —— 跟上面两段并列，不是它们的一部分。
@@ -1887,12 +2281,43 @@ const JUDGE_RULES = `【怎么拿主意】
  * 没识别成坏动作，整段原文被当成人话存进 history、铺进对话框。
  * 这里同时认单/双引号，并且允许 ```json 围栏。
  */
+const ACTION_KEY_RE = /["']?(?:thought|tool|args|reply|done|progress|options)["']?\s*:/
+
 export function looksLikeActionText(text) {
   let s = String(text ?? '').trim()
+  if (!s) return false
+  // DSML 工具调用标记（解析失败时）：算坏动作，走格式纠正重试，绝不当成人话铺进历史。
+  if (hasDsmlMarkup(s)) return true
   const fence = s.match(/^```(?:json)?\s*([\s\S]*?)```$/i)
   if (fence) s = fence[1].trim()
-  if (!s.startsWith('{')) return false
-  return /["']?(?:thought|tool|args)["']?\s*:/.test(s)
+  if (!s) return false
+  const action = parseAgentAction(s)
+  // 解析成功的合法回复（只有 reply / done / thought / progress / options）不算坏动作
+  if (action && !action.tool) return false
+  if (action && action.tool) return true
+  if (s.startsWith('{')) {
+    // 看起来像动作键 → 坏动作（语法坏了也认）
+    if (ACTION_KEY_RE.test(s)) return true
+    // 合法 JSON 对象但不含任何动作字段（如 {"foo":"bar"}）：整段回复就是一个 JSON 对象，
+    // 说明模型想发动作却写错了结构，应该走纠错而不是当人话铺原文（A6）。
+    try {
+      const obj = JSON.parse(s)
+      return Boolean(obj) && typeof obj === 'object' && !Array.isArray(obj)
+    } catch {
+      return false
+    }
+  }
+  if (s.startsWith('[')) {
+    // JSON 数组包裹的动作（A6）：数组里含动作对象，或坏数组里出现动作键，都算坏动作。
+    try {
+      const arr = JSON.parse(s)
+      if (!Array.isArray(arr)) return false
+      return arr.some((it) => it && typeof it === 'object' && !Array.isArray(it) && ACTION_KEY_RE.test(JSON.stringify(it)))
+    } catch {
+      return ACTION_KEY_RE.test(s)
+    }
+  }
+  return false
 }
 
 /**
@@ -1901,6 +2326,7 @@ export function looksLikeActionText(text) {
  */
 export function badActionReplyText(text) {
   const raw = String(text ?? '')
+  if (hasDsmlMarkup(raw)) return '（它这一步输出了坏格式的动作，没能执行；我已让它按 JSON 动作协议重来。）'
   if (!looksLikeActionText(raw)) return clipText(raw, 1200)
   let s = raw.trim()
   const fence = s.match(/^```(?:json)?\s*([\s\S]*?)```$/i)

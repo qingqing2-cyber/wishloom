@@ -7,6 +7,12 @@
 
 ## 现在的状态（2026-11-10 起）
 
+> 2026-12 补充：设置页「提示词模板」里的 21 个可编辑 key（`core/prompt-templates.js` 的
+> `EDITABLE_KEYS`）走 JSON 三段式覆盖（`<userData>/prompts/<key>.<lang>.json`，含
+> systemRole / content / taskGuidance），由 `core/prompt-loader.js` 的 `resolveTemplate` /
+> `writeTemplateText` 读取和写入；`novel-agent` 的内置正文仍以本目录 `novel-agent.md` 为准。
+> 本 README 下面写的是老 `.md` 外置层（`overlay()`），对非可编辑 key（短剧分镜/音色等）仍适用。
+
 **18 条提示词的 USER 段已经全部搬到这里**，一条一个 `.md`，全部是「完全覆盖模式」。
 也就是说：改提示词现在**只改这份目录里的 `.md`**，改完保存、下次调用就生效，不用重启。
 

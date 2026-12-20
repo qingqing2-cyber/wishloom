@@ -440,7 +440,13 @@
           <button class="quick-chip" data-fill="浴室那几镜衣服穿错了，重出">重出这几镜</button>
           <button class="quick-chip" data-fill="第 3 镜你做了什么？">刚才做了什么</button>
         </div>
+        <div id="agent-image-preview" class="composer-image-preview" hidden></div>
         <textarea id="input" rows="3" placeholder="跟 Agent 说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <div class="composer-image-tools">
+          <button id="agent-image-pick" class="btn ghost mini" type="button" title="选择图片，也可以粘贴或拖入图片">＋ 图片</button>
+          <span>支持粘贴 / 拖入，最多 6 张</span>
+          <input id="agent-image-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+        </div>
         <!-- 排队消息：Agent 正在干活时你还能接着说话，说的先排在这儿，等它这一轮跑完再一条条发出去。
              放在输入框下面、按钮上面：它紧挨着你刚打的字，才看得出「这句没发出去、在等」 -->
         <div id="queue-box" class="queue-box" hidden>
@@ -553,6 +559,8 @@
       <button class="sn-item" data-cat="styles">风格管理</button>
       <button class="sn-item" data-cat="skill">Skill</button>
       <button class="sn-item" data-cat="presets">Agent 预设</button>
+      <button class="sn-item" data-cat="experts">专家包</button>
+      <button class="sn-item" data-cat="remote">手机连接</button>
       <button class="sn-item" data-cat="plugins">插件</button>
       <button class="sn-item" data-cat="capability">能力</button>
       <button class="sn-item" data-cat="usage">用量</button>
@@ -622,7 +630,7 @@
             <span id="font-scale-val" class="sl-val">100%</span>
           </div>
           <p class="hint" style="margin:2px 0 10px">统一调整界面、聊天和节点中的文字大小。</p>
-          <input id="font-scale" class="slider" type="range" min="85" max="125" step="5" value="100" />
+          <input id="font-scale" class="slider" type="range" min="80" max="140" step="5" value="100" />
           <div class="sl-marks"><span>较小</span><span>默认</span><span>较大</span></div>
         </div>
 
@@ -734,7 +742,7 @@
           </button>
           <div class="fold-body" id="fold-body-llm">
             <div id="llm-provider-note" class="provider-note"></div>
-            <label id="cfg-llm-key-row">API Key<textarea id="cfg-llm-key" class="key-mask" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-llm-key" title="显示 / 隐藏">显示</button></label>
+            <label id="cfg-llm-key-row">API Key<div id="cfg-llm-key" class="key-list" data-key-list></div></label>
             <label>Base URL<input id="cfg-llm-base" placeholder="https://..." /></label>
             <label>模型<select id="cfg-llm-model-select" data-mp data-mp-kind="llm"></select></label>
             <label>上下文窗口（token）<input id="cfg-llm-context" type="number" min="4096" step="1024" placeholder="留空自动判断（猜不到按 128000）" /></label>
@@ -805,7 +813,7 @@
           <div class="fold-body" id="fold-body-image">
             <div id="image-provider-note" class="provider-note"></div>
             <div id="image-provider-fields" class="image-provider-fields">
-              <label id="cfg-image-key-row">API Key<textarea id="cfg-image-key" class="key-mask" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-image-key" title="显示 / 隐藏">显示</button></label>
+              <label id="cfg-image-key-row">API Key<div id="cfg-image-key" class="key-list" data-key-list></div></label>
               <label>Base URL<input id="cfg-image-base" placeholder="https://..." /></label>
               <div class="model-pick-row">
                 <label>模型<select id="cfg-image-model" data-mp data-mp-kind="image"></select></label>
@@ -860,7 +868,7 @@
           <div class="fold-body" id="fold-body-video">
             <div id="video-provider-note" class="provider-note"></div>
             <div id="video-provider-fields" class="image-provider-fields">
-              <label id="cfg-video-key-row">API Key<textarea id="cfg-video-key" class="key-mask" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-video-key" title="显示 / 隐藏">显示</button></label>
+              <label id="cfg-video-key-row">API Key<div id="cfg-video-key" class="key-list" data-key-list></div></label>
               <label>Base URL<input id="cfg-video-base" placeholder="https://..." /></label>
               <div class="model-pick-row">
                 <label>模型<select id="cfg-video-model" data-mp data-mp-kind="video"></select></label>
@@ -905,7 +913,7 @@
           <div class="fold-body" id="fold-body-tts">
             <div id="tts-provider-note" class="provider-note"></div>
             <div id="tts-provider-fields" class="image-provider-fields">
-              <label id="cfg-tts-key-row">API Key<textarea id="cfg-tts-key" class="key-mask" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-tts-key" title="显示 / 隐藏">显示</button></label>
+              <label id="cfg-tts-key-row">API Key<div id="cfg-tts-key" class="key-list" data-key-list></div></label>
               <label id="tts-appid-row" style="display:none">App ID<input id="cfg-tts-appid" placeholder="豆包语音的「应用 ID」" /></label>
               <label>Base URL<input id="cfg-tts-base" placeholder="https://..." /></label>
               <div class="model-pick-row">
@@ -962,7 +970,7 @@
           <div class="fold-body" id="fold-body-edit">
             <div id="edit-provider-note" class="provider-note"></div>
             <div id="edit-provider-fields" class="image-provider-fields">
-              <label id="cfg-edit-key-row">API Key<textarea id="cfg-edit-key" class="key-mask" rows="2" placeholder="sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-edit-key" title="显示 / 隐藏">显示</button></label>
+              <label id="cfg-edit-key-row">API Key<div id="cfg-edit-key" class="key-list" data-key-list></div></label>
               <label>Base URL<input id="cfg-edit-base" /></label>
               <label>模型<select id="cfg-edit-model" data-mp data-mp-kind="edit"></select></label>
             </div>
@@ -1029,6 +1037,36 @@
         <div id="skill-status" class="hint" style="margin-bottom:8px"></div>
         <div id="skill-list" class="skill-list"></div>
         <input type="file" id="skill-file" accept=".md,.markdown,.json,.txt" hidden />
+      </section>
+
+      <!-- 专家包（2026-12-19）：WorkBuddy 格式的专家 / 专家团，装进 <数据根>/experts/。
+           短剧设置这里只列「装到短剧模式」的包；选哪个用哪个，不选就回到上面的 Agent 预设。 -->
+      <section class="settings-section wide" data-cat="experts">
+        <div class="section-head">
+          <h3>专家包（短剧模式）</h3>
+        </div>
+        <p class="hint" style="margin:0 0 10px">
+          把 WorkBuddy 的专家 / 专家团包（带 <code>.codebuddy-plugin/plugin.json</code> 的 zip 或文件夹）装进来直接用。
+          <b>这里只管短剧模式</b>：小说模式的专家包在小说页的设置里装，两边互不相通。
+          <b>选哪个就用哪个</b>：点「使用这个」后右栏「谁在干活」变成这位专家；点「取消使用」或改选一个预设就回到普通预设。
+          专家团的主理人会把活派给成员（成员在独立对话车道里执行，结论回传主理人）。
+        </p>
+        <div id="experts-panel-drama"></div>
+      </section>
+
+      <!-- 手机连接（2026-12-20）：把电脑上的 Agent 与项目资产开放给配对的手机。
+           开关 / 配对二维码 / 设备列表在 renderer/remote-ui.js；局域网直连 + 云中继（外网）。 -->
+      <section class="settings-section wide" data-cat="remote">
+        <div class="section-head">
+          <h3>手机连接</h3>
+        </div>
+        <p class="hint" style="margin:0 0 10px">
+          手机连上电脑后，可以像 WorkBuddy 手机端一样：跟电脑上同一个 Agent 对话、看执行过程、审批，
+          看和改小说章节 / 大纲 / 角色 / 设定，看和改短剧分镜 / 文案、预览图片视频。
+          <b>所有数据都留在电脑上</b>，电脑关机或软件没开手机就连不上。
+          <b>只配对你自己信任的手机</b>；不想用了随时在下面点「吊销」。
+        </p>
+        <div id="remote-panel-drama"></div>
       </section>
 
       <!-- 插件：五类插件（画布节点 / 工具 / 扩展 / Skill / Agent）的安装、启停、卸载。
@@ -1224,6 +1262,7 @@
               <button id="btn-local-stop-all" class="btn ghost">全部关闭</button>
               <button id="btn-local-refresh" class="btn ghost">刷新状态</button>
               <button id="btn-local-scan" class="btn ghost local-scan-btn" title="从所有硬盘里找这些服务的安装目录和模型目录">自动扫描</button>
+              <button id="btn-local-restore-hidden" class="btn ghost" type="button" hidden>恢复已移除卡片</button>
               <button id="btn-local-add" class="btn primary">＋ 添加本地服务</button>
               <span id="local-services-status" class="hint"></span>
             </div>
@@ -1293,27 +1332,18 @@
         </div>
 
         <div class="sw-row">
-          <div class="sw-text"><b>模拟平台</b><span>只在调试时用：让软件以为自己跑在别的系统上。</span></div>
-          <select id="cfg-dev-platform" class="mini-select">
-            <option value="actual">实际平台</option>
-            <option value="win32">Windows</option>
-            <option value="darwin">macOS</option>
-            <option value="linux">Linux</option>
-          </select>
-        </div>
-
-        <div class="sw-row">
           <div class="sw-text"><b>首次使用引导</b><span>重置引导状态并重新打开引导页。</span></div>
           <button id="btn-reset-wizard" class="btn ghost mini" type="button">重置并打开引导页</button>
         </div>
 
         <!-- 2026-12-06 按用户要求去掉「更新说明」一行：这一版改了什么，用户说自己看就行。 -->
 
-        <h3 style="margin-top:20px">自定义更新源</h3>
-        <p class="hint" style="margin:0 0 8px">留空则用内置地址。改完下次启动检查更新时生效。</p>
+        <h3 style="margin-top:20px">DSH 网页地址</h3>
+        <p class="hint" style="margin:0 0 8px">「打开 DSH」按钮用这个地址；留空用默认 http://127.0.0.1:52234。</p>
         <div class="inline-row">
-          <input id="cfg-update-source" placeholder="https://example.com/desktopUpdates" />
-          <button id="btn-save-update-source" class="btn ghost mini" type="button">保存</button>
+          <input id="cfg-dsh-web-url" placeholder="http://127.0.0.1:52234" />
+          <button id="btn-save-dsh-web-url" class="btn ghost mini" type="button">保存</button>
+          <button id="btn-open-dsh-web" class="btn ghost mini" type="button">打开 DSH</button>
         </div>
 
         <!-- 2026-12-06 移除「手动安装插件」：它落到 userdata/nodes/，而插件页读的是
@@ -1598,18 +1628,20 @@
         </div>
         <div class="about-grid">
           <div class="ag-item"><span>运行环境</span><b id="about-runtime">Electron</b></div>
-          <div class="ag-item"><span>数据目录</span><b id="about-dataroot">—</b></div>
-          <div class="ag-item"><span>项目目录</span><b id="about-projroot">—</b></div>
-          <div class="ag-item"><span>配置文件</span><b id="about-cfgfile">—</b></div>
+          <div class="ag-item"><span>数据目录</span><b id="about-dataroot">—</b><button id="btn-about-change-data" class="btn ghost mini" type="button">修改并迁移</button></div>
+          <div class="ag-item"><span>项目目录</span><b id="about-projroot">—</b><button id="btn-about-change-projects" class="btn ghost mini" type="button">修改并迁移</button></div>
+          <div class="ag-item"><span>配置文件</span><b id="about-cfgfile">—</b><button id="btn-about-change-config" class="btn ghost mini" type="button">修改并迁移</button></div>
+          <div class="ag-item"><span>备份目录（手动）</span><b id="about-backupdir">—</b><button id="btn-about-change-backup" class="btn ghost mini" type="button">修改路径</button></div>
         </div>
-        <!-- config.json 读坏了才会出现：告诉用户原文件还在，别以为数据全丢了。 -->
         <div id="about-config-warn" class="about-warn" hidden></div>
         <div class="row">
           <button id="btn-about-open-data" class="btn ghost">打开数据目录</button>
-          <button id="btn-about-paths" class="btn ghost">查看数据目录</button>
+          <button id="btn-about-paths" class="btn ghost">查看路径</button>
           <button id="btn-about-copy" class="btn ghost">复制环境信息</button>
+          <button id="btn-about-backup" class="btn primary" type="button">立即备份</button>
         </div>
         <pre id="about-paths" class="about-paths" hidden></pre>
+        <div id="about-storage-status" class="about-storage-status" aria-live="polite"></div>
 
         <!-- 自动更新：三个按钮按 phase 轮流出现，状态文字始终在。 -->
         <div class="about-update">
@@ -1738,6 +1770,7 @@
         <label class="pp-adv-row" data-adv="statusPath">查询路径<input id="pp-status" placeholder="留空用默认，{id} 会被替换" /></label>
         <label class="pp-adv-row" data-adv="urlPath">结果字段<input id="pp-url" placeholder="留空用默认，如 video.url" /></label>
         <label class="pp-adv-row" data-adv="durations">时长档位（秒，逗号分隔）<input id="pp-durations" placeholder="5,10" /></label>
+        <label class="pp-adv-row" data-adv="proxy">代理（可选）<input id="pp-proxy" placeholder="http://127.0.0.1:7897（海外接口直连不通时填）" /></label>
       </div>
       <div class="pp-models">
         <div class="pp-models-head">
@@ -1931,7 +1964,8 @@
         </div>
         <p class="hint" id="ability-desc" style="margin:0 0 8px">在左边点一个能力。</p>
         <label style="display:block">参数 JSON（可留空）</label>
-        <textarea id="flow-payload" rows="3" style="width:100%" placeholder='{"shots":[]}'></textarea>
+        <label id="flow-import-control" hidden>选择要导入的 JSON 文件 <input id="flow-import-file" type="file" accept=".json,application/json"></label>
+        <textarea id="flow-payload" rows="3" style="width:100%" placeholder='留空读取当前项目，也可以按下方说明填写参数'></textarea>
         <p class="hint" id="ability-param-hint" style="margin:4px 0 0"></p>
         <pre id="flow-result" class="pf-report" style="margin-top:10px;max-height:34vh;overflow:auto"></pre>
       </div>
@@ -1989,6 +2023,12 @@
     </label>
     <label>单轮最大工具调用数
       <input id="cfg-agent-max-tool-calls" type="number" min="0" step="1" placeholder="0 = 不限" title="0 表示不限；正数表示这一轮最多执行多少个工具动作。默认不限。" />
+    </label>
+    <label>子任务默认自动放行
+      <select id="cfg-agent-subagent-auto-approve" title="子任务内部遇到待确认的写操作/生成动作时，是否由程序自动批准。默认开；关掉则停下交回主对话，由人点头。">
+        <option value="true">开（默认）：子任务内部的写入/生成自动放行，不再停下等主对话点头</option>
+        <option value="false">关：子任务遇到待确认动作就停下，交回主对话由你确认</option>
+      </select>
     </label>
     <p class="hint" id="agent-progress-text" style="margin:6px 0 0">当前进度：还没记过；到上限会自动写一句。</p>
     <div class="modal-actions">

@@ -29,12 +29,25 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { format as formatLog } from 'node:util'
 
 import * as store from './core/store.js'
-import { dispatchAgentNotification } from './core/agent-notifications.js'
+import {
+  getStoragePathInfo,
+  migrateStoragePath,
+  setBackupDirectory,
+  createManualBackup,
+} from './core/storage-manager.js'
+import { storageOperations } from './core/storage-operation.js'
+import { createAgentNotificationGate, dispatchAgentNotification } from './core/agent-notifications.js'
 import { createTrayController, hideToTrayOnClose, resolveTrayIconPath } from './core/tray-controller.js'
+import { createTomatoWriterWindowController } from './core/main-tomato-writer.js'
+import { attachTomatoWriterBrowser } from './core/tomato-writer-bridge.js'
 import * as updater from './core/main-updater.js'
 import { withLocalService as runLocalService, LOCAL_SERVICE_CHANNELS } from './core/main-local-service.js'
 import { installFileHandlers, safeName } from './core/main-files.js'
 import { installSettingsHandlers, mcpSync, mcpPort, mcpStop, applyNetProxy, bindSessionWindow } from './core/main-settings.js'
+// 手机连接（2026-12-20）：远程网关的 IPC 接线、启动恢复与退出收尾。
+// 手机上网关调的接口走下面 callChannelForRemote()，与界面共用同一批 handle 注册的函数。
+import { installRemoteHandlers, remoteSync, remoteStop } from './core/main-remote.js'
+import { agentHub } from './core/remote/hub.js'
 import { redactAll } from './core/redact.js'
 import * as cards from './core/cards.js'
 import * as modes from './core/modes.js'
@@ -67,6 +80,7 @@ import * as promptLoader from './core/prompt-loader.js'
 import * as novelLine from './core/novel-line.js'
 // 检索模型（向量）：可选的一层，没配 key 就整条链路退回关键词，不阻塞任何事
 import * as embeddings from './core/embeddings.js'
+import { retrievalCfg as resolveRetrievalCfg } from './core/retrieval-config.js'
 import * as llm from './core/llm.js'
 // bili 的协议层（manifest / status.panel / tool 调用）。跟 DSH 用同一组端点，
 // 所以设置页那两行字（状态、缓存对账）能跟 DSH 的 /acp、/acp-cache 说同样的话。
@@ -108,6 +122,8 @@ import * as framepack from './core/framepack.js'
 // 一大串模块在启动时就全拉起来的地方，静态 import 会让主进程在加载阶段就崩。
 let agentMod = null
 const getAgent = async () => (agentMod ??= await import('./core/agent/index.js'))
+// 章纲条目 id 是 CH…，蓝图按章节卡 id（C01…）存；两边对账用同一份映射。
+import { chapterIdForOutline } from './renderer/chapter-identity.js'
 import * as gsv from './core/gpt-sovits.js'
 // localTts 与 local-service-plan 的用法已经跟着自动启停搬进 core/main-local-service.js；
 // 这里不再 import —— 留着未使用的 import 会让「这个模块到底谁在用」查不清。
@@ -125,6 +141,7 @@ import * as loomyLogin from './core/loomy-login.js'
 import * as taskState from './core/task-state.js'
 import * as plugins from './core/plugins.js'
 import * as presets from './core/agent-presets.js'
+import * as experts from './core/experts/index.js'
 import * as jianying from './core/jianying/index.js'
 // 出站代理：Electron 的 net 只管渲染进程，core/* 全是 Node 全局 fetch，
 // 所以必须自己装一个按 origin 分流的 undici dispatcher（照 DSH 的 dsh-http-proxy）。
@@ -160,8 +177,10 @@ function installSafeConsole() {
     } catch { /* 轮转失败不影响写当前日志 */ }
     for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
       console[level] = (...args) => {
+        // 日志也是源文件；复制校验期间不能让轮询/拒绝提示继续追加日志。
+        if (storageOperations.blocked) return
         try {
-          const line = args.map((a) => typeof a === 'string' ? a : formatLog(a)).join(' ')
+          const line = redactAll(args.map((a) => typeof a === 'string' ? a : formatLog(a)).join(' '))
           fsSyncAppendFileSync(file, `${new Date().toISOString()} [${level}] ${line}\n`, 'utf8')
         } catch { /* 日志磁盘满也不能把软件带崩 */ }
       }
@@ -275,6 +294,14 @@ function workspaceBroadcast(channel, payload) {
 // 开发模式靠它撑起窗口/任务栏图标；打包后 build/ 不进 asar，图标由 exe 自己带，所以先探一下。
 const APP_ICON = path.join(__dirname, 'build', 'icon.png')
 
+const tomatoWriterBrowser = createTomatoWriterWindowController({
+  BrowserWindow,
+  getParent: () => win,
+  iconPath: APP_ICON,
+  hasIcon: fsSyncExists,
+})
+attachTomatoWriterBrowser(tomatoWriterBrowser)
+
 /** 打包版由 extraResources 带入托盘图标；开发版直接读 build/icon.png。 */
 function trayIconPath() {
   return resolveTrayIconPath({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, developmentPath: APP_ICON })
@@ -324,6 +351,8 @@ function showAgentSystemNotification(event) {
     onError: (error) => console.warn('[agent-notify] 系统通知发送失败：', error?.message || error),
   })
 }
+
+const agentNotificationGate = createAgentNotificationGate(showAgentSystemNotification, { quietMs: 2000 })
 
 const WINDOW_MIN = { width: 1100, height: 700 }
 
@@ -431,6 +460,46 @@ function syncTitleBar(dark) {
   }
 }
 
+/* ── 窗口导航与权限闸（2026-12-19 审计）──────────────────────────────────────
+ * 原来三个窗口只设了 setWindowOpenHandler（点 target=_blank 才拦），没有 will-navigate：
+ * 把网址或 .html 拖进窗口、或页面里任何一次 location 跳转，就能把窗口导航到站外/任意
+ * file:// 页面；preload 仍挂在窗口上。这里统一：只允许本应用 renderer/ 目录下的 html，
+ * 其余导航一律取消。拖放本身在 renderer/error-guard.js 里也做了捕获拦截（双保险）。
+ * 权限请求默认全拒（只留剪贴板写入），本应用不需要摄像头/麦克风/定位等。
+ */
+function isRendererFileUrl(url) {
+  try {
+    const u = new URL(String(url || ''))
+    if (u.protocol !== 'file:') return false
+    const abs = decodeURIComponent(u.pathname).replace(/\\/g, '/').replace(/^\//, '')
+    return abs.startsWith(`${RENDERER_DIR_POSIX}/`) && /\.html?$/i.test(abs)
+  } catch {
+    return false
+  }
+}
+
+function guardWindowNavigation(win) {
+  try {
+    win.webContents.on('will-navigate', (e, url) => {
+      if (!isRendererFileUrl(url)) {
+        e.preventDefault()
+        console.warn('[nav] 拦下一次越界跳转：', String(url).slice(0, 200))
+      }
+    })
+  } catch { /* 窗口已销毁 */ }
+}
+
+const guardedSessions = new WeakSet()
+function guardWindowPermissions(sess) {
+  try {
+    if (!sess || guardedSessions.has(sess)) return
+    guardedSessions.add(sess)
+    const allow = new Set(['clipboard-read', 'clipboard-sanitized-write'])
+    sess.setPermissionRequestHandler((_wc, permission, callback) => callback(allow.has(permission)))
+    sess.setPermissionCheckHandler((_wc, permission) => allow.has(permission))
+  } catch { /* 拿不到 session 就算了 */ }
+}
+
 function createWindow() {
   mainWindowHiddenToTray = false
   ensureSystemTray()
@@ -502,7 +571,7 @@ function createWindow() {
         const sh = Number(saved.height)
         const okSize = Number.isFinite(sw) && sw >= WINDOW_MIN.width && Number.isFinite(sh) && sh >= WINDOW_MIN.height
         const okPos = Number.isFinite(Number(saved.x)) && Number.isFinite(Number(saved.y))
-        if ((!okSize || !okPos) && win && !win.isDestroyed()) {
+        if ((!okSize || !okPos) && win && !win.isDestroyed() && !storageOperations.blocked) {
           const b = win.getNormalBounds ? win.getNormalBounds() : win.getBounds()
           store.patchConfig({ ui: { window: { x: b.x, y: b.y, width: b.width, height: b.height, maximized: win.isMaximized() } } })
         }
@@ -517,6 +586,8 @@ function createWindow() {
 
   if (bounds.maximized) win.maximize()
   if (isDev && process.env.MANJU_DEVTOOLS === '1') win.webContents.openDevTools({ mode: 'detach' })
+  guardWindowNavigation(win)
+  guardWindowPermissions(win.webContents.session)
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     try {
@@ -676,6 +747,8 @@ async function openWorkspaceWindow(kind, projectId, opts = {}) {
     }
   })
   child.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  guardWindowNavigation(child)
+  guardWindowPermissions(child.webContents.session)
 
   try {
     // 每种工作区加载自己的页面：workspace.html / canvas.html / stage.html。
@@ -744,6 +817,7 @@ function crashLogFile() {
 }
 
 function writeCrash(kind, err) {
+  if (storageOperations.blocked) return
   try {
     const file = crashLogFile()
     fsSyncMkdirSync(path.dirname(file), { recursive: true })
@@ -759,7 +833,10 @@ function writeCrash(kind, err) {
         fsSyncRenameSync(file, `${file}.1`)
       }
     } catch { /* 文件还不存在，跳过轮转 */ }
-    const body = err && err.stack ? err.stack : String(err)
+    // 2026-12-19 审计：crash.log 是 README 让用户直接发给作者的，写入前过一遍脱敏
+    //（API Key / Bearer / 本机用户名），别把凭据和用户名随日志带出去。
+    const rawBody = err && err.stack ? err.stack : String(err)
+    const body = (() => { try { return redactAll(rawBody) } catch { return rawBody } })()
     fsSyncAppendFileSync(
       file,
       `\n===== ${new Date().toISOString()} [${kind}] =====\n${body}\n`,
@@ -771,6 +848,7 @@ function writeCrash(kind, err) {
 }
 
 function writeLifecycle(kind, detail = '') {
+  if (storageOperations.blocked) return
   try {
     const file = path.join(store.homeRoot(), 'lifecycle.log')
     fsSyncMkdirSync(path.dirname(file), { recursive: true })
@@ -990,23 +1068,23 @@ app.whenReady().then(async () => {
   // 于是每次重启都回到「还没连上」——这里启动即自愈。
   // 放到 2 秒后：先让窗口画出来，别跟首屏抢 IO。
   setTimeout(() => {
-    biliEnsureOwn()
+    storageOperations.run('startup:billion', () => biliEnsureOwn()
       .then((r) => {
         if (r?.ok) console.log(`[billion] ${r.started ? '已拉起' : '已在运行'} ${r.origin}`)
         else console.warn('[billion] 自动拉起失败：', r?.error || '未知')
         // 不管成没成都要推一次：失败时 llm 那边要退回直连，而不是硬往一个死端口发。
         biliSyncCompress(r?.ok ? r.origin : '')
-      })
+      }))
       .catch((e) => {
         console.warn('[billion] 自动拉起异常：', e?.message || e)
-        biliSyncCompress('')
+        if (!storageOperations.blocked) biliSyncCompress('')
       })
   }, 2000)
 
   // 打开软件后先把本地服务全关掉 —— 8G 显存经不起四个服务一起常驻。
   // 放在窗口出来之后再跑，不挡界面；停不掉也不该拦住软件启动。
   setTimeout(() => {
-    localServices.shutdownOnLaunch()
+    storageOperations.run('startup:localServices', () => localServices.shutdownOnLaunch())
       .then((r) => {
         if (r.changed?.length) console.log(`[local-services] 启动时已关闭：${r.changed.join('、')}`)
       })
@@ -1021,7 +1099,8 @@ app.whenReady().then(async () => {
     // 其余通道等进设置页 / 手动刷新时再探。
     const cfg = store.loadConfig()
     const active = cfg?.llm?.active
-    modelLive.probeModels(active ? { kind: 'llm', providerId: active } : { kind: 'llm' })
+    storageOperations.run('startup:modelProbe', () =>
+      modelLive.probeModels(active ? { kind: 'llm', providerId: active } : { kind: 'llm' }))
       .then((r) => {
         const dead = r.switched ?? []
         if (dead.length) {
@@ -1037,8 +1116,7 @@ app.whenReady().then(async () => {
   // 查不到 / 失败一律只写日志）。放在窗口出来之后，别跟首屏抢 IO。
   // 用户仍然要自己点「下载」和「重启安装」—— autoDownload 关着。
   setTimeout(() => {
-    updater
-      .checkOnStartup()
+    storageOperations.run('startup:updater', () => updater.checkOnStartup())
       .catch((e) => {
         // 启动自检失败（没网 / 仓库没发过 release）不该弹任何东西给用户
         console.warn('[updater] 启动时检查更新失败（不影响使用）：', e?.message || e)
@@ -1050,14 +1128,41 @@ app.whenReady().then(async () => {
   // 本机 MCP HTTP 服务：窗口出来之后起，别跟首屏抢 IO。
   // 开关关着时这里什么也不做（mcpSync 自己判 enabled）。
   setTimeout(() => {
-    mcpSync()
+    storageOperations.run('startup:mcp', () => mcpSync())
       .then((r) => {
         if (r?.up) console.log(`[mcp-http] ${r.url}${r.port !== mcpPort() ? `（配置端口 ${mcpPort()} 被占，已顺延）` : ''}`)
         else if (r?.reason !== 'disabled') console.warn('[mcp-http] 未启动：', r?.error || r?.reason || '未知')
       })
       .catch((e) => console.warn('[mcp-http] 启动失败（不影响使用）：', e?.message || e))
   }, 1200)
+
+  // 手机连接（2026-12-20）：设置里开着「允许手机连接」就恢复远程网关监听；关着直接跳过。
+  setTimeout(() => {
+    remoteSync()
+      .then((r) => {
+        if (r?.running) console.log(`[remote] 手机连接已启动：${r.urls?.[0] || `端口 ${r.port}`}`)
+        else if (r?.enabled && r?.lastError) console.warn('[remote] 手机连接没起来：', r.lastError)
+      })
+      .catch((e) => console.warn('[remote] 启动失败（不影响使用）：', e?.message || e))
+  }, 1500)
 })
+
+/** 退出时收掉不归 localServices 管的常驻子进程（2026-12-19 审计）。
+ *  · ComyFlash 的 python serve 进程：core/comyflash.js 的 shutdownComyflash() 注释写着
+ *    「退出工坊时调」，但一直没人调 —— Windows 上父进程退出不会带走它。
+ *  · 豆包桌面版多开实例：core/doubao-accounts.js 的 stopAllAccounts() 同理。
+ *  都是尽力而为、不等结果；真正的退出由下面的 4 秒定时器兜底。 */
+let helpersStopped = false
+function stopBackgroundHelpers() {
+  if (helpersStopped) return
+  helpersStopped = true
+  try {
+    import('./core/comyflash.js')
+      .then((m) => m.shutdownComyflash?.())
+      .catch(() => {})
+  } catch { /* 模块加载失败不影响退出 */ }
+  try { Promise.resolve(doubaoAcct.stopAllAccounts?.()).catch(() => {}) } catch { /* 没有账号/已关 */ }
+}
 
 let quitCollected = false
 // 星图是我们 spawn 的子进程：主进程直接退出会把它们留成孤儿（下次启动端口被占）。
@@ -1067,6 +1172,9 @@ app.on('before-quit', (e) => {
   // 本机 MCP 服务是我们自己开的端口：不关就会占着，下次启动要顺延。
   // 状态与停止逻辑都在 core/main-settings.js（拆模块时搬走，2026-12-08）。
   mcpStop()
+  // 手机连接网关同样是自己开的端口（2026-12-20），退出时收掉监听。
+  remoteStop()
+  stopBackgroundHelpers()
 
   // 2026-12-05 自动更新：quitAndInstall() 靠 app 的 quit 事件去拉起安装器。
   // 下面的 before-quit 一旦 preventDefault + app.exit()，quit 事件根本不会触发，
@@ -1131,6 +1239,16 @@ const withLocalService = (domain, fn) =>
     try { win?.webContents.send('progress', p) } catch { /* 窗口没了 */ }
   })
 
+/**
+ * channel → 处理函数。手机远程网关（callChannelForRemote）照着这张表调，不走 IPC。
+ *
+ * 必须声明在第一个顶层 handle(...) 之前：handle 在模块求值阶段就会 channelFns.set(...)，
+ * 声明放到下面（原来在 invokeChannel 上方）会触发 TDZ ——
+ * ReferenceError: Cannot access 'channelFns' before initialization，
+ * 主进程加载中断、所有 IPC 没注册，界面只剩启动页（2026-12-20 用户报障）。
+ */
+const channelFns = new Map()
+
 
 /**
  * 哪个 IPC 通道跑完等于「哪个阶段做完了」。
@@ -1165,6 +1283,9 @@ const STAGE_OF_CHANNEL = {
   'stage:encode': 'images',
   // 2026-12-05 用户明确：ffmpeg 直出 mp4 那条路他自己不要了，统一走剪映。
   // 'film:render' / 'edit:renderFilm' 两个通道已连同 handler 一起删掉，这里别再加回来。
+  // 2026-12-19 审计：剪映草稿导出就是「剪辑成片」这一步的产物，映射到 edit，
+  // 否则任务中心的 edit 阶段没有任何通道会去完成它。
+  'jianying:export': 'edit',
   'export:chapter': 'deliver',
 }
 
@@ -1237,22 +1358,91 @@ let lastAgentWindow = null
  * 为什么不用 origin 比较：file:// 的 origin 是 "null"（所有本地页都一样），
  * 比了等于没比。这里比的是**路径前缀**。
  */
+/** 渲染层真实目录（POSIX 形式），ipcTrusted 与 will-navigate 共用。 */
+const RENDERER_DIR_POSIX = path.join(__dirname, 'renderer').replace(/\\/g, '/')
+
 function ipcTrusted(event) {
   try {
     const url = String(event?.senderFrame?.url || event?.sender?.getURL?.() || '')
     if (!url) return true // 没有 sender：主进程内部调用，放行
     if (!url.startsWith('file://')) return false
-    const p = decodeURIComponent(new URL(url).pathname).replace(/^\//, '')
-    // 打包后是 .../resources/app.asar/renderer/xxx.html，开发时是 E:/AI短剧/renderer/xxx.html
-    const norm = p.replace(/\\/g, '/')
-    return norm.includes('/renderer/') || norm.startsWith('renderer/')
+    const p = decodeURIComponent(new URL(url).pathname).replace(/\\/g, '/')
+    // 打包后是 .../resources/app.asar/renderer/xxx.html，开发时是 E:/.../renderer/xxx.html。
+    // 2026-12-19 审计：原来用 includes('/renderer/') 子串匹配 —— 任意路径里带 /renderer/ 的
+    // file:// 页面都能过。改成与本进程真实 renderer 目录做前缀比对，且只认 .html。
+    const abs = p.replace(/^\//, '')
+    return abs.startsWith(`${RENDERER_DIR_POSIX}/`) && /\.html?$/i.test(abs)
   } catch {
     return false
   }
 }
 
+// IPC、MCP 共用一个存储屏障；生成中的请求、脱离主对话运行的子任务都必须算在内。
+storageOperations.setBackgroundCheck(async () => {
+  if (activeAborts.size) return true
+  const { getBundle } = await import('./core/dsh-lite/registry.js')
+  const stats = getBundle('subagent')?.api?.stats?.()
+  return Boolean(stats?.running || stats?.queued)
+})
+
+let storageRestartTimer = null
+function scheduleStorageRestart(delay = 1000) {
+  if (storageRestartTimer) return
+  storageRestartTimer = setTimeout(async () => {
+    try {
+      app.relaunch()
+      // 沿用正常退出流程：停止本机 MCP、收集子进程，避免强退把端口/服务遗留。
+      app.quit()
+    } catch (error) {
+      storageRestartTimer = null
+      console.error('[storage:restart]', error)
+    }
+  }, delay)
+}
+
+/**
+ * 调一个已注册通道，返回和 IPC 一样的信封 { ok, data } / { ok:false, error, code }。
+ * 存在理由：手机远程网关要复用界面同一批处理函数，并且同样经过存储屏障、
+ * 本地服务自动唤醒、生成链记账与友好报错 —— 这些逻辑只能有一份（原先写在 handle 里）。
+ */
+async function invokeChannel(channel, fn, args) {
+  try {
+    const data = await storageOperations.run(channel, async () => {
+      const domain = LOCAL_SERVICE_CHANNELS[channel]
+      const result = domain
+        ? await withLocalService(domain, () => fn(...args))
+        : await fn(...args)
+      // 连同生成链自动记账一起等待，不能在文件复制期间还有尾部写入。
+      // 存储操作本身不属于生成步骤；记账反而会在迁移提交后写回旧路径。
+      if (!channel.startsWith('storage:')) await noteStageDone(channel, args, result)
+      return result
+    })
+    return { ok: true, data }
+  } catch (err) {
+    // 所有 IPC 的错误都从这里出去 —— 统一过一遍，别把服务商的原始 JSON 泼到界面上。
+    // 技术细节留在主进程控制台，界面只拿人话。
+    console.error(`[${channel}]`, err)
+    // code 必须一起带出去：界面要靠它区分「账号没额度了（该暂停等换模型）」
+    // 和「这一条就是失败了（记进失败清单）」—— 只看人话文案会认错。
+    return { ok: false, error: friendly(err), code: err?.code || '' }
+  }
+}
+
+/**
+ * 手机远程网关用的调用入口：按 channel 查注册表，再走 invokeChannel。
+ * 不经过 ipcMain / ipcTrusted（手机不是渲染进程）；鉴权与白名单在 core/remote/server.js 已把过。
+ * ipcCtx 仍按第一个参数（项目 id）设上下文 —— 批量任务的取消/归属逻辑靠它。
+ */
+async function callChannelForRemote(channel, args = []) {
+  const ch = String(channel || '')
+  const fn = channelFns.get(ch)
+  if (!fn) return { ok: false, error: '这个接口不存在' }
+  return ipcCtx.run(String(args?.[0] ?? ''), () => invokeChannel(ch, fn, args))
+}
+
 /** 统一包装：把异常转成 {ok:false,error}，避免渲染进程拿到 Electron 的模糊错误。 */
 function handle(channel, fn) {
+  channelFns.set(channel, fn)
   ipcMain.handle(channel, async (_e, ...args) => ipcCtx.run(String(args[0] ?? ''), async () => {
     // 来源校验放在最前面：不可信来源连参数都不该被看到（早退，不做任何副作用）。
     if (!ipcTrusted(_e)) {
@@ -1260,8 +1450,6 @@ function handle(channel, fn) {
       return { ok: false, error: '这个调用不是从软件界面发起的，已拒绝' }
     }
     // 记住这次调用来自哪个窗口：Agent 的过程事件要发回「发起它的那一屏」。
-    // 小说模式和短剧模式是两个 BrowserWindow，事件只发主窗口的话，
-    // 小说模式那边整轮下来一个字都收不到 —— 界面上就像什么都没发生。
     if (channel.startsWith('flow:agent')) {
       try {
         lastAgentWindow = BrowserWindow.fromWebContents(_e.sender)
@@ -1269,22 +1457,7 @@ function handle(channel, fn) {
         /* 拿不到就退回主窗口 */
       }
     }
-    try {
-      const domain = LOCAL_SERVICE_CHANNELS[channel]
-      const data = domain
-        ? await withLocalService(domain, () => fn(...args))
-        : await fn(...args)
-      // 生成链自动记账：成功之后记一笔，失败不影响返回值。
-      await noteStageDone(channel, args, data)
-      return { ok: true, data }
-    } catch (err) {
-      // 所有 IPC 的错误都从这里出去 —— 统一过一遍，别把服务商的原始 JSON 泼到界面上。
-      // 技术细节留在主进程控制台，界面只拿人话。
-      console.error(`[${channel}]`, err)
-      // code 必须一起带出去：界面要靠它区分「账号没额度了（该暂停等换模型）」
-      // 和「这一条就是失败了（记进失败清单）」—— 只看人话文案会认错。
-      return { ok: false, error: friendly(err), code: err?.code || '' }
-    }
+    return invokeChannel(channel, fn, args)
   }))
 }
 
@@ -1389,18 +1562,31 @@ function checkHighRiskPatchFields(patch) {
       if (s.enabled !== undefined && typeof s.enabled !== 'boolean') return `localServices.${name}.enabled 必须是布尔值`
     }
   }
+  // 2026-12-19 审计：customServices[].cmd 会被 spawn(cmd,{shell:true}) 直接执行（core/local-services.js:217），
+  // 和 ffmpeg/localServices 是同一类「决定下次执行谁」的高危字段，不能从 config:patch 整块塞进来。
+  // 加/改自定义服务走 localServices:addCustom / localServices:setCmd 这两个显式入口。
+  if (patch.customServices !== undefined) {
+    return 'customServices 不能通过 config:patch 整块写入：请用「添加本地服务」或 localServices:setCmd 入口'
+  }
   return ''
 }
 
-/** 是不是本机地址：127.0.0.1 / localhost / 本机网段的 169.254.x、或局域网 IP。 */
+/** 是不是本机地址：localhost / 127.0.0.0/8 / ::1 / 私网段（10/8、172.16/12、192.168/16）。
+ *  2026-12-19 审计：原实现除了 169.254.* 以外一律 return true —— 8.8.8.8、evil.com、
+ *  0.0.0.0 全被当成「本机地址」，校验形同虚设。 */
 function isLocalHost(host) {
-  const h = String(host || '').trim().toLowerCase()
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
   if (!h) return true
-  if (h === 'localhost' || h.startsWith('127.')) return true
-  if (h.startsWith('::1')) return true
-  // 169.254.* 是链路本地（含云元数据地址），本机服务不认
-  if (/^169\.254\./.test(h)) return false
-  return true
+  if (h === 'localhost' || h === '::1') return true
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
+  if (!m) return false
+  if (m.slice(1).some((x) => Number(x) > 255)) return false
+  const a = Number(m[1])
+  const b = Number(m[2])
+  if (a === 127 || a === 10) return true
+  if (a === 192 && b === 168) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  return false
 }
 
 handle('config:get', async () => sanitizeImageModels(store.loadConfig(), false))
@@ -1432,6 +1618,47 @@ handle('config:patch', async (patch) => {
  * 为什么不让主进程自己推：themeMode=system 时真正的深浅只有渲染层知道
  * （它跑 applyAppearanceFromConfig 才算完），主进程靠 nativeTheme 推会和界面不一致。
  */
+// ------------------------------------------------------------ 专家包（WorkBuddy 格式，2026-12-19）
+// 装在 <数据根>/experts/<包名>/；两个模式互不相通（mode 决定归属）。选哪个用哪个，不选不用。
+const expertMode = (mode) => (String(mode || '').toLowerCase() === 'novel' ? 'novel' : 'drama')
+handle('expert:list', async (mode) => experts.expertsView(expertMode(mode)))
+handle('expert:setActive', async (mode, id) => experts.setActiveExpert(expertMode(mode), String(id || '')))
+handle('expert:remove', async (id) => experts.removeExpert(id))
+handle('expert:setMode', async (id, mode) => experts.setExpertMode(id, expertMode(mode)))
+handle('expert:installZip', async (mode) => {
+  const m = expertMode(mode)
+  const r = await dialog.showOpenDialog(win, {
+    title: '选一个专家包 zip（WorkBuddy 专家包）',
+    properties: ['openFile'],
+    filters: [{ name: '专家包 ZIP', extensions: ['zip'] }],
+  })
+  if (r.canceled || !r.filePaths.length) return { canceled: true }
+  const file = r.filePaths[0]
+  const st = await fs.stat(file)
+  if (st.size > 30 * 1024 * 1024) throw new Error('zip 太大了（超过 30MB）')
+  const installed = experts.installFromZip(await fs.readFile(file), { mode: m })
+  return { canceled: false, installed }
+})
+handle('expert:installDir', async (mode) => {
+  const m = expertMode(mode)
+  const r = await dialog.showOpenDialog(win, {
+    title: '选一个专家包文件夹（里面应有 .codebuddy-plugin/plugin.json）',
+    properties: ['openDirectory'],
+  })
+  if (r.canceled || !r.filePaths.length) return { canceled: true }
+  const installed = experts.installFromDir(r.filePaths[0], { mode: m })
+  return { canceled: false, installed }
+})
+
+handle('expert:team', async (projectId) => {
+  const runs = await import('./core/experts/runs.js')
+  return runs.teamStatus(String(projectId || ''))
+})
+handle('expert:member', async (projectId, memberId) => {
+  const runs = await import('./core/experts/runs.js')
+  return runs.memberDetail(String(projectId || ''), String(memberId || ''))
+})
+
 handle('ui:titlebar', async (dark) => {
   syncTitleBar(Boolean(dark))
   return { ok: true, dark: Boolean(dark) }
@@ -1517,9 +1744,7 @@ handle('config:reset', async () => {
   return { ok: true, config: defaults, dataRoot: store.dataRoot() }
 })
 handle('config:paths', async () => ({
-  dataRoot: store.dataRoot(),
-  projectsRoot: store.projectsRoot(),
-  configFile: store.configFile(),
+  ...getStoragePathInfo(),
   // 版本号给设置页的「关于」用。app.getVersion() 在开发态读 package.json，
   // 打包后读 app 的版本，两种都对。
   version: app.getVersion(),
@@ -1528,6 +1753,42 @@ handle('config:paths', async () => ({
   // 没读坏过就是 null，渲染层不显示任何提示。
   configLoadError: store.lastConfigLoadError(),
 }))
+
+handle('storage:pickDirectory', async (payload = {}) => {
+  const result = await dialog.showOpenDialog(win, {
+    title: payload.title || '选择文件夹',
+    properties: ['openDirectory', 'createDirectory'],
+    defaultPath: payload.defaultPath || undefined,
+  })
+  return { canceled: result.canceled, dir: result.filePaths?.[0] || '' }
+})
+
+handle('storage:pickConfigFile', async (payload = {}) => {
+  const result = await dialog.showSaveDialog(win, {
+    title: payload.title || '选择配置文件位置',
+    defaultPath: payload.defaultPath || undefined,
+    filters: [{ name: 'JSON 配置文件', extensions: ['json'] }],
+  })
+  return { canceled: result.canceled, path: result.filePath || '' }
+})
+
+handle('storage:migrate', async (kind, target) => {
+  const result = await storageOperations.exclusive(
+    () => migrateStoragePath(kind, target),
+    { restartOnChange: true },
+  )
+  // 主进程负责重启，不依赖渲染窗口仍然存活；新业务在重启前保持冻结。
+  if (result.changed) scheduleStorageRestart()
+  return result
+})
+handle('storage:setBackupDir', async (target) => setBackupDirectory(target))
+handle('storage:backup', async (backupDir = '') =>
+  storageOperations.exclusive(() => createManualBackup(backupDir)))
+handle('storage:restart', async () => {
+  if (!storageOperations.pendingRestart) throw new Error('尚未完成路径迁移，无需重启')
+  scheduleStorageRestart(80)
+  return { scheduled: true }
+})
 
 // ------------------------------------------------------------ 双模式与本地账号
 /**
@@ -1813,6 +2074,11 @@ handle('manuscript:read', async (id, chapterId) => ({
   chapterId,
   text: manuscript.readChapterText(id, chapterId),
 }))
+/** 上一版备份（正文.md.bak）：正文被覆盖前留下的旧稿；没有时 text 为空串。 */
+handle('manuscript:readBackup', async (id, chapterId) => ({
+  chapterId,
+  text: manuscript.readChapterBackup(id, chapterId),
+}))
 handle('manuscript:write', async (id, chapterId, text, opts) => {
   if (opts?.enforceTarget) manuscript.assertChapterLength(text)
   return manuscript.writeChapterText(id, chapterId, text)
@@ -1932,11 +2198,17 @@ handle('threads:remove', async (id, tid) => threads.removeThread(id, String(tid)
 handle('threads:sync', async (id) => {
   const doc = novelDoc.readDoc(id)
   const bps = blueprint.readBlueprints(id)
-  const chapters = (doc.outline?.chapter || []).map((c) => ({
-    id: c.id,
-    title: c.title,
-    bp: bps.byId[c.id],
-  }))
+  const p = store.readProject(id)
+  const cardChapters = p?.chapters || []
+  const chapters = (doc.outline?.chapter || []).map((c) => {
+    // 章纲条目 id 是 CH…，蓝图按章节卡 id（C01…）存；先映射再查，查不到再退回原 id。
+    const cid = chapterIdForOutline(c, cardChapters) || String(c.chapter || '')
+    return {
+      id: c.id,
+      title: c.title,
+      bp: (cid && bps.byId[cid]) || bps.byId[c.id],
+    }
+  })
   return threads.syncFromBlueprint(id, chapters)
 })
 
@@ -1990,29 +2262,7 @@ handle('library:import', async (id) => {
  * 老配置（顶层直接写 baseUrl/model）照旧能读，被显式选了服务商时才让位。
  */
 function retrievalCfg() {
-  const c = store.loadConfig()
-  const raw = c?.retrieval || {}
-  const provs = raw.providers && typeof raw.providers === 'object' ? raw.providers : {}
-  const pid = String(raw.providerId || '')
-  const picked = pid && provs[pid] ? provs[pid] : null
-  // 服务商条目优先；没选服务商就退回顶层那套老字段
-  const merged = picked ? { ...raw, ...picked, providerId: pid } : { ...raw }
-  const cfg = embeddings.normalizeCfg({ ...embeddings.DEFAULTS, ...merged })
-  /*
-   * Key 的第三个来源：文本模型里已经填过的 SiliconFlow。
-   * 作者往往先在「文本模型」里填了这家，再到这一页又要粘一次 key —— 没道理。
-   * 只在检索这一页自己没填 key 时才借用，绝不去猜别家（OpenAI 的 key 不能拿去
-   * 打 SiliconFlow，那是两个账）。显式选了服务商之后不再借用。
-   */
-  if (!picked) {
-    const llmProvs = c?.llm?.providers || c?.models?.providers || c?.providers || {}
-    const sf = llmProvs?.siliconflow
-    if (!cfg.apiKey && sf?.apiKey) cfg.apiKey = String(sf.apiKey).trim()
-    if (!c?.retrieval?.baseUrl && /^https:\/\/api\.siliconflow\.cn/i.test(String(sf?.baseUrl || ''))) {
-      if (cfg.baseUrl === embeddings.DEFAULTS.baseUrl) cfg.baseUrl = String(sf.baseUrl).trim().replace(/\/+$/, '')
-    }
-  }
-  return cfg
+  return resolveRetrievalCfg()
 }
 /** 检索通道的服务商清单：内置 SiliconFlow + 配置里所有 retrieval.providers。 */
 function retrievalProviders() {
@@ -2189,6 +2439,7 @@ handle('style:sample', async (id) => {
 // 抽取要真跑一次模型（样本 = 最近 5 章各前 2000 字），所以单独一个 action：
 // 「花一次钱」和「改一个字段」在界面上是两件事。
 handle('style:extract', async (id) => {
+  withPromptRoots(id)
   const s = styleProfile.sampleText(id)
   if (!s.text.trim()) throw new Error('这本书还没有正文，先写一点再看文风')
   const builtin = {
@@ -2220,6 +2471,7 @@ handle('style:extract', async (id) => {
  * 但模型读完知道它讲的就是药方。代价是几秒 + 一次短文钱，所以它是按钮，不是每次搜索都跑。
  */
 handle('library:rerank', async (id, q, opts) => {
+  withPromptRoots(id)
   const question = String(q || '').trim()
   if (!question) throw new Error('先输入要搜的东西')
   const cands = library.candidates(id, question, Number(opts?.limit) || 30)
@@ -2309,6 +2561,8 @@ handle('import:create', async (payload) => {
  * 一个坏不该把另一个也说成坏的 —— 界面上人要看的是「哪一半成了」。
  */
 handle('import:enrich', async (id, opts) => {
+  // 双保险：core/import-enrich.js 自己会临时设 projectDir 再还原；入口这里也按统一约定设一次。
+  withPromptRoots(id)
   const emit = (o) => {
     try { win?.webContents.send('progress', { ...o, phase: 'import' }) } catch { /* 窗口没了 */ }
     workspaceBroadcast('progress', { ...o, phase: 'import' })
@@ -3219,6 +3473,7 @@ handle('flow:shotVideo', async (id, shotId, opts) => {
   const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'shotVideo' }) } catch { /* 窗口没了 */ } }
   return runAbortable((signal) => flow.generateShotVideo(id, shotId, { ...(opts ?? {}), signal, onProgress: emit }))
 })
+handle('flow:setShotLastFrame', async (id, shotId, file) => flow.setShotLastFrame(id, shotId, file))
 handle('flow:videos', async (id, shotIds, opts) => {
   const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'shotVideo' }) } catch { /* 窗口没了 */ } }
   // 同上：批量出视频原来没有进度回传，几十镜的队列界面一直停在 0%。
@@ -3272,8 +3527,10 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
     return `${hh}  ${o.type}`
   }
   const agentEmit = (id, o) => {
-    const ev = { ...o, at: Date.now() }
-    showAgentSystemNotification(ev)
+    // 带上项目 id：小说模式和短剧模式共用一条 agent:event 通道，前端靠它只认自己的项目
+    // （不然小说 Agent 在跑时，短剧页会把它没有 who 字段的事件当成自己的步骤画出来）。
+    const ev = { ...o, projectId: String(id || ''), at: Date.now() }
+    agentNotificationGate.handle(ev, id)
     // 发给两处：发起这一轮的那一屏（小说模式窗口，或者短剧主窗口），
     // 以及主窗口。主窗口收到后会按 who 过滤，不是自己那位就只更状态不画。
     //
@@ -3297,6 +3554,13 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
         /* 那一个窗口没了，其余照发 */
       }
     }
+    // 手机远程网关（2026-12-20）：同一条事件进 hub，手机订阅后按 projectId 实时收到。
+    // 包一层 try：手机端任何问题都不能把电脑上的 Agent 循环带崩。
+    try {
+      agentHub.publish(ev)
+    } catch {
+      /* 忽略 */
+    }
     // Agent 在章板上点生成时，进度要同时走画布那条通道 ——
     // board.js 只听 'progress' 且只认带 boardCardId 的那几条，不转一手那张卡就不会亮。
     if (o?.type === 'progress' && o.boardCardId) {
@@ -3315,8 +3579,8 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
     try {
       const dir = path.join(store.projectPath(id), '.agent')
       const line = agentLogLine(ev)
-      fs.mkdir(dir, { recursive: true })
-        .then(() => fs.appendFile(path.join(dir, 'run.log'), `${line}\n`, 'utf8'))
+      storageOperations.run('agent:runLog', () => fs.mkdir(dir, { recursive: true })
+        .then(() => fs.appendFile(path.join(dir, 'run.log'), `${line}\n`, 'utf8')))
         .catch((e) => console.error('[agentLog] 写日志失败：', e?.message || e))
     } catch (e) {
       console.error('[agentLog] 组装日志失败：', e?.message || e)
@@ -3336,13 +3600,20 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   // 「Agent 正在做上一步」挡住 —— 两个项目本来就是两份 project.json，互不覆盖。
   // 用户 m39729 明确要「两个模式的 agent 分别同时工作」，所以按项目隔离。
   const agentRuns = new Map() // projectId -> AbortController
-  const guarded = async (id, fn) => {
+  const guarded = async (id, fn, onStart) => {
     const pid = String(id || '')
-    if (agentRuns.has(pid)) throw new Error('这个项目的 Agent 正在做上一步，等它做完再说话')
+    agentNotificationGate.clear(pid)
+    if (agentRuns.has(pid)) {
+      const e = new Error('这个项目的 Agent 正在做上一步，等它做完再说话')
+      // 拒掉的调用没真正开跑：runOnce 据此不推 idle（推了界面会以为正在跑的那轮结束了）。
+      e.code = 'AGENT_BUSY'
+      throw e
+    }
     // 新的一轮从干净的取消标记开始（上一轮点过暂停会把它置位）。只清本项目。
     try { flow.resetSoftCancel(pid) } catch { /* flow 还没加载 */ }
     const ac = new AbortController()
     agentRuns.set(pid, ac)
+    try { onStart?.() } catch { /* 标记失败不影响开跑 */ }
     const sig = ac.signal
     try {
       return await fn(sig)
@@ -3385,31 +3656,42 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
    * 不必等 IPC 那条长连接自己走完。
    */
   const runOnce = async (id, fn) => {
+    let started = false
     try {
-      return await guarded(id, fn)
+      return await guarded(id, fn, () => { started = true })
     } finally {
-      try {
-        agentEmit(id, { type: 'idle', at: Date.now() })
-      } catch {
-        /* 窗口没了 */
+      // 被「正在做上一步」挡回去的调用根本没开跑 —— 不能推 idle：
+      // 那会让界面以为正在跑的那一轮结束了（agentBusy 被清成 false、排队失效、下一条又被挡）。
+      // 2026-12-20 用户报障：主对话还在跑，发消息却弹「正在做上一步」+ 队列不收。
+      if (started) {
+        try {
+          agentEmit(id, { type: 'idle', at: Date.now() })
+        } catch {
+          /* 窗口没了 */
+        }
       }
     }
   }
-  handle('flow:agentSend', async (id, text) => {
+  handle('flow:agentSend', async (id, text, images = []) => {
     // 让这一轮生成吃「这本书」的提示词覆盖层：项目层 > 我的全局 > 内置。
     // 放在这里是因为主进程没有「当前项目」这个状态，而这次调用的 id 就是它。
     withPromptRoots(id)
     return runOnce(id, async (signal) =>
-      (await getAgent()).agentSend(id, text, { signal, onEvent: (o) => agentEmit(id, o) }))
+      (await getAgent()).agentSend(id, text, { signal, images, onEvent: (o) => agentEmit(id, o) }))
   })
   // pendingId 是「你点的是哪一张卡」：同一个项目可能同时开在两个窗口里，
   // 不校验的话会把另一个窗口没看过的动作放行。见 core/agent/index.js 的 agentApprove。
-  handle('flow:agentApprove', async (id, pendingId) =>
-    runOnce(id, async (signal) =>
-      (await getAgent()).agentApprove(id, { signal, pendingId: String(pendingId || ''), onEvent: (o) => agentEmit(id, o) })))
-  handle('flow:agentSkip', async (id, pendingId) =>
-    runOnce(id, async (signal) =>
-      (await getAgent()).agentSkip(id, { signal, pendingId: String(pendingId || ''), onEvent: (o) => agentEmit(id, o) })))
+  // 放行后这一轮还要继续跑工具/拼提示词：和 agentSend 一样先切到这本书的提示词层。
+  handle('flow:agentApprove', async (id, pendingId) => {
+    withPromptRoots(id)
+    return runOnce(id, async (signal) =>
+      (await getAgent()).agentApprove(id, { signal, pendingId: String(pendingId || ''), onEvent: (o) => agentEmit(id, o) }))
+  })
+  handle('flow:agentSkip', async (id, pendingId) => {
+    withPromptRoots(id)
+    return runOnce(id, async (signal) =>
+      (await getAgent()).agentSkip(id, { signal, pendingId: String(pendingId || ''), onEvent: (o) => agentEmit(id, o) }))
+  })
   // 暂停：断掉当前这轮。没在跑就什么都不做（不是错误 —— 按钮点慢了很正常）。
   handle('flow:agentAbort', async (id, opts) => {
     const ac = agentRuns.get(String(id || ''))
@@ -3437,6 +3719,7 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   handle('flow:agentSetMode', async (id, mode) => (await getAgent()).agentSetMode(id, mode))
   handle('flow:agentSetDraftTarget', async (id, v) => (await getAgent()).agentSetDraftTarget(id, v))
   handle('flow:agentReset', async (id) => (await getAgent()).agentReset(id))
+  handle('flow:agentTruncate', async (id, beforeRef) => (await getAgent()).agentTruncate(id, beforeRef))
 
   // ---------------- 子智能体（subagent）只读界面 ----------------
   // 主对话用 dsh_subagent_spawn 派出的子任务会落盘到 <dataRoot>/subagents/<id>.json。
@@ -3595,12 +3878,18 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   // 暂停同制作 Agent：信号传到 fetch，点下去正在等的那次请求立刻断。
   let busy = false
   let busyAbort = null
-  const guarded = async (id, fn) => {
-    if (busy) throw new Error('Agent 正在做上一步，等它做完再说话')
+  const guarded = async (id, fn, onStart) => {
+    agentNotificationGate.clear(id, 'editor')
+    if (busy) {
+      const e = new Error('Agent 正在做上一步，等它做完再说话')
+      e.code = 'AGENT_BUSY' // 同制作 Agent：被拒的调用不算开跑，不推 idle
+      throw e
+    }
     busy = true
     try { flow.resetSoftCancel(id) } catch { /* flow 还没加载 */ }
     busyAbort = new AbortController()
     const sig = busyAbort.signal
+    try { onStart?.() } catch { /* 标记失败不影响开跑 */ }
     try {
       return await fn(sig)
     } catch (e) {
@@ -3615,7 +3904,7 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   // 事件走同一条 IPC 通道，但带 who:'editor'，前端按人分栏显示。
   const emitEditor = (id, o) => {
     const ev = { ...o, who: 'editor', at: Date.now() }
-    showAgentSystemNotification(ev)
+    agentNotificationGate.handle(ev, id)
     try {
       win?.webContents.send('agent:event', ev)
     } catch {
@@ -3641,25 +3930,39 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
     }
   }
 
-  handle('edit:editorState', async (id) => (await getEditor()).editorState(id))
+  handle('edit:editorState', async (id) => {
+    withPromptRoots(id)
+    return (await getEditor()).editorState(id)
+  })
   // 同制作 Agent：退出这一轮就推一条 idle，别让前端按钮等 IPC 那条长连接。
+  // 被「正在做上一步」拒掉的调用没开跑，不能推 idle（否则前端会以为正在跑的那轮结束了）。
   const runEditorOnce = async (id, fn) => {
+    let started = false
     try {
-      return await guarded(id, fn)
+      return await guarded(id, fn, () => { started = true })
     } finally {
-      try {
-        emitEditor(id, { type: 'idle', at: Date.now() })
-      } catch {
-        /* 窗口没了 */
+      if (started) {
+        try {
+          emitEditor(id, { type: 'idle', at: Date.now() })
+        } catch {
+          /* 窗口没了 */
+        }
       }
     }
   }
-  handle('edit:editorSend', async (id, text) =>
-    runEditorOnce(id, async (signal) => (await getEditor()).editorSend(id, text, { signal, onEvent: (o) => emitEditor(id, o) })))
-  handle('edit:editorApprove', async (id) =>
-    runEditorOnce(id, async (signal) => (await getEditor()).editorApprove(id, { signal, onEvent: (o) => emitEditor(id, o) })))
-  handle('edit:editorSkip', async (id) =>
-    runEditorOnce(id, async (signal) => (await getEditor()).editorSkip(id, { signal, onEvent: (o) => emitEditor(id, o) })))
+  // 剪辑师这一路也吃「这本书」的提示词覆盖：进/发/放行/跳过都先切到它的项目层。
+  handle('edit:editorSend', async (id, text, images = []) => {
+    withPromptRoots(id)
+    return runEditorOnce(id, async (signal) => (await getEditor()).editorSend(id, text, { signal, images, onEvent: (o) => emitEditor(id, o) }))
+  })
+  handle('edit:editorApprove', async (id) => {
+    withPromptRoots(id)
+    return runEditorOnce(id, async (signal) => (await getEditor()).editorApprove(id, { signal, onEvent: (o) => emitEditor(id, o) }))
+  })
+  handle('edit:editorSkip', async (id) => {
+    withPromptRoots(id)
+    return runEditorOnce(id, async (signal) => (await getEditor()).editorSkip(id, { signal, onEvent: (o) => emitEditor(id, o) }))
+  })
   handle('edit:editorAbort', async (id, opts) => {
     if (!busyAbort || !busy) return { stopped: false, note: '现在没有在跑的活' }
     busyAbort.abort()
@@ -3907,7 +4210,7 @@ handle('models:fetch', async (kind, providerId) => {
   const block = kind === 'llm' ? cfg.llm : kind === 'image' ? cfg.image : kind === 'video' ? cfg.video : cfg.tts
   const p = block?.providers?.[providerId]
   if (!p) return { ok: false, reason: '没有这个通道' }
-  const r = await models.fetchModels(kind, providerId, p.apiKey, p.baseUrl, p.launchPath)
+  const r = await models.fetchModels(kind, providerId, p.apiKey, p.baseUrl, p.launchPath, { proxy: p.proxy })
   // 刷新按钮拿到的就是「服务商现在有什么」，顺手落缓存 ——
   // 免得下次进设置又退回已经下线的内置清单。
   if (r?.ok && Array.isArray(r.models) && r.models.length) {
@@ -4028,6 +4331,11 @@ handle('localPaths:list', async () => {
     const slots = localPaths.slotsFor(s.id)
     if (!slots.length) continue
     out.push({ id: s.id, label: s.label, cloud: Boolean(s.cloud), slots })
+  }
+  // Tela 是按需启动的 CLI 引擎，不是常驻端口服务；仍把它的路径槽显示在本地路径设置页。
+  if (!out.some((s) => s.id === 'tela')) {
+    const slots = localPaths.slotsFor('tela')
+    if (slots.length) out.push({ id: 'tela', label: 'Tela（MiniMax H3）', cloud: false, slots })
   }
   return out
 })
@@ -4509,6 +4817,22 @@ installSettingsHandlers({
   safeName,
 })
 
+// ------------------------------------------------------------ 手机连接（远程网关）
+// 2026-12-20：设置页「手机连接」的 6 个 IPC + 远程网关生命周期（core/main-remote.js）。
+// 手机走网关调业务接口时用 callChannelForRemote —— 查的是上面 handle() 攒下的注册表，
+// 鉴权/白名单在 core/remote/server.js（白名单见 core/remote/allowlist.js）。
+installRemoteHandlers({
+  handle,
+  callChannel: (channel, args) => callChannelForRemote(channel, args),
+  getVersion: () => {
+    try {
+      return app.getVersion()
+    } catch {
+      return ''
+    }
+  },
+})
+
 // ------------------------------------------------------------ 系统
 handle('shell:openPath', async (p) => {
   // 过一遍执行类扩展名/UNC 闸（见 assertSafeOpenPath 上方注释）。
@@ -4570,6 +4894,8 @@ function dshWebUrl() {
   // 复用 safeExternalUrl 的白名单：只放 http/https，别的一律拒绝
   return safeExternalUrl(raw)
 }
+handle('tomatoWriter:open', () => tomatoWriterBrowser.open())
+
 handle('dsh:openWeb', async () => {
   const url = dshWebUrl()
   if (!url) throw new Error('没拿到 DSH 的地址：到「设置 → 开发者」里填一次，或者先把 DSH 打开')

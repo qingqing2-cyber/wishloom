@@ -35,6 +35,41 @@ const KIND = 'flow-runs'
 const ALL = STAGES.map((s) => s.id)
 const now = () => new Date().toISOString()
 
+/**
+ * 默认计划里自动跳过的阶段（2026-12-19 审计）。
+ *  · outline（故事大纲）：短剧线拆镜直接读章节正文，界面上没有单独的大纲步骤；
+ *  · audios（音效 / BGM）：core/audio.js 只挂在 Agent 工具上，没有任何 IPC 通道或按钮。
+ * 它们留在 pending 里，任何从生成动作自动开出来的 run 都会永远差 1~2 格、永远到不了
+ * 100% / done。处理：当一条 run 的 pending **只剩**这些未接线阶段时，自动把它们记进
+ * skipped（skipped 不进进度分母），整条 run 随之 done；currentStage 也优先指向真正
+ * 有界面动作的下一阶段，不把人指到一个没有按钮的格子上。显式传 stages 的规则不变。
+ * 以后真接了界面动作，从这张表里删掉对应项即可。
+ */
+export const UNWIRED_STAGES = new Set(['outline', 'audios'])
+const UNWIRED_SKIP_REASON = '当前版本没有界面动作能完成这一阶段（自动跳过）'
+
+/** pending 只剩未接线阶段时，把它们挪进 skipped。返回是否改动过 run。 */
+function retireUnwiredIfLast(run) {
+  const pending = Array.isArray(run?.pending) ? run.pending : []
+  if (!pending.length || !Array.isArray(run.skipped)) return false
+  if (!pending.every((s) => UNWIRED_STAGES.has(s))) return false
+  const at = now()
+  run.pending = []
+  for (const s of pending) {
+    if (!run.skipped.some((x) => x && x.stageId === s)) {
+      run.skipped.push({ stageId: s, skippedAt: at, reason: UNWIRED_SKIP_REASON })
+    }
+  }
+  return true
+}
+
+/**
+ * 隐含完成：走到某一步时，说明前面这些阶段必然已经发生（2026-12-19 审计）。
+ *  · script（切出章节）→ ingest（原文已导入）：界面上没有单独的「导入」通道映射；
+ *  · deliver（导出这一章）→ edit（成片已就位）：不走剪映草稿直接导出也算剪过了。
+ */
+const IMPLIED_DONE = { script: ['ingest'], deliver: ['edit'] }
+
 /** 从 fromStage（含）往后的阶段 id；不在表里就返回全部。 */
 export function stagePlan(fromStage = null) {
   const i = ALL.indexOf(String(fromStage || ''))
@@ -88,7 +123,11 @@ function findRun(agg, runId) {
 }
 
 function refresh(run) {
-  run.currentStage = run.pending[0] ?? null
+  retireUnwiredIfLast(run)
+  // 下一阶段优先指向真正有界面动作能完成的那个（自动计划的 run 不把用户指到
+  // outline / audios 这种没按钮的格子；显式 stages 的 run 严格按用户给的顺序）
+  const preferWired = run.meta && run.meta.autoPlan === true
+  run.currentStage = (preferWired ? run.pending.find((s) => !UNWIRED_STAGES.has(s)) : undefined) ?? run.pending[0] ?? null
   run.updatedAt = now()
   if (run.status === 'running' && run.pending.length === 0) run.status = 'done'
   return run
@@ -98,13 +137,12 @@ function refresh(run) {
 export function beginRun(projectId, { runId, fromStage, stages, meta } = {}) {
   const agg = load(projectId)
   const id = String(runId || '').trim() || `run-${Date.now().toString(36)}`
-  const plan = Array.isArray(stages) && stages.length
+  const explicit = Array.isArray(stages) && stages.length > 0
+  const plan = explicit
     ? stages.filter((s) => ALL.includes(s))
     : stagePlan(fromStage)
-  // 同 id 重开 = 从零来（保留不了旧进度是刻意的，避免误以为能续）
-  agg.runs = agg.runs.filter((r) => r.runId !== id)
   const at = now()
-  const run = refresh({
+  const run = {
     runId: id,
     status: 'running',
     createdAt: at,
@@ -117,8 +155,9 @@ export function beginRun(projectId, { runId, fromStage, stages, meta } = {}) {
     failedStage: null,
     lastError: null,
     recoverable: true,
-    meta: meta && typeof meta === 'object' ? meta : {},
-  })
+    meta: { ...(meta && typeof meta === 'object' ? meta : {}), ...(explicit ? {} : { autoPlan: true }) },
+  }
+  refresh(run)
   agg.runs.push(run)
   save(projectId, agg)
   return run
@@ -138,6 +177,13 @@ export function completeStage(projectId, runId, stageId, { artifacts, notes } = 
   const at = now()
   run.completed.push({ stageId: sid, completedAt: at, artifacts: artifacts ?? null, notes: String(notes || '') })
   run.pending = run.pending.filter((s) => s !== sid)
+  // 隐含完成：走到 script 说明原文已导入；走到 deliver 说明成片已就位
+  for (const imp of IMPLIED_DONE[sid] || []) {
+    if (!run.pending.includes(imp)) continue
+    if (run.completed.some((c) => c.stageId === imp) || run.skipped.some((c) => c.stageId === imp)) continue
+    run.completed.push({ stageId: imp, completedAt: at, artifacts: null, notes: `随「${sid}」阶段隐含完成` })
+    run.pending = run.pending.filter((s) => s !== imp)
+  }
   refresh(run)
   save(projectId, agg)
   return run

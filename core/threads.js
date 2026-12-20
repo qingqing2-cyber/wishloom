@@ -17,8 +17,9 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { threadsDir } from './novel-fs.js'
-import { blueprintThreadNames } from './blueprint.js'
+import { threadsDir, readDocFiles } from './novel-fs.js'
+import { blueprintThreadNames, readBlueprints } from './blueprint.js'
+import { readProject } from './store.js'
 
 /** 线索板落在 线索/线索.json：跟大纲、角色一样占一个自己的子文件夹。 */
 const FILE = '线索.json'
@@ -164,21 +165,67 @@ export function threadsView(projectId, cur = 0) {
 }
 
 /**
+ * 直接把「本书章节 + 各自蓝图」收成 syncFromBlueprint 需要的形状。
+ * 按 project.json 的章节顺序排，planted 章序才对得上。
+ */
+export function collectBlueprintChapters(projectId) {
+  const { byId } = readBlueprints(projectId)
+  let p = null
+  try {
+    p = readProject(projectId)
+  } catch {
+    p = null
+  }
+  const chapters = Array.isArray(p?.chapters) ? p.chapters : []
+  const out = chapters.map((c) => ({ id: String(c.id), title: c.name || String(c.id), bp: byId[String(c.id)] || null }))
+  const seen = new Set(out.map((x) => x.id))
+  for (const [id, bp] of Object.entries(byId)) {
+    if (seen.has(id)) continue
+    out.push({ id, title: id, bp })
+  }
+  return out
+}
+
+/**
  * 把蓝图里的「要回收的伏笔」同步进板子。
  *
  * 只**新增**、不改已有、不删。理由：蓝图那几行是写作时的草稿，人在板子上可能
  * 已经把同一条线改过名字或定了回收章 —— 同步要是覆盖过去，等于替人做决定。
  * 同名（去空白后完全相同）视为同一条。
  *
- * @param {Array<{id:string, title:string, bp:object}>} chapters 章纲条目（已带蓝图）
- * @returns {{added:number, items:Array}} added>0 时界面提示一句「新增了几条」
+ * chapters 不传时直接从项目读（collectBlueprintChapters）。传了的话每条只要带
+ * bp，或带 chapter/id 也会回头查蓝图文件 —— 章纲条目用 CH 文档 id、蓝图用
+ * 章节卡 id（C01）的键错位，在这里兜住。
+ *
+ * @param {Array<{id:string, title:string, bp?:object, chapter?:string}>} [chapters]
+ * @returns {{added:number, items:Array}}
  */
-export function syncFromBlueprint(projectId, chapters = []) {
+export function syncFromBlueprint(projectId, chapters) {
   const all = readThreads(projectId)
   const have = new Set(all.items.map((x) => x.name.replace(/\s+/g, '')))
+  const { byId } = readBlueprints(projectId)
+  // 章纲条目的 id 是 CH…，蓝图按章节卡 id（C01）存。调用方若只传了章纲 id，
+  // 这里回头读大纲把 章纲id → chapter 映射补上，避免键错位导致一条都同步不到。
+  let outlineChapterOf = null
+  const resolveChapterId = (ch) => {
+    if (String(ch?.chapter || '').trim()) return String(ch.chapter)
+    if (outlineChapterOf === null) {
+      outlineChapterOf = new Map()
+      try {
+        const doc = readDocFiles(projectId)
+        for (const it of doc?.outline?.chapter || []) {
+          if (it?.id && it.chapter) outlineChapterOf.set(String(it.id), String(it.chapter))
+        }
+      } catch { /* 读不到大纲就按传入 id 查 */ }
+    }
+    return outlineChapterOf.get(String(ch?.id || '')) || ''
+  }
+  const list = Array.isArray(chapters) ? chapters : collectBlueprintChapters(projectId)
   let added = 0
-  for (const [i, ch] of (Array.isArray(chapters) ? chapters : []).entries()) {
-    for (const name of blueprintThreadNames(ch.bp)) {
+  for (const [i, ch] of list.entries()) {
+    const cid = resolveChapterId(ch)
+    const bp = ch?.bp || byId[cid] || byId[String(ch?.id || '')] || null
+    for (const name of blueprintThreadNames(bp)) {
       const key = name.replace(/\s+/g, '')
       if (!key || have.has(key)) continue
       have.add(key)

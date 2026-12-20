@@ -17,11 +17,17 @@ import { fileURLToPath } from 'node:url'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..', '..')
 const mainSrc = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8')
+// 2026-12-19：部分通道拆到了 core/main-*.js 等模块里（handle 作为参数传进去），
+// 只扫 main.js 会把 export:chapter 这类真注册过的通道误报成「没注册」。一并扫上。
+const REG_FILES = ['main.js', 'core/main-files.js', 'core/main-settings.js', 'core/main-updater.js', 'core/edit-route-handlers.js', 'core/hyperframes/handlers.js']
+const regSrc = REG_FILES
+  .map((f) => { try { return fs.readFileSync(path.join(ROOT, f), 'utf8') } catch { return '' } })
+  .join('\n')
 
-/** 从 main.js 里抽出所有真正注册过的 IPC 通道。 */
+/** 从主进程各注册文件里抽出所有真正注册过的 IPC 通道。 */
 function registeredChannels() {
   const out = new Set()
-  for (const m of mainSrc.matchAll(/handle\('([^']+)'/g)) out.add(m[1])
+  for (const m of regSrc.matchAll(/handle\('([^']+)'/g)) out.add(m[1])
   return out
 }
 
@@ -51,9 +57,10 @@ test('自动记账表里的阶段名都是 task-center 认得的', async () => {
 })
 
 test('handle() 真的会调用记账（不是只写了表没人用）', () => {
-  assert.match(mainSrc, /await noteStageDone\(channel, args, data\)/, 'handle() 里没有调 noteStageDone')
+  // 2026-12-19：handle() 里的局部变量名是 result（不是 data），断言同步成两种都认
+  assert.match(mainSrc, /await noteStageDone\(channel, args, (data|result)\)/, 'handle() 里没有调 noteStageDone')
   // 记账必须在成功分支、且在 return 之前
-  const hook = mainSrc.indexOf('await noteStageDone(channel, args, data)')
+  const hook = mainSrc.search(/await noteStageDone\(channel, args, (data|result)\)/)
   const ret = mainSrc.indexOf("return { ok: true, data }", hook - 400)
   assert.ok(hook > 0 && ret > hook, '记账没有挂在成功返回之前')
 })

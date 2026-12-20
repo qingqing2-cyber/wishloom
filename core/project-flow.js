@@ -9,6 +9,7 @@
 
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { readProject, writeProject, subDir, subDirIn, projectPath, loadConfig, createProject, writeNovelText, readNovelText } from './store.js'
 import { chat } from './llm.js'
 import { isQuotaError, quotaError, QUOTA_CODE } from './errors.js'
@@ -21,6 +22,8 @@ import { ensureStyleTranslated } from './style-i18n.js'
 import { generateVideo } from './video.js'
 import { enhanceVideo } from './enhance.js'
 import * as tts from './tts.js'
+import { generationStyleFor } from './flow/style-extract.js'
+import { speechParamsFor } from './flow/emotion-voice.js'
 import * as novel from './novel.js'
 import * as manuscript from './manuscript.js'
 import { normalizeMode } from './modes.js'
@@ -70,6 +73,16 @@ function isThinAppearance(text) {
 
 function cfgLlm() {
   return loadConfig().llm
+}
+
+function composeProjectPrompt(project, options, shot = {}) {
+  const { hint } = generationStyleFor(project, shot)
+  return composePrompt({ ...options, extra: [options.extra, hint].filter(Boolean).join(', ') })
+}
+
+function composeProjectNegative(project, styleId, extra = '', priority = '') {
+  const { negative } = generationStyleFor(project)
+  return composeNegative(styleId, extra, [negative, priority].filter(Boolean).join(', '))
 }
 
 /** 禁止模型先写思考过程的强指令 —— 思考型模型（如 DeepSeek-V4.1-Flash）会先输出推理，把 JSON 埋在后面。 */
@@ -799,6 +812,35 @@ export async function clearLinesCard(projectId, shotIds) {
   return { cleared }
 }
 
+/** 保存或清除某一镜的 FL2VA 收尾帧；图片复制进项目，项目迁移后仍可用。 */
+export async function setShotLastFrame(projectId, shotId, sourceFile = '') {
+  const p = await readProject(projectId)
+  const shot = p.shots.find((s) => s.id === shotId)
+  if (!shot) throw new Error(`没有这一镜：${shotId}`)
+  const source = String(sourceFile || '').trim()
+  if (!source) {
+    shot.lastFrame = ''
+    await writeProject(normalizeProject(p))
+    return { file: '', cleared: true }
+  }
+  const absolute = path.resolve(source)
+  const ext = path.extname(absolute).slice(1).toLowerCase()
+  if (!['png', 'jpg', 'jpeg', 'webp', 'bmp'].includes(ext)) {
+    throw new Error('收尾帧只支持 PNG、JPG、WEBP 或 BMP 图片')
+  }
+  const info = await fs.stat(absolute).catch(() => null)
+  if (!info?.isFile()) throw new Error(`收尾帧图片不存在：${absolute}`)
+  const root = projectPath(p.id)
+  const dir = subDirIn(p.id, 'references', chapterGroupOf(p, shot))
+  await fs.mkdir(dir, { recursive: true })
+  const safeId = String(shot.id).replace(/[^\w.-]/g, '_')
+  const dest = path.join(dir, `${safeId}-last-frame-${Date.now()}-${randomUUID()}.${ext}`)
+  await fs.copyFile(absolute, dest)
+  shot.lastFrame = rel(root, dest)
+  await writeProject(normalizeProject(p))
+  return { file: shot.lastFrame, cleared: false }
+}
+
 /** 手动改台词卡。 */
 export async function patchShotLines(projectId, shotId, lines) {
   const p = await readProject(projectId)
@@ -1122,7 +1164,7 @@ export async function generateShotImage(
   // 中文画风要先翻成英文 tag 再拼 prompt（2026-12-03，用户 m07771）。
   // 全英文的风格这里是一次同步查表、零开销；中文的才真发一次请求（结果有缓存）。
   await ensureStyleTranslated(shotStyleId, getStyle(shotStyleId))
-  const prompt = composePrompt({
+  const prompt = composeProjectPrompt(p, {
     styleId: shotStyleId,
     continuity: continuityAnchorForShot(shot, p),
     // 清洗后若被删空（整串都是画风词），退回原文，宁可画风飘也别空着
@@ -1147,7 +1189,7 @@ export async function generateShotImage(
     shotSize: sizeTag,
     extra: [styleEmphasis(shotStyleId), sizeTag, nPeople > 0 ? SHOT_ACTION_LOCK : ''].filter(Boolean).join(', '),
     scene: true,
-  })
+  }, shot)
   // 反重影必须比反发光更靠前：CLIPTextEncode 77 token 硬截断，排后面的进不了模型。
   const crowdGuard = nPeople <= 1
     ? 'second person, extra person, duplicate person, person in mirror, reflection of a person, twin, clone'
@@ -1174,7 +1216,7 @@ export async function generateShotImage(
   // 姿态锁与景别锁排到风格负向之后：被截也只丢它们自己，不牵连主干。
   // 姿态锁本来对豆包通道就无效（它不吃 negative），真正干活的是正向的 SHOT_ACTION_LOCK，
   // 所以降级到 extra 不影响「不摆拍」这条已有能力。
-  const negative = composeNegative(shotStyleId, [poseGuard, nearGuard].filter(Boolean).join(', '), [SHOT_HAND_GUARD, crowdGuard, SHOWCASE_GLOW_NEGATIVE].filter(Boolean).join(', '))
+  const negative = composeProjectNegative(p, shotStyleId, [poseGuard, nearGuard].filter(Boolean).join(', '), [SHOT_HAND_GUARD, crowdGuard, SHOWCASE_GLOW_NEGATIVE].filter(Boolean).join(', '))
 
   // A2（2026-11-08 用户定的方案）：分镜图**每张都走参考编辑**，拿角色视图当参考图。
   //
@@ -1650,7 +1692,7 @@ function refVideoBudgetOf(cfg, providerId) {
 export async function generateShotVideo(
   projectId,
   shotId,
-  { providerId, signal, onProgress, refCharacters, dryRun = false } = {},
+  { providerId, signal, onProgress, refCharacters, lastFrameFile: lastFrameOverride = '', dryRun = false } = {},
 ) {
   const p = await readProject(projectId)
   const shot = p.shots.find((s) => s.id === shotId)
@@ -1660,10 +1702,22 @@ export async function generateShotVideo(
   if (!imgRel) throw new Error(`${shotId} 还没有图，先在图片标签里出一张`)
 
   const cfg = loadConfig()
+  const activeProviderId = providerId || cfg.video.active
+  const videoProvider = cfg.video?.providers?.[activeProviderId] || {}
   const { width, height } = sizeFor(p.aspectRatio || cfg.defaults.aspectRatio)
 
   const root = projectPath(p.id)
   const imageFile = path.join(root, imgRel)
+  const storedLastFrame = String(shot.lastFrame || '').trim()
+  const requestedLastFrame = String(lastFrameOverride || '').trim()
+  const lastFrameFile = requestedLastFrame
+    ? (path.isAbsolute(requestedLastFrame) ? requestedLastFrame : path.resolve(root, requestedLastFrame))
+    : (storedLastFrame ? path.resolve(root, storedLastFrame) : '')
+  if (videoProvider.kind === 'tela-h3-fl2va') {
+    if (!lastFrameFile) throw new Error(`${shotId} 还没有收尾帧，请在视频卡中选择收尾帧图片`)
+    const endFrameStat = await fs.stat(lastFrameFile).catch(() => null)
+    if (!endFrameStat?.isFile()) throw new Error(`${shotId} 的收尾帧文件不存在：${lastFrameFile}`)
+  }
   // 把这一镜的环境音也写进提示词：有声模型会照着这个生成音轨，
   // 不写它只会给一段泛泛的白噪音。
   const sfx = String(shot.sfx || '').trim()
@@ -1755,12 +1809,14 @@ export async function generateShotVideo(
       width,
       height,
       imageFile,
+      lastFrameFile,
     }
   }
 
-  const r = await generateVideo(providerId || cfg.video.active, {
+  const r = await generateVideo(activeProviderId, {
     prompt,
     imageFile,
+    lastFrameFile,
     ...(vRefImages.length ? { refImages: vRefImages } : {}),
     duration: shot.duration,
     outPath,
@@ -2267,7 +2323,7 @@ export async function generateShotAudio(projectId, shotId, { providerId, signal,
       const voice = tts.resolveVoice({
         providerId: pid,
         who: l.who,
-        explicit: l.voice,
+        explicit: l.voice || l.voiceParams?.voiceId,
         genderMap,
         voiceProfiles: profiles,
       })
@@ -2297,17 +2353,18 @@ export async function generateShotAudio(projectId, shotId, { providerId, signal,
       // 豆包支持用文字描述音色：把整镜多句拼成一段，能让不同角色出不同声音。
       // 其它通道只能选固定音色，逐句合成。
       const dou = String(cfg.tts.providers?.[pid]?.kind || '') === 'doubao-speech'
-      const text = dou ? tts.buildDoubaoShotPrompt(shot, [l], profiles) : l.text
+      const speech = speechParamsFor(l, { baseRate: cfg.tts.rate })
+      const text = dou ? tts.buildDoubaoShotPrompt(shot, [{ ...l, text: speech.text }], profiles) : speech.text
       // emotion 是「这一句怎么说」：能控情绪的通道（IndexTTS2）会用它，
       // 不支持的通道忽略这个字段，不会假装生效。
-      await tts.synthesize({ text, voice: mossInstruct || voice, provider: pid, rate: cfg.tts.rate, outPath: out, signal, refAudio, refText, emotion: l.emotion || '' })
+      await tts.synthesize({ ...speech, text, voice: mossInstruct || voice, provider: pid, outPath: out, signal, refAudio, refText })
       parts.push(out)
 
       // 换人说话要留呼吸空间，同一人接着说就紧凑一点。
       // 不插停顿的话，张叔刚说完沈月立刻接上 —— 听起来像两个人抢话。
       const next = lines[i + 1]
       if (next) {
-        const gap = String(l.who || '').trim() !== String(next.who || '').trim()
+        const gap = Number.isFinite(l.voiceParams?.pauseAfter) ? Math.max(0, l.voiceParams.pauseAfter) : String(l.who || '').trim() !== String(next.who || '').trim()
           ? pickGap(cfg.tts.lineGapChange)      // 换人
           : pickGap(cfg.tts.lineGapSame)       // 同一人
         if (gap > 0) {
@@ -2791,6 +2848,11 @@ export async function deleteChapters(projectId, chapterIds, { expectedNames } = 
   if (!goneChapters.length && !shotIds.length) {
     return { removedChapters: 0, removedShots: 0 }
   }
+  // 删卡之前先把章节文件夹路径记下来（记录删掉后就按新章名找不到了）
+  const folders = goneChapters.map((id) => ({
+    id,
+    folder: normalizeMode(p.mode) === 'novel' ? manuscript.chapterFolderPath(projectId, id, p) : '',
+  }))
   p.shots = (p.shots ?? []).filter((s) => !ids.has(s.chapterId))
   p.chapters = (p.chapters ?? []).filter((c) => !ids.has(c.id))
   // 一章不剩就留一个空壳，免得界面没地方落脚
@@ -2805,6 +2867,18 @@ export async function deleteChapters(projectId, chapterIds, { expectedNames } = 
     } catch (e) {
       console.warn('[deleteChapters] 记录已删，文件没删干净', id, e?.message || e)
     }
+  }
+  // 小说模式：章节文件夹（正文.md + 章纲.md）连同里面的东西一起删，并清掉蓝图/章纲里的孤儿引用
+  if (goneChapters.length && normalizeMode(p.mode) === 'novel') {
+    for (const { id, folder } of folders) {
+      if (!folder) continue
+      try {
+        await fs.rm(folder, { recursive: true, force: true })
+      } catch (e) {
+        console.warn('[deleteChapters] 记录已删，章节文件夹没删干净', id, e?.message || e)
+      }
+    }
+    manuscript.cleanupChapterReferences(projectId, goneChapters)
   }
   return { removedChapters: goneChapters.length, removedShots: shotIds.length }
 }
@@ -4305,7 +4379,7 @@ export async function generateCharacterImage(
   // 展示图与立绘必须落在同一档画法上，否则无论怎么统一身份锚，摆在一起都是
   // 两个人。锁放 extra（keepTail 保护），和展示图两条分支完全同一串。
   await ensureStyleTranslated(p.style, getStyle(p.style))
-  const prompt = composePrompt({
+  const prompt = composeProjectPrompt(p, {
     styleId: p.style,
     subject,
     characters: '',
@@ -4337,8 +4411,8 @@ export async function generateCharacterImage(
   })
   // 成年人：明确把「小孩」压掉。未成年角色不加，否则会把小孩画成大人。
   const adultGuard = ageInfo.age >= 18 ? 'child, loli, kid, toddler, chibi, childlike proportions, underage' : ''
-  const negative = composeNegative(
-    p.style,
+  const negative = composeProjectNegative(
+    p, p.style,
     [
       'multiple views, character sheet, grid, collage, inset',
       // 再压一遍写实平涂：主体是成年男性时模型会自己滑到写实脸。
@@ -4777,7 +4851,7 @@ export async function generateCharacterShowcase(projectId, characterId, { provid
   // 一字不差 1548→1548，画法词全被吃掉）。extra 段被 keepTail 保护，
   // 实测 712→841 字符、画法词落到最末尾 —— 权重才真的压上去。
   await ensureStyleTranslated(p.style, getStyle(p.style))
-  const prompt = composePrompt({
+  const prompt = composeProjectPrompt(p, {
     styleId: p.style,
     subject,
     characters: '',
@@ -4788,8 +4862,8 @@ export async function generateCharacterShowcase(projectId, characterId, { provid
     extra: [styleEmphasis(p.style), SHOWCASE_STYLE_LOCK].join(', '),
   })
   const adultGuard = ageInfo.age >= 18 ? 'child, loli, kid, toddler, chibi, childlike proportions, underage' : ''
-  const negative = composeNegative(
-    p.style,
+  const negative = composeProjectNegative(
+    p, p.style,
     [
       'multiple views, character sheet, grid, collage, inset',
       // 展示图反过来要压掉「证件照」的底：纯底、影棚底都是立绘的事。
@@ -4874,7 +4948,7 @@ export async function generateCharacterShowcase(projectId, characterId, { provid
   // 「same person as reference」那一句。
   await ensureStyleTranslated(p.style, getStyle(p.style))
   const promptWithRefHint = refImages.length
-    ? composePrompt({
+    ? composeProjectPrompt(p, {
       styleId: p.style,
       subject: [
         // 2026-11-29（用户 m21452「你自己看看现在的图和 CH278 一点都不像」）：
@@ -5201,15 +5275,28 @@ export async function generateFormFullImages(projectId, characterIds, { provider
  * 注意 `form`（形态）**不在**这里：形态是角色卡自己的概念，大纲里没有、
  * 也不该有 —— 大纲描述的是「这个人」，不是「这个人此刻的样子」。
  */
-const CHAR_SYNC_FIELDS = ['name', 'role', 'look', 'lookEn', 'appearance', 'outfit', 'props']
-/**
- * 角色卡上可编辑、但**不同步到大纲**的字段。
+const CHAR_SYNC_FIELDS = [
+  'name', 'role', 'look', 'lookEn', 'appearance', 'outfit', 'props',
+  'personality', 'speakingStyle', 'gender', 'background', 'bio', 'quotes',
+  'goal', 'fear', 'arc', 'want',
+]
+/** 角色卡上可编辑、但**不同步到大纲**的字段。
  *
  * identity/identityEn/formDelta/formDeltaEn（2026-11-09 跨形态保脸）也归这里，
  * 但它们比 form 多一层要求：**写一张卡要连带同步同名的其它卡**。
  * 所以 patchCharacter 里对它们有单独的同步逻辑，不能只当普通本地字段直写。
  */
 const CHAR_LOCAL_FIELDS = ['form', 'formLabel', 'face', 'faceEn', 'frame', 'frameEn', 'identity', 'identityEn', 'formDelta', 'formDeltaEn', 'showcaseZh', 'showcaseEn']
+/** 数组字段：aliases/tags/relations/keyScenes（normalizeCharacter 里都是数组）。 */
+const CHAR_ARRAY_FIELDS = ['aliases', 'tags', 'relations', 'keyScenes']
+/** Agent / 界面能改的全部角色字段（write_character 校验用）。 */
+export const CHARACTER_EDITABLE_FIELDS = Object.freeze([
+  ...CHAR_SYNC_FIELDS,
+  ...CHAR_LOCAL_FIELDS,
+  ...CHAR_ARRAY_FIELDS,
+  'voiceProfile',
+  'keepFace',
+])
 /** 身份锚字段：改它们时要同步给同名下所有「要同一张脸」的形态 */
 const IDENTITY_FIELDS = ['face', 'faceEn', 'frame', 'frameEn', 'identity', 'identityEn']
 
@@ -5306,6 +5393,21 @@ export async function patchCharacter(projectId, characterId, patch = {}) {
 
   const changed = CHAR_SYNC_FIELDS.filter((k) => patch[k] !== undefined)
   for (const k of changed) ch[k] = String(patch[k])
+  // 数组字段：接受数组原样写入；字符串按换行/逗号/顿号拆开
+  for (const k of CHAR_ARRAY_FIELDS) {
+    if (patch[k] === undefined) continue
+    ch[k] = Array.isArray(patch[k])
+      ? patch[k]
+      : String(patch[k] ?? '')
+          .split(/\r?\n|[,，、]/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+  }
+  if (patch.voiceProfile !== undefined) {
+    if (patch.voiceProfile === null || patch.voiceProfile === '') ch.voiceProfile = null
+    else if (typeof patch.voiceProfile === 'object') ch.voiceProfile = patch.voiceProfile
+    else ch.voiceProfile = patch.voiceProfile
+  }
 
   // ---- 身份锚要同步给同名其它形态（跨形态保脸的根）
   //
@@ -6398,10 +6500,26 @@ export async function generateChapters(projectId, { signal, onProgress } = {}) {
 
 /** 手改章节卡（章名 / 概要 / 建议时长）。 */
 export async function patchChapter(projectId, chapterId, patch = {}) {
-  const p = await readProject(projectId)
-  const ch = p.chapters.find((c) => c.id === chapterId)
+  let p = await readProject(projectId)
+  let ch = p.chapters.find((c) => c.id === chapterId)
   if (!ch) throw new Error(`没有这一章：${chapterId}`)
-  if (patch.name !== undefined) ch.name = String(patch.name)
+  const isNovel = normalizeMode(p.mode) === 'novel'
+  // 小说模式：章名/概要/卷号走 manuscript.patchChapterMeta —— 它会先把
+  // 「第N卷/<id> <章名>/」整个文件夹搬过去再写记录，正文/章纲不会凭空消失。
+  if (isNovel && (patch.name !== undefined || patch.summary !== undefined || patch.volume !== undefined)) {
+    const metaPatch = {}
+    if (patch.name !== undefined) metaPatch.name = String(patch.name)
+    if (patch.summary !== undefined) metaPatch.summary = String(patch.summary)
+    if (patch.volume !== undefined) metaPatch.volume = patch.volume
+    manuscript.patchChapterMeta(projectId, chapterId, metaPatch)
+    p = await readProject(projectId)
+    ch = p.chapters.find((c) => c.id === chapterId)
+    if (!ch) throw new Error(`没有这一章：${chapterId}`)
+  }
+  if (!isNovel) {
+    if (patch.name !== undefined) ch.name = String(patch.name)
+    if (patch.summary !== undefined) ch.summary = String(patch.summary)
+  }
   // 直接改正文是章节卡的主要用途：字数跟着重算，别让界面显示旧字数。
   if (patch.source !== undefined) {
     const src = String(patch.source)
@@ -6411,14 +6529,12 @@ export async function patchChapter(projectId, chapterId, patch = {}) {
     ch.sourceEdited = true
     ch.sourceAt = new Date().toISOString()
   }
-  // summary 是老字段，界面已经不用了；保留兼容，别让老调用报错。
-  if (patch.summary !== undefined) ch.summary = String(patch.summary)
   if (patch.duration !== undefined) ch.duration = clampDuration(patch.duration, ch.duration || 120)
   await writeProject(normalizeProject(p))
   // 小说模式（2026-12-01）：手稿的正文在 章节/<id>.md，不在卡上的 source。
   // 编辑框改完如果只写 source，手稿那边看到的还是旧稿 —— 所以两边一起写。
   // 判据是项目自己的 mode：短剧项目改 source 就到此为止，行为跟以前完全一致。
-  if (patch.source !== undefined && normalizeMode(p.mode) === 'novel') {
+  if (patch.source !== undefined && isNovel) {
     try {
       manuscript.writeChapterText(projectId, chapterId, String(patch.source))
     } catch (e) {

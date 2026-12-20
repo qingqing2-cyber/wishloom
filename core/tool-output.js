@@ -20,6 +20,63 @@ function fileOf(projectId) {
   return path.join(projectPath(projectId), FILE)
 }
 
+let tmpSeq = 0
+const sleepBuf = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null
+function sleepMs(ms) {
+  try {
+    if (sleepBuf && typeof Atomics?.wait === 'function') Atomics.wait(sleepBuf, 0, 0, ms)
+    else {
+      const end = Date.now() + ms
+      while (Date.now() < end) { /* 极短自旋 */ }
+    }
+  } catch { /* 等不了就立刻重试 */ }
+}
+
+/**
+ * 项目级文件锁 + 原子写（2026-12-18，A9）。
+ *
+ * 原来 `writeAll` 是「读 → 改 → 写固定 `${dest}.tmp` → rename」且无锁：
+ * 主对话和同项目的子任务车道并发执行工具时，两个写入者会抢同一个 .tmp，
+ * 或者各自读到旧快照再写回，丢掉另一方的明细（和 compact.js / store.js 修过的坑同族）。
+ * 现在：① 临时文件名带 pid + 递增序号；② 覆盖读-改-写整段用 `openSync(lock,'wx')` 互斥，
+ * 拿不到锁就短等重试；超过 stale 时限的锁当作残留清掉。
+ */
+function withFileLock(projectId, fn) {
+  const lock = `${fileOf(projectId)}.lock`
+  let fd = -1
+  const deadline = Date.now() + 3000
+  for (;;) {
+    try {
+      fs.mkdirSync(path.dirname(lock), { recursive: true })
+      fd = fs.openSync(lock, 'wx')
+      fs.closeSync(fd)
+      fd = 1
+      break
+    } catch (e) {
+      if (e?.code !== 'EEXIST') {
+        // 锁目录建不了/权限问题：退化为无锁执行，别让存档彻底失败
+        break
+      }
+      try {
+        const st = fs.statSync(lock)
+        if (Date.now() - st.mtimeMs > 10000) {
+          fs.rmSync(lock, { force: true })
+          continue
+        }
+      } catch { /* 锁刚被释放 */ }
+      if (Date.now() > deadline) break // 等太久：无锁执行，但原子写仍保证文件不半截
+      sleepMs(2)
+    }
+  }
+  try {
+    return fn()
+  } finally {
+    if (fd === 1) {
+      try { fs.rmSync(lock, { force: true }) } catch { /* 尽力 */ }
+    }
+  }
+}
+
 function readAll(projectId) {
   try {
     const j = JSON.parse(fs.readFileSync(fileOf(projectId), 'utf8'))
@@ -32,16 +89,26 @@ function readAll(projectId) {
 function writeAll(projectId, items) {
   const dest = fileOf(projectId)
   fs.mkdirSync(path.dirname(dest), { recursive: true })
-  const tmp = `${dest}.tmp`
-  fs.writeFileSync(tmp, JSON.stringify({ version: 1, items }, null, 1), 'utf8')
-  fs.renameSync(tmp, dest)
+  // 唯一临时文件名：并发写入者不会互相覆盖对方的半成品。
+  tmpSeq += 1
+  const tmp = `${dest}.tmp-${process.pid}-${Date.now().toString(36)}-${tmpSeq}`
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, items }, null, 1), 'utf8')
+    fs.renameSync(tmp, dest)
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }) } catch { /* 尽力 */ }
+    throw e
+  }
 }
 
 /** 存一个大明细，返回 id。id 带工具名前缀，模型看一眼就知道是什么。 */
 export function save(projectId, toolName, text) {
   const id = `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`
   const item = { id, tool: String(toolName || 'tool'), at: Date.now(), chars: String(text).length, text: String(text) }
-  writeAll(projectId, [...readAll(projectId), item])
+  // 读-改-写整段在项目锁里做，并发 save 不会互相吞明细。
+  withFileLock(projectId, () => {
+    writeAll(projectId, [...readAll(projectId), item])
+  })
   return id
 }
 

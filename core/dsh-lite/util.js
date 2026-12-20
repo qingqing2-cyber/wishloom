@@ -44,9 +44,14 @@ export function dayKey(ts = Date.now()) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
 }
 
-/** 相对时间，界面与摘要里读着顺。 */
+/** 相对时间，界面与摘要里读着顺。接受毫秒数、数字字符串或 ISO 时间串。 */
 export function ago(ts) {
-  const s = Math.max(0, Math.round((Date.now() - Number(ts || 0)) / 1000))
+  let n
+  if (typeof ts === 'number') n = ts
+  else if (typeof ts === 'string' && /^\d+$/.test(ts.trim())) n = Number(ts)
+  else n = Date.parse(String(ts ?? ''))
+  if (!Number.isFinite(n)) return '时间未知'
+  const s = Math.max(0, Math.round((Date.now() - n) / 1000))
   if (s < 60) return `${s} 秒前`
   if (s < 3600) return `${Math.round(s / 60)} 分钟前`
   if (s < 86400) return `${Math.round(s / 3600)} 小时前`

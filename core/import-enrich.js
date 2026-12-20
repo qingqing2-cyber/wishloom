@@ -7,6 +7,7 @@
  *     建书失败一次人会重来，那才是真的贵。
  * 所以这里是两个独立函数，main 里各给人一个结果，谁坏都不拖累另一个。
  */
+import path from 'node:path'
 import * as store from './store.js'
 import * as manuscript from './manuscript.js'
 import * as novelDoc from './novel-doc.js'
@@ -114,7 +115,20 @@ export async function extractCharacters(projectId, { max = 12, onProgress, signa
 
   // 一次请求、没有中间进度：把「现在在等模型」说清楚，界面上配不定态进度条（用户 m34871）。
   onProgress?.({ phase: 'import', stage: 'characters', message: '正在让模型读样本、认角色…（一次请求，通常 20~60 秒）' })
-  const spec = promptLoader.overlay('promptNovelCharacters', CHAR_FALLBACK, { sample: s.text })
+  // 这本书的项目层覆盖（<书>/提示词/promptNovelCharacters.*.json）要能生效：
+  // 同类漏设 projectDir 的问题见 B15；这里自己临时设好再还原，不依赖调用方记得 withPromptRoots。
+  let spec
+  const prevRoots = promptLoader.promptRoots()
+  try {
+    promptLoader.setPromptRoots({ projectDir: path.join(novelFs.novelRoot(projectId), '提示词') })
+  } catch {
+    /* 取不到项目目录就沿用当前 projectDir */
+  }
+  try {
+    spec = promptLoader.overlay('promptNovelCharacters', CHAR_FALLBACK, { sample: s.text })
+  } finally {
+    promptLoader.setPromptRoots({ projectDir: prevRoots.projectDir })
+  }
   const r = await llm.chat({
     messages: [
       { role: 'system', content: spec.system },

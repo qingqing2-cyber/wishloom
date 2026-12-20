@@ -119,5 +119,5 @@ cdp_port：{可选：Chrome 调试端口不是 9222 时写}
 
 ## 工作台与版本更新
 
-- 启动或停止本地 Dashboard 工作台，以及检查/升级工具箱版本时，按需读取 [references/dashboard-and-update.md](references/dashboard-and-update.md) 执行。
+- 本地 Dashboard 工作台与工具箱版本升级属于上游宿主能力，本包未随附 dashboard-and-update 参考文件；不要假装能启动或升级，告诉作者在许愿台里用小说项目功能。
 - Dashboard 默认只监听 `127.0.0.1`（不开启局域网监听）；版本更新须先报告版本，经用户同意后再安装。

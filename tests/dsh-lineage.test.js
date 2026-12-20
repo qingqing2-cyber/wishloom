@@ -202,7 +202,7 @@ test('P4-2 fork：父任务不存在时直接拒，不造半条记录', async ()
   }
 })
 
-test('P4-4 子任务 autoApprove：默认 false，显式 true 才落库，fork 不传就沿用父任务', async () => {
+test('P4-4 子任务 autoApprove：默认跟随「子任务默认自动放行」设置（默认开）；显式 false 才停；fork 沿用父任务', async () => {
   const root = freshHome()
   try {
     const capIndex = await import('../core/dsh-lite/index.js')
@@ -219,22 +219,28 @@ test('P4-4 子任务 autoApprove：默认 false，显式 true 才落库，fork �
     const readAll = () =>
       fs.readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')))
 
-    // ① 不写 autoApprove：默认 false —— 子任务遇到待确认要停下交回人
+    // ① 不写 autoApprove：2026-12-19 起跟随设置 agent.subagentAutoApprove（默认开）→ 默认 true
     await spawn.run({ projectId: 'proj1' }, { task: '随便查点东西' })
     const a = readAll()
     assert.equal(a.length, 1)
-    assert.equal(a[0].autoApprove, false, '不传就是 false，不能悄悄打开')
+    assert.equal(a[0].autoApprove, true, '默认设置下子任务应默认自动放行（用户 2026-12-19 要求）')
 
-    // ② 显式 true 才落库
-    await spawn.run({ projectId: 'proj1' }, { task: '整章重写', autoApprove: true })
-    const b = readAll().find((t) => t.task === '整章重写')
-    assert.equal(b.autoApprove, true)
+    // ② 显式 false 才落库为 false（停下交回主对话）
+    await spawn.run({ projectId: 'proj1' }, { task: '别自动放行的那条', autoApprove: false })
+    const f = readAll().find((t) => t.task === '别自动放行的那条')
+    assert.equal(f.autoApprove, false)
 
     // ③ fork 不传就沿用父任务（父任务 true → 子任务 true）
     const fork = CAP_TOOLS.find((t) => t.name === 'dsh_subagent_fork')
-    await fork.run({ projectId: 'proj1' }, { id: b.id, task: '换个写法再来一遍' })
+    await fork.run({ projectId: 'proj1' }, { id: a[0].id, task: '换个写法再来一遍' })
     const c = readAll().find((t) => t.task.includes('换个写法再来一遍'))
     assert.equal(c.autoApprove, true, '不传时要沿用父任务')
+
+    // ④ 设置里关掉「子任务默认自动放行」→ 默认回到 false（老规矩：停下交回主对话）
+    fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ agent: { subagentAutoApprove: false } }), 'utf8')
+    await spawn.run({ projectId: 'proj1' }, { task: '关了设置之后派的那条' })
+    const d = readAll().find((t) => t.task === '关了设置之后派的那条')
+    assert.equal(d.autoApprove, false, '设置关掉后默认应为 false')
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

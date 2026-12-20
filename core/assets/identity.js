@@ -27,7 +27,7 @@ export function identityOf(card) {
     styleEn: s(c.styleEn ?? c.style ?? ''),
     seed: typeof c.seed === 'number' ? c.seed : null,
     refs: arr(c.refs ?? c.referenceImages ?? c.reference).map(s).filter(Boolean),
-    voiceId: s(c.voiceId ?? c.voiceProfile ?? c.voice ?? ''),
+    voiceId: s(c.voiceId ?? (typeof c.voiceProfile === 'object' ? c.voiceProfile?.voice : c.voiceProfile) ?? c.voice ?? ''),
   }
 }
 
@@ -63,6 +63,9 @@ export function buildIdentityLibrary(project, { chapters } = {}) {
       index.set(`${kind}|${key}`, a)
       buckets[kind].push(a)
     }
+    if (scope.base) for (const variant of arr(card?.variants)) {
+      if (!a.variants.some((stored) => stored.chapterId === variant.chapterId && stored.episode === variant.episode && stored.file === variant.file && stored.formDeltaEn === variant.formDeltaEn)) a.variants.push({ ...variant })
+    }
     const ep = s(scope.episode ?? card?.episode ?? '')
     const ch = s(scope.chapterId ?? card?.chapterId ?? card?.chapter ?? '')
     const variant = {
@@ -84,7 +87,8 @@ export function buildIdentityLibrary(project, { chapters } = {}) {
 
   // 显式资产库 / 顶层容器 = 身份定义（不算变体）
   const baseScope = { base: true }
-  const lib = obj(p.identityLibrary ?? p.assetLibrary ?? p.assets)
+  const stored = obj(p.identityLibrary ?? p.assetLibrary ?? p.assets)
+  const lib = obj(stored.assets ?? stored)
   for (const k of IDENTITY_KINDS) for (const c of arr(lib[k] ?? lib[`${k}s`])) put(k, c, baseScope)
 
   for (const c of arr(p.characters)) put('character', c, baseScope)
@@ -173,6 +177,8 @@ export function importLibrary(text) {
   let o = text
   if (typeof text === 'string') { try { o = JSON.parse(text) } catch { throw new Error('身份库不是合法 JSON') } }
   if (!o || typeof o !== 'object') throw new Error('身份库格式不对')
+  if (!o.assets || typeof o.assets !== 'object' || Array.isArray(o.assets)) throw new Error('身份库 assets 必须按 character / scene / prop / voice 分组')
+  for (const kind of IDENTITY_KINDS) if (o.assets[kind] != null && !Array.isArray(o.assets[kind])) throw new Error('身份库 ' + kind + ' 必须是数组')
   if (o.format && o.format !== 'manju-identity-library') throw new Error(`不认的身份库格式：${o.format}`)
   const assets = Object.fromEntries(IDENTITY_KINDS.map((k) => [k, arr(obj(o.assets)[k]).map((a) => ({ ...obj(a), variants: arr(a?.variants), refs: arr(a?.refs) }))]))
   return { version: 1, projectId: s(o.projectId), builtAt: s(o.builtAt) || new Date().toISOString(), assets, byChapter: obj(o.byChapter), totals: Object.fromEntries(IDENTITY_KINDS.map((k) => [k, assets[k].length])) }

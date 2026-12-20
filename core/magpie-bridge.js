@@ -66,6 +66,8 @@ export function readGroups() {
     .filter((g) => g && g.id)
     .map((g) => {
       const members = Array.isArray(g.members) ? g.members.map(String) : []
+      // magpie 界面上关掉的成员记在 off[] 里：members 里仍然留着，但路由/选用时要跳过。
+      const off = Array.isArray(g.off) ? g.off.map(String) : []
       const imageHits = members.filter((m) => IMAGE_MEMBER.test(m)).length
       // 半数以上会出图 → 生图组；空组按对话组算（新建还没填成员的组，界面里也让它出现在聊天里）
       const kind = members.length && imageHits * 2 >= members.length ? 'image' : 'chat'
@@ -75,11 +77,39 @@ export function readGroups() {
         name: String(g.name || g.id),
         kind,
         members,
+        off,
         routing: g.routing || '',
         routedAt: g.routedAt || '',
       }
     })
   return { ok: true, file, groups, at: Date.now() }
+}
+
+/**
+ * 某个路由组的启用成员：members 按账本原顺序，扣掉 off 名单里的（关掉的不能选）。
+ * 同时接受 `group/ds4.1f` 和 `ds4.1f` 两种写法；带 `#hash` 的成员原样保留。
+ * @param {string} groupKey
+ * @returns {{ok:boolean, file:string, id:string, name:string, members:string[], off:string[], all:string[], reason?:string}}
+ */
+export function enabledGroupMembers(groupKey) {
+  const raw = String(groupKey || '')
+  const id = raw.startsWith('group/') ? raw.slice('group/'.length) : raw
+  const r = readGroups()
+  if (!r.ok) return { ok: false, file: r.file, id, name: '', members: [], off: [], all: [], reason: r.reason }
+  const g = r.groups.find((x) => x.id === id || x.key === raw)
+  if (!g) {
+    return { ok: true, file: r.file, id, name: '', members: [], off: [], all: [], reason: `路由组「${raw}」不在账本里` }
+  }
+  const offSet = new Set(g.off)
+  const seen = new Set()
+  const members = []
+  for (const m of g.members) {
+    const name = String(m || '').trim()
+    if (!name || offSet.has(name) || seen.has(name)) continue
+    seen.add(name)
+    members.push(name)
+  }
+  return { ok: true, file: r.file, id: g.id, name: g.name, members, off: g.off, all: g.members }
 }
 
 /** 按用途取路由组：kind='image' 只回生图组，'chat' 回除生图组以外的。 */

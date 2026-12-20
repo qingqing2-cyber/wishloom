@@ -94,7 +94,8 @@ test('[4] parseAgentAction：只记进度 / set_progress 也认，且不是未�
   assert.equal(b.progress.note, 'S17 起每镜补到 25+ tag')
 
   const c = C.parseAgentAction('{"thought":"啥也不干"}')
-  assert.equal(c, null, '既没工具、没回复、没进度，就不是动作')
+  assert.equal(c.thought, '啥也不干', '合法想法交给主循环的空转保护处理')
+  assert.equal(c.tool, '')
 })
 
 test('[5] progressOfAction / summarizeProgress：同一份 history 产出一句人话进度', () => {

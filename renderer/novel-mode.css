@@ -682,6 +682,14 @@ body.nm-dragging * { cursor: col-resize !important; }
 .ch-vol::-webkit-outer-spin-button,
 .ch-vol::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 .ch-vol:focus { color: var(--fg); border-bottom-color: var(--accent-line); outline: none; }
+.ch-selected-stat {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ch-selected-stat[hidden] { display: none; }
 .ch-stat {
   flex: none;
   font-size: 11.5px;
@@ -1612,17 +1620,18 @@ body.nm-body { font-family: var(--novel-ui-font, var(--font-ui)); }
    只动这一处，别的状态文案不受影响。 */
 /* 「正在思考」只给对话流里那一行上色（用户 m36222）：顶部状态条保持原色。
    颜色在几个色相之间慢慢循环，4.5s 一轮，别闪得太急。 */
+/* 2026-12-19（用户）：不要彩虹色相循环 —— 像 WorkBuddy 那样只做「暗 → 亮」单向渐亮，
+   颜色跟着主题走（--accent）：从和背景混过的暗调亮到纯主题色，然后从头再来。 */
+/* 2026-12-19（用户）：1.2s 单向渐亮循环太突兀 —— 亮到顶会瞬间跳回暗。
+   改成完整的「暗 → 亮 → 暗」呼吸，放慢到 3s，两头 ease-in-out，不再有跳变。 */
 .atrace.doing .atrace-text {
   font-weight: 600;
-  animation: nmThinkColor 4.5s ease-in-out infinite;
+  color: var(--accent);
+  animation: nmThinkColor 3s ease-in-out infinite;
 }
 @keyframes nmThinkColor {
-  0%   { color: var(--accent); }
-  22%  { color: #7b61ff; }
-  45%  { color: #ff8a3d; }
-  68%  { color: #17b8a6; }
-  88%  { color: #e0509b; }
-  100% { color: var(--accent); }
+  0%, 100% { color: color-mix(in srgb, var(--accent) 38%, var(--bg)); opacity: .55; }
+  50%      { color: var(--accent); opacity: 1; }
 }
 .agent-status.busy .agent-dot { animation: nmDotPulse 1.1s ease-in-out infinite; }
 @keyframes nmDotPulse {

@@ -15,6 +15,7 @@
  * 零新增依赖、零模型、零网络。
  */
 import readline from 'node:readline'
+import { storageOperations } from '../storage-operation.js'
 
 export const PROTOCOL_VERSION = '2025-11-25'
 export const FALLBACK_PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
@@ -108,7 +109,7 @@ export function createMcpServer({
           const name = s(params.name)
           if (!toolMap.has(name)) return err(id, -32602, `未知工具：${name}`)
           try {
-            const r = await callTool(name, params.arguments)
+            const r = await storageOperations.run('mcp:tool', () => callTool(name, params.arguments))
             return ok(id, { content: [{ type: 'text', text: safeText(r) }], isError: false })
           } catch (e) {
             return ok(id, { content: [{ type: 'text', text: safeText(`工具 ${name} 执行失败：${s(e?.message || e)}`) }], isError: true })
@@ -202,7 +203,9 @@ export function defaultTools(TOOLS = [], ctx = {}) {
 /** 动态组装一个「默认只读」server：显式 await 才拉 Agent 工具表。 */
 export async function buildDefaultServer(projectId = '') {
   const { TOOLS } = await import('../agent/tools.js')
-  const ctx = { projectId: s(projectId) }
+  // mcp:true → tools-fs 的路径解析只允许项目目录内相对路径，拒绝绝对路径/越界
+  //（2026-12-19 审计：MCP 是只读口子，不该能读任意本机文件）。
+  const ctx = { projectId: s(projectId), mcp: true }
   const tools = defaultTools(TOOLS, ctx)
   const resources = [{
     uri: 'manju://server/info',

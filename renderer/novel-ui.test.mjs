@@ -78,6 +78,15 @@ test('落盘白名单：ui:save 只写传过来的键，新字段是小说自己
   assert.match(store, /novelAgentWidth: null/)
 })
 
+test('右栏宽度上限已调高（1200），且拖拽时给中间正文留 MAIN_MIN', () => {
+  // 2026-12-19 用户反馈：右栏拉到 760 就拉不动了；上限放到 1200，
+  // 真正生效的是 agentWidthMax()（不超过 1200，同时保证中间还剩 MAIN_MIN）。
+  assert.match(mode, /const AGENT_W_MAX = 1200/)
+  assert.match(mode, /const MAIN_MIN = 260/)
+  assert.match(mode, /function agentWidthMax\(\)/)
+  assert.match(mode, /Math\.min\(agentWidthMax\(\), Math\.round\(px\)\)/)
+})
+
 test('点弹层里的按钮不算「点抽屉外面」：确认框开着，抽屉不许先关', () => {
   // askConfirm 的 .modal 是 append 到 body 的，不在 #drawer 里；
   // 少这一条守卫，点「卸载 / 恢复出厂」的确认键会把设置页一起关掉。

@@ -22,6 +22,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { libraryDir } from './novel-fs.js'
 import { listChunks } from './library.js'
+import { keysOf, withKeyRotation } from './multi-key.js'
 
 const DIR = '资料库'
 const VEC_FILE = 'vectors.json'
@@ -74,18 +75,29 @@ function writeJson(file, obj) {
 export function normalizeCfg(raw = {}) {
   const baseUrl = String(raw.baseUrl || DEFAULTS.baseUrl).trim().replace(/\/+$/, '')
   const model = String(raw.model || DEFAULTS.model).trim()
-  const apiKey = String(raw.apiKey || '').trim()
+  // 保留数组形态；字符串里的换行/逗号由 keysOf 统一拆
+  const apiKey = Array.isArray(raw.apiKey) ? raw.apiKey : String(raw.apiKey || '').trim()
   const dim = Number(raw.dim) || DEFAULTS.dim
   const batch = Math.max(1, Math.min(64, Number(raw.batch) || DEFAULTS.batch))
   const metric = METRICS.includes(raw.metric) ? raw.metric : DEFAULTS.metric
   return { baseUrl, model, dim, batch, metric, apiKey }
 }
 
-/** 当前生效的 key：显式配置优先，其次环境变量（免得把 key 写进项目文件）。 */
+/**
+ * 当前生效的全部 key：显式配置优先（支持多行 / 逗号 / 数组），其次环境变量。
+ * 显式配置填了多把时不再混入环境变量 —— 用户写了什么就按什么轮换。
+ */
+export function resolveKeys(cfg) {
+  const own = keysOf({ apiKey: cfg?.apiKey })
+  if (own.length) return own
+  const sf = String(process.env.SILICONFLOW_API_KEY || '').trim()
+  const emb = String(process.env.EMBEDDING_API_KEY || '').trim()
+  return keysOf({ apiKey: sf || emb })
+}
+
+/** 兼容旧调用：返回第一把可用 key（多 key 的完整轮换在 embedTexts 里做）。 */
 export function resolveKey(cfg) {
-  const own = String(cfg?.apiKey || '').trim()
-  if (own) return own
-  return String(process.env.SILICONFLOW_API_KEY || process.env.EMBEDDING_API_KEY || '').trim()
+  return resolveKeys(cfg)[0] || ''
 }
 
 export function masked(cfg) {
@@ -106,53 +118,58 @@ export async function embedTexts(texts, cfg, { timeoutMs = 60000 } = {}) {
   const list = (Array.isArray(texts) ? texts : [texts]).map((t) => String(t || '').trim())
   if (!list.length) return []
   const c = normalizeCfg(cfg)
-  const key = resolveKey(c)
-  if (!key) {
+  const keys = resolveKeys(c)
+  if (!keys.length) {
     throw new Error('检索模型没配 API Key：设置 → 检索模型里填一次，或设 SILICONFLOW_API_KEY 环境变量')
   }
   const url = `${c.baseUrl}/embeddings`
   const body = { model: c.model, input: list, encoding_format: 'float' }
-  let res
-  try {
-    res = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    })
-  } catch (e) {
-    const msg = String(e?.message || e)
-    throw new Error(
-      /timeout|abort/i.test(msg)
-        ? `检索模型超时（${Math.round(timeoutMs / 1000)} 秒没回）：${c.baseUrl}`
-        : `连不上检索模型：${c.baseUrl}（${msg}）`,
-    )
-  }
-  const text = await res.text()
-  if (!res.ok) {
-    throw new Error(`检索模型返回 ${res.status}：${text.slice(0, 200)}`)
-  }
-  let data = null
-  try {
-    data = JSON.parse(text)
-  } catch {
-    throw new Error(`检索模型回了不是 JSON 的东西：${text.slice(0, 120)}`)
-  }
-  const arr = Array.isArray(data?.data) ? data.data : []
-  if (arr.length !== list.length) {
-    throw new Error(`检索模型只回了 ${arr.length} 条向量（要 ${list.length} 条）`)
-  }
-  const out = []
-  for (const item of arr) {
-    const v = item?.embedding
-    if (!Array.isArray(v) || !v.length) throw new Error('检索模型回了一个空向量')
-    out.push(v.map(Number))
-  }
-  const d = out[0].length
-  if (c.dim && d !== c.dim) {
-    throw new Error(`向量维度对不上：模型给 ${d} 维，配置写 ${c.dim} 维（改配置或换模型）`)
-  }
-  return out
+  const payload = JSON.stringify(body)
+  const providerId = 'embeddings'
+
+  return withKeyRotation(keys, async (key) => {
+    let res
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+        body: payload,
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    } catch (e) {
+      const msg = String(e?.message || e)
+      throw new Error(
+        /timeout|abort/i.test(msg)
+          ? `检索模型超时（${Math.round(timeoutMs / 1000)} 秒没回）：${c.baseUrl}`
+          : `连不上检索模型：${c.baseUrl}（${msg}）`,
+      )
+    }
+    const text = await res.text()
+    if (!res.ok) {
+      throw new Error(`检索模型返回 ${res.status}：${text.slice(0, 200)}`)
+    }
+    let data = null
+    try {
+      data = JSON.parse(text)
+    } catch {
+      throw new Error(`检索模型回了不是 JSON 的东西：${text.slice(0, 120)}`)
+    }
+    const arr = Array.isArray(data?.data) ? data.data : []
+    if (arr.length !== list.length) {
+      throw new Error(`检索模型只回了 ${arr.length} 条向量（要 ${list.length} 条）`)
+    }
+    const out = []
+    for (const item of arr) {
+      const v = item?.embedding
+      if (!Array.isArray(v) || !v.length) throw new Error('检索模型回了一个空向量')
+      out.push(v.map(Number))
+    }
+    const d = out[0].length
+    if (c.dim && d !== c.dim) {
+      throw new Error(`向量维度对不上：模型给 ${d} 维，配置写 ${c.dim} 维（改配置或换模型）`)
+    }
+    return out
+  }, { providerId })
 }
 
 /** 试一下：返回向量维度与一条样例，界面用来说「通了，1024 维」。 */

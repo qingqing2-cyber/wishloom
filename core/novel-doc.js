@@ -112,6 +112,19 @@ export const DETAIL_FIELDS = Object.freeze([
   { key: 'refs', label: '参考作品', ph: '想写出谁的哪种味道（只学写法，不抄情节）' },
 ])
 
+/**
+ * 「本书详细」里另外几个长文本/书名键：界面表单没有单独列在 DETAIL_FIELDS 里，
+ * 但 normalizeDoc / novel-fs 的 DETAIL_SHORT/DETAIL_LONG 一直存着它们，
+ * 给工具 write_book_detail 一套可改的白名单。
+ */
+export const DETAIL_EXTRA_FIELDS = Object.freeze([
+  { key: 'title', label: '书名' },
+  { key: 'logline', label: '一句话简介' },
+  { key: 'synopsis', label: '详细简介' },
+  { key: 'sellpoint', label: '卖点' },
+  { key: 'note', label: '备注' },
+])
+
 /* ------------------------------------------------------------------ *
  * 默认值与规整
  * ------------------------------------------------------------------ */
@@ -284,6 +297,26 @@ export function patchDoc(projectId, patch = {}) {
 }
 
 /**
+ * 新条目 id：前缀 + 6 位数字时间尾号，但必须和现有全部条目都不撞。
+ * 原来只用 Date.now().slice(-6)：每 1000 秒重一次、同毫秒连续新建也会撞，
+ * 撞了写盘时同 id 的两条互相覆盖，前一条直接消失。
+ */
+function uniqueEntryId(doc, prefix) {
+  const used = new Set()
+  for (const box of [doc.outline, doc.settings]) {
+    for (const arr of Object.values(box || {})) {
+      for (const it of Array.isArray(arr) ? arr : []) if (it?.id) used.add(String(it.id))
+    }
+  }
+  const base = Number(String(Date.now()).slice(-6))
+  for (let n = 0; n < 100000; n++) {
+    const id = `${prefix}${String((base + n) % 1000000).padStart(6, '0')}`
+    if (!used.has(id)) return id
+  }
+  return `${prefix}${String(Date.now()).slice(-6)}${Math.random().toString(36).slice(2, 6)}`
+}
+
+/**
  * 加一条大纲/设定条目。where 是 'outline' 或 'settings'，key 是段/类的 key。
  * 返回新条目，界面拿到 id 才能立刻聚焦到它。
  */
@@ -293,11 +326,12 @@ export function addEntry(projectId, where, key, entry = {}) {
   if (!box || !Array.isArray(box[key])) throw new Error(`没有这一段：${where}/${key}`)
   const list = box[key]
   const prefix = where === 'settings' ? 'SET' : key === 'chapter' ? 'CH' : key === 'volume' ? 'VOL' : 'MAS'
-  const id = `${prefix}${String(Date.now()).slice(-6)}`
+  const id = uniqueEntryId(doc, prefix)
   const item = normalizeEntry({ title: '', body: '', ...entry, id, updatedAt: Date.now() }, list.length, prefix)
   list.push(item)
-  writeDoc(projectId, doc)
-  return item
+  const written = writeDoc(projectId, doc)
+  const saved = (where === 'settings' ? written.settings : written.outline)?.[key]?.find((x) => x.id === id)
+  return saved || item
 }
 
 export function updateEntry(projectId, where, key, entryId, patch = {}) {
@@ -309,8 +343,9 @@ export function updateEntry(projectId, where, key, entryId, patch = {}) {
   if (at < 0) throw new Error('这条已经不在了（可能在别处删掉了）')
   const cur = list[at]
   list[at] = normalizeEntry({ ...cur, ...patch, id: cur.id, updatedAt: Date.now() }, at, 'X')
-  writeDoc(projectId, doc)
-  return list[at]
+  const written = writeDoc(projectId, doc)
+  const saved = (where === 'settings' ? written.settings : written.outline)?.[key]?.find((x) => x.id === cur.id)
+  return saved || list[at]
 }
 
 export function removeEntry(projectId, where, key, entryId) {

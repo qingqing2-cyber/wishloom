@@ -1,7 +1,7 @@
 # 句式节奏库（Sentence Rhythm）
 
 > AI 写的句子"整齐划一、太顺"，像流水线；人写的句子**长短不均、有呼吸、有停顿、有断裂**。
-> 这是"句子太顺"那条 AI 味的具体解法。供 `deslop` / `human` / `expand` 调用。
+> 这是"句子太顺"那条 AI 味的具体解法。供 `story-deslop` / `human` / `expand` 调用。
 
 ---
 
@@ -61,6 +61,6 @@
 ---
 
 ## 相关
-- 表面去 AI 味 → `skills/deslop`、`anti-ai-checklist.md`
+- 表面去 AI 味 → `skills-novel/story-deslop`、`anti-ai-checklist.md`
 - 深层人味/失控感 → `skills/human`、`human-texture.md`
 - 情绪演出来 → `show-emotion.md`

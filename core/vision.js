@@ -23,6 +23,7 @@ import { accountChat } from './account-channels.js'
 import { looksVision as clineLooksVision } from './cline.js'
 import { friendly } from './errors.js'
 import { reasoningBody, effortOf } from './reasoning.js'
+import { keysOf, withKeyRotation } from './multi-key.js'
 
 /** 单张图最大字节数：超过就不传了，避免一次请求几百 MB 直接被拒。 */
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024
@@ -268,7 +269,7 @@ export async function visionChat({ providerId, model, messages, maxTokens = 4000
   if (!p) throw new Error(`没有这个通道：${providerId}`)
   const m = model || p.model
   if (!m) throw new Error(`通道 ${providerId} 没选模型`)
-  if (!p.apiKey && p.kind !== 'account' && p.needsKey !== false) {
+  if (!keysOf(p).length && p.kind !== 'account' && p.needsKey !== false) {
     throw new Error(`通道 ${providerId} 还没配 key`)
   }
   if (!supportsVision(providerId, m, cfg)) {
@@ -362,6 +363,13 @@ export async function visionChat({ providerId, model, messages, maxTokens = 4000
   const timeout = AbortSignal.timeout(180000)
   const sig = signal ? AbortSignal.any([signal, timeout]) : timeout
 
+  // 多 Key 轮换：Anthropic 走 x-api-key、OpenAI 兼容走 Authorization，两处都拿单把 key。
+  const tryKeys = (fn) => {
+    const keys = keysOf(p)
+    if (!keys.length) return fn(p)
+    return withKeyRotation(keys, (key) => fn({ ...p, apiKey: key }), { providerId })
+  }
+
   if (p.kind === 'anthropic') {
     const sys = msgs.filter((x) => x.role === 'system').map((x) => String(x.content ?? '')).join('\n\n')
     const body = {
@@ -370,23 +378,25 @@ export async function visionChat({ providerId, model, messages, maxTokens = 4000
       messages: anthropicMessages(msgs.filter((x) => x.role !== 'system')),
       ...(sys ? { system: sys } : {}),
     }
-    const r = await fetch(`${base}/v1/messages`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': p.apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify(body),
-      signal: sig,
+    return tryKeys(async (pp) => {
+      const r = await fetch(`${base}/v1/messages`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': pp.apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify(body),
+        signal: sig,
+      })
+      if (!r.ok) {
+        const t = await r.text().catch(() => '')
+        throw new Error(`${pp.label} 返回 ${r.status}：${t.slice(0, 300)}`)
+      }
+      const j = await r.json()
+      const text = (j.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('')
+      return { text, model: m, usage: j.usage || null }
     })
-    if (!r.ok) {
-      const t = await r.text().catch(() => '')
-      throw new Error(`${p.label} 返回 ${r.status}：${t.slice(0, 300)}`)
-    }
-    const j = await r.json()
-    const text = (j.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('')
-    return { text, model: m, usage: j.usage || null }
   }
 
   // 其余都走 OpenAI 兼容的 /chat/completions（Gemini 也支持这个兼容口，
@@ -401,19 +411,21 @@ export async function visionChat({ providerId, model, messages, maxTokens = 4000
     // 不传就用这家配置里的档位（reasoningEffort 优先于老开关 thinkingOff）。
     ...reasoningBody(providerId, reasoningEffort || effortOf(p), model),
   }
-  const r = await fetch(`${base}/chat/completions`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${p.apiKey || 'none'}` },
-    body: JSON.stringify(body),
-    signal: sig,
+  return tryKeys(async (pp) => {
+    const r = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${pp.apiKey || 'none'}` },
+      body: JSON.stringify(body),
+      signal: sig,
+    })
+    if (!r.ok) {
+      const t = await r.text().catch(() => '')
+      throw new Error(`${pp.label} 返回 ${r.status}：${t.slice(0, 300)}`)
+    }
+    const j = await r.json()
+    const text = j?.choices?.[0]?.message?.content ?? ''
+    return { text: String(text), model: j?.model || m, usage: j?.usage || null }
   })
-  if (!r.ok) {
-    const t = await r.text().catch(() => '')
-    throw new Error(`${p.label} 返回 ${r.status}：${t.slice(0, 300)}`)
-  }
-  const j = await r.json()
-  const text = j?.choices?.[0]?.message?.content ?? ''
-  return { text: String(text), model: j?.model || m, usage: j?.usage || null }
 }
 
 /** 列出现在配置里能看图的所有通道（给设置页和剪辑通道用）。 */
@@ -431,7 +443,7 @@ export function listVisionProviders() {
     out.push({
       providerId: id,
       label: p.label,
-      ready: Boolean(p.apiKey) || p.kind === 'account' || p.needsKey === false,
+      ready: keysOf(p).length > 0 || p.kind === 'account' || p.needsKey === false,
       models,
       labels: live?.labels || null,
       model: p.model,

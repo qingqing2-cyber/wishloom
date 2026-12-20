@@ -1,0 +1,17 @@
+{
+  "name": "许愿台",
+  "short_name": "许愿台",
+  "description": "手机连回电脑上的许愿台：对话、看和改小说与短剧项目",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f6f1e7",
+  "theme_color": "#f6f1e7",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

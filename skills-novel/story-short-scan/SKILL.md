@@ -26,11 +26,11 @@ metadata: {"openclaw":{"source":"https://github.com/zenstory-ai/oh-story-claudec
 | **作者提供** | 没有脚本的平台，或作者已有榜单 | 番茄短故事 / 知乎盐言 / 七猫短篇等 |
 | **内置知识** | 用历史实证资料提出待验证选题 | 无法联网、作者也没有数据时 |
 
-命令中的 `scripts/` 相对本 skill 根目录。
+上游脚本命令中的 `scripts/` 相对 skill 根目录（本包未随附采集/聚合脚本，只保留平台参考与手工流程）。
 
 1. 只读所选平台那一份：[点众](references/platform-dianzhong.md) / [黑岩](references/platform-heiyan.md) / [没有脚本的平台](references/manual-rank-input.md)。其中有网址、命令、字段、故障排查、平台分析维度和作者榜单的整理格式。
 2. 每次扫榜新建输出目录 `扫榜/{YYYYMMDD}/`（同日再扫加 `-2`）存本次榜单，不往旧目录追加（聚合会混进旧榜）。脚本自动命名文件，作者榜单按平台参考命名；某平台失败就跳过。对比时读上个日期目录的 `扫榜聚合.md`。
-3. 聚合：`node scripts/aggregate-rank.js {输出目录} --out {输出目录}/扫榜聚合.md --sparse 10 --scale short`。**主会话只读这份聚合**，需要原始简介与人设信息时再抽样：`node scripts/aggregate-rank.js {输出目录} --sample {题材/标签/书名词} --n 5`。
+3. 聚合：用上游 aggregate-rank 聚合脚本（本包未随附）产出 `{输出目录}/扫榜聚合.md`（`--sparse 10 --scale short`）；没有脚本时按平台参考手工汇总。**主会话只读这份聚合**，需要原始简介与人设信息时再从原始榜单手工抽 5 本。
 4. 看聚合的「采集情况」：标了问题（书名没解出来、没采到、详情没取到）的榜单按平台参考排查重采；重采不了就在报告里说明结论不含它。
 5. 作者发来征稿要求：原文存进输出目录的 `征稿要求.md`，题材、字数、截止日期当硬条件。
 

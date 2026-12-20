@@ -88,10 +88,15 @@ test('taskCenterSummary 进度百分比', () => {
   assert.equal(s.progress.pct, 25)
 })
 
-test('deleteRun：单条硬删，能删任意状态，不留痕，不碰项目文件', () => {
+test('deleteRun：单条硬删，能删任意已结束状态，不留痕，不碰项目文件', () => {
   const pid = 'tc-g'
   tc.beginRun(pid, { runId: 'keep', stages: ['ingest'] })
   tc.beginRun(pid, { runId: 'gone', stages: ['ingest'] })
+  // 2026-12-06 审计后的契约：running 的不能直接删，必须先 cancelRun（否则收尾找不到记录）
+  const blocked = tc.deleteRun(pid, 'gone')
+  assert.equal(blocked.deleted, false, 'running 的 run 直接删应被拒')
+  assert.match(blocked.reason, /先点「作废」/)
+  tc.cancelRun(pid, 'gone')
   const r = tc.deleteRun(pid, 'gone')
   assert.equal(r.deleted, true)
   assert.equal(r.runId, 'gone')

@@ -2,7 +2,7 @@
 
 > 比表面"AI 腔"更深的一层。**"AI 味"的本质不是"是不是 AI 写的"，而是"缺少人类的失控感"。**
 > 一句话判断：**AI 写得像"说明书"，人写得像"情绪记录"。**
-> 供 `human` / `expand` / `review` / `character` 调用。与 `deslop` 互补：deslop 治表面文字，本库治深层结构。
+> 供 `human` / `expand` / `story-review` / `character-management` 调用。与 `story-deslop` 互补：deslop 治表面文字，本库治深层结构。
 
 ---
 
@@ -73,6 +73,6 @@ AI 尽量中立；人写作有偏见、情绪判断、不公平的评价。
 
 ## 相关
 - 加人味技能 → `skills/human`
-- 表面去 AI 味（修辞/标点/符号/重复）→ `skills/deslop`、`anti-ai-checklist.md`
+- 表面去 AI 味（修辞/标点/符号/重复）→ `skills-novel/story-deslop`、`anti-ai-checklist.md`
 - 情绪演出来 → `show-emotion.md`　爽点/情绪爆 → `trope-library.md`（虐点/打脸）
-- 人物的偏执点 → `skills/character`
+- 人物的偏执点 → `skills-novel/character-management`

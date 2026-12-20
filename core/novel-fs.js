@@ -215,6 +215,44 @@ function chaptersOf(projectId) {
   return Array.isArray(p.chapters) ? p.chapters : []
 }
 
+const CN_DIGIT = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 }
+
+/** 「第 12 章」「第十二章」「一百零九」→ 数字；认不出返回 NaN。 */
+export function chapterNoFromText(text) {
+  const s0 = String(text || '').trim()
+  const mAr = /第\s*(\d{1,6})\s*[章回话节]/.exec(s0)
+  if (mAr) return Number(mAr[1])
+  const m = /第\s*([零〇一二两三四五六七八九十百千]+)\s*[章回话节]/.exec(s0)
+  const s = m ? m[1] : /^[零〇一二两三四五六七八九十百千]+$/.test(s0) ? s0 : ''
+  if (!s) return Number.NaN
+  let total = 0
+  let number = 0
+  for (const ch of s) {
+    if (ch === '百') { total += (number || 1) * 100; number = 0 }
+    else if (ch === '千') { total += (number || 1) * 1000; number = 0 }
+    else if (ch === '十') { total += (number || 1) * 10; number = 0 }
+    else number = CN_DIGIT[ch] ?? 0
+  }
+  const v = total + number
+  return v > 0 ? v : Number.NaN
+}
+
+/**
+ * 按标题找章纲该归到哪一章：先精确同名，再按「第 N 章」的序号对章名/位置，
+ * 只有唯一命中才认（重名/撞号宁可不绑，留给用户手改）。
+ */
+export function matchChapterByTitle(chapters, title) {
+  const list = Array.isArray(chapters) ? chapters : []
+  const t = String(title || '').trim()
+  if (!t) return null
+  const exact = list.filter((c) => String(c.name || '').trim() === t)
+  if (exact.length === 1) return exact[0]
+  const no = chapterNoFromText(t)
+  if (!Number.isFinite(no)) return null
+  const hits = list.filter((c, i) => chapterNoFromText(c?.name) === no || i + 1 === no)
+  return hits.length === 1 ? hits[0] : null
+}
+
 /* ------------------------------------------------------------------ *
  * front matter
  * ------------------------------------------------------------------ */
@@ -885,10 +923,16 @@ export function writeDocFiles(projectId, doc) {
   }
 
   // 章纲：有 chapter 的写进那一章的文件夹；没有的留在 大纲/章纲/
+  // 没有 chapter 字段的条目先按标题/章序号自动认领到章节（保存章纲时绑对 chapter）。
   const chAll = Array.isArray(outline.chapter) ? outline.chapter : []
   const orphan = []
   const chapters = chaptersOf(projectId)
   const byId = new Map(chapters.map((c) => [String(c.id), c]))
+  for (const it of chAll) {
+    if (String(it.chapter || '').trim()) continue
+    const matched = matchChapterByTitle(chapters, it.title)
+    if (matched) it.chapter = String(matched.id)
+  }
   for (const it of chAll) {
     const id = String(it.chapter || '').trim()
     const c = byId.get(id)

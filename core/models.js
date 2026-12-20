@@ -16,6 +16,7 @@ import { LLM_PROVIDERS } from './llm-providers.js'
 import { magpieChatModels, magpieImageModels, magpieRoutes, MAGPIE_VIDEO_MODELS } from './magpie.js'
 import { loadConfig } from './store.js'
 import { resolve as resolveLocal } from './local-paths.js'
+import { keysOf } from './multi-key.js'
 
 // ------------------------------------------------------------ 非生图模型名单
 /**
@@ -347,7 +348,29 @@ export function resolveImageModel(entry, liveIds) {
   return { model: list[0], changed: true, list }
 }
 
-export async function fetchModels(kind, providerId, apiKey, baseUrl, launchPath) {
+/**
+ * 走代理发请求（2026-12-19）：provider 上填了 proxy 时用 undici 自己的 fetch + ProxyAgent，
+ * 不能把 undici 的 ProxyAgent 传给 Node 全局 fetch（Node 26 会报 invalid onError method）。
+ * agent.close() 等回调把响应体读完再执行。
+ */
+async function withProxyFetch(proxy, fn) {
+  const px = String(proxy || '').trim()
+  if (!px) return fn((url, init) => fetch(url, init))
+  const { fetch: undiciFetch, ProxyAgent } = await import('undici')
+  const agent = new ProxyAgent(px)
+  try {
+    return await fn((url, init) => undiciFetch(url, { ...init, dispatcher: agent }))
+  } finally {
+    try { await agent.close() } catch { /* ignore */ }
+  }
+}
+
+export async function fetchModels(kind, providerId, apiKey, baseUrl, launchPath, opts) {
+  const proxy = typeof opts === 'string' ? opts.trim() : String(opts?.proxy || '').trim()
+  // 2026-12-18：apiKey 可能是多行/逗号分隔的多把 Key（跟 core/multi-key.js 同规则）。
+  // 原样拼进 Authorization 会因含换行让 fetch 抛 "invalid header value"，
+  // 这里统一归一成第一把可用 Key。
+  apiKey = keysOf({ apiKey })[0] || ''
   // 本地 ComfyUI 不填 Key，要从它自己的 /object_info 读真实模型清单，
   // 不能用硬编码 —— 用户往 checkpoints 里丢什么，界面就该列什么。
   if (providerId === 'comfyui') {
@@ -596,21 +619,34 @@ export async function fetchModels(kind, providerId, apiKey, baseUrl, launchPath)
   if (baseUrl) {
     const base = String(baseUrl).replace(/\/+$/, '')
     const cands = [...new Set([`${base}/models`, `${base.replace(/\/v1$/, '')}/v1/models`])]
-    for (const u of cands) {
-      try {
-        const r = await fetch(u, { headers: auth(apiKey) })
-        if (!r.ok) continue
-        const j = await r.json()
-        const ids = (j.data || j.models || []).map((m) => m?.id ?? m?.name ?? m?.model).filter(Boolean)
-        if (!ids.length) continue
-        const keep = KIND_MODEL_RE[kind]
-        const hit = keep ? ids.filter((i) => keep.test(i)) : ids
-        return {
-          ok: true,
-          models: hit.length ? hit : ids,
-          note: hit.length ? `按 ${kind} 过滤后 ${hit.length}/${ids.length}` : '这家没标模型类型，原样全列',
+    try {
+      return await withProxyFetch(proxy, async (fetcher) => {
+        let lastErr = null
+        for (const u of cands) {
+          try {
+            const r = await fetcher(u, { headers: auth(apiKey) })
+            if (!r.ok) { lastErr = new Error(`HTTP ${r.status}`); continue }
+            const j = await r.json()
+            const ids = (j.data || j.models || []).map((m) => m?.id ?? m?.name ?? m?.model).filter(Boolean)
+            if (!ids.length) continue
+            const keep = KIND_MODEL_RE[kind]
+            const hit = keep ? ids.filter((i) => keep.test(i)) : ids
+            return {
+              ok: true,
+              models: hit.length ? hit : ids,
+              note: hit.length ? `按 ${kind} 过滤后 ${hit.length}/${ids.length}` : '这家没标模型类型，原样全列',
+            }
+          } catch (e) { lastErr = e /* 试下一个地址 */ }
         }
-      } catch { /* 试下一个地址 */ }
+        return {
+          ok: false,
+          reason: lastErr
+            ? `拉取模型清单失败（${String(lastErr?.message || lastErr).slice(0, 120)}）`
+            : '这家没有公开的模型清单接口，用内置清单',
+        }
+      })
+    } catch (e) {
+      return { ok: false, reason: e?.message || String(e) }
     }
   }
   return { ok: false, reason: '这家没有公开的模型清单接口，用内置清单' }

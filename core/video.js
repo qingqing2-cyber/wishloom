@@ -20,6 +20,7 @@ import { cloudVideo, cloudTest, cloudProbeCached } from './cloudt4.js'
 import { comyflashVideo, testComyflash } from './comyflash.js'
 import { generateFramepackVideo, testFramepack } from './framepack.js'
 import { generateH3Video, testH3Ncnn } from './h3ncnn.js'
+import { generateTelaVideo, testTelaVideo, telaVideoReady } from './tela-h3.js'
 import { magpieVideoCreate, magpieVideoStatus } from './magpie.js'
 import * as doubaoAcct from './doubao-accounts.js'
 import * as doubaoHost from './doubao-host.js'
@@ -91,11 +92,12 @@ export function listVideoProviders() {
       // 本地通道不需要 API Key：豆包桌面版走本机已登录的豆包，comfyui-video 走本机服务，
       // magpie-video 走本机网关（2026-11-21 新增，免鉴权），
       // comfyui-video-cloud 走云端 T4 隧道（2026-11-26 新增，免鉴权）
-      ready: ['doubao-desktop', 'kling-video', 'comfyui-video', 'comyflash-video', 'comyflash-video-ltx', 'framepack', 'magpie-video', 'comfyui-video-cloud', 'h3-ncnn'].includes(p.kind)
+      ready: ['doubao-desktop', 'kling-video', 'comfyui-video', 'comyflash-video', 'comyflash-video-ltx', 'framepack', 'magpie-video', 'comfyui-video-cloud', 'h3-ncnn', 'tela-h3-ref2va', 'tela-h3-fl2va'].includes(p.kind)
         ? (p.kind === 'doubao-desktop' ? (!!p.headlessPath || doubaoAcct.listAccounts().length > 0)
           : p.kind === 'comfyui-video-cloud' ? Boolean(cloudProbeCached(p.profile || 'kaggle')?.online)
+          : p.kind === 'tela-h3-ref2va' || p.kind === 'tela-h3-fl2va' ? telaVideoReady(p.kind)
           : true)
-        : Boolean(p.apiKey),
+        : keysOf(p).length > 0,
       note: p.note,
       docs: p.docs,
       durations: p.durations || [5],
@@ -314,6 +316,58 @@ export function writeSrt(text, seconds, outPath) {
 
 /* ---------------------------------------------------------------- 主流程 */
 
+/**
+ * 用单把 Key 探当前云端视频通道。
+ * 返回 { result, retry }：retry=true 表示是这把 Key 自身失效（401/403），
+ * 多 Key 时还可以拿下一把再试；其余结果（通 / 404 未开通 / 429 限流）与哪把 Key 无关。
+ */
+async function probeVideoKey(p, key) {
+  const headers = { Authorization: `Bearer ${key}` }
+  if (p.kind === 'siliconflow-video') {
+    const r = await fetch(`${p.baseUrl}/v1/models?type=video`, { headers })
+    const j = await r.json().catch(() => ({}))
+    const ids = (j?.data || []).map((m) => m.id)
+    const has = ids.includes(p.model)
+    const retry = r.status === 401 || r.status === 403
+    return {
+      retry,
+      result: {
+        ok: r.status === 200 && has,
+        detail: r.status !== 200
+          ? `HTTP ${r.status}`
+          : (has ? `在线，${ids.length} 个视频模型可用` : `在线，但列表里没有 ${p.model}`),
+      },
+    }
+  }
+  // 四家异步任务通道：用一次空 content 的提交探「模型开通没开通」，不会真的建任务
+  // （上游对空 content 一律回 400/422，404 才说明模型不存在）。
+  if (p.kind === 'async-video') {
+    const r = await fetch(`${String(p.baseUrl).replace(/\/+$/, '')}${p.submitPath || '/videos/generations'}`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: p.model, prompt: '' }),
+    })
+    if (r.status === 401 || r.status === 403) return { retry: true, result: { ok: false, detail: 'API Key 无效或没权限' } }
+    if (r.status === 404) return { result: { ok: false, detail: `模型 ${p.model} 未开通（去控制台开通）` } }
+    // 400/422 = 参数不全但端点通、模型认；429 = 额度或限速。都算「接口可达」
+    return {
+      result: {
+        ok: r.status < 500,
+        detail: r.status < 500 ? `接口可达（${r.status}），模型已开通` : `上游 ${r.status}，稍后再试`,
+      },
+    }
+  }
+  // 方舟没有列模型的接口，用一次空 content 提交探模型是否开通（不会真的建任务）。
+  const r = await fetch(`${p.baseUrl}/contents/generations/tasks`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: p.model, content: [] }),
+  })
+  if (r.status === 401 || r.status === 403) return { retry: true, result: { ok: false, detail: 'API Key 无效或没权限' } }
+  if (r.status === 404) return { result: { ok: false, detail: `模型 ${p.model} 未开通（去方舟控制台开通 Seedance）` } }
+  return { result: { ok: true, detail: '接口可达，模型已开通' } }
+}
+
 export async function testVideo(providerId) {
   const p = resolveVideoProvider(providerId)
   // 本地 ComfyUI 通道：不要 key，要服务在线 + 三个模型文件都在
@@ -324,45 +378,17 @@ export async function testVideo(providerId) {
   if (p.kind === 'framepack') return testFramepack(p)
   // H3 本地（h3-ncnn-vulkan）：本地可执行文件，免 key，检查 exe + 权重在不在
   if (p.kind === 'h3-ncnn') return testH3Ncnn(p)
-  if (!p.apiKey) return { ok: false, detail: `${p.label} 还没填 API Key` }
-  if (p.kind === 'siliconflow-video') {
-    const r = await fetch(`${p.baseUrl}/v1/models?type=video`, {
-      headers: { Authorization: `Bearer ${p.apiKey}` },
-    })
-    const j = await r.json().catch(() => ({}))
-    const ids = (j?.data || []).map((m) => m.id)
-    const has = ids.includes(p.model)
-    return {
-      ok: r.status === 200 && has,
-      detail: r.status !== 200
-        ? `HTTP ${r.status}`
-        : (has ? `在线，${ids.length} 个视频模型可用` : `在线，但列表里没有 ${p.model}`),
-    }
+  if (p.kind === 'tela-h3-ref2va' || p.kind === 'tela-h3-fl2va') return testTelaVideo(p.kind)
+  const keys = keysOf(p)
+  if (!keys.length) return { ok: false, detail: `${p.label} 还没填 API Key` }
+  // 多 Key：按顺序试，遇到 401/403 换下一把；其余结果直接返回。
+  // 绝不能把含换行的原始 apiKey 拼进 Authorization —— Node fetch 会直接抛 invalid header value。
+  let last = null
+  for (const key of keys) {
+    last = await probeVideoKey(p, key)
+    if (!last.retry) return last.result
   }
-  // 四家异步任务通道：用一次空 content 的提交探「模型开通没开通」，不会真的建任务
-  // （上游对空 content 一律回 400/422，404 才说明模型不存在）。
-  if (p.kind === 'async-video') {
-    const r = await fetch(`${String(p.baseUrl).replace(/\/+$/, '')}${p.submitPath || '/videos/generations'}`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${p.apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: p.model, prompt: '' }),
-    })
-    if (r.status === 404) return { ok: false, detail: `模型 ${p.model} 未开通（去控制台开通）` }
-    if (r.status === 401 || r.status === 403) return { ok: false, detail: 'API Key 无效或没权限' }
-    // 400/422 = 参数不全但端点通、模型认；429 = 额度或限速。都算「接口可达」
-    return {
-      ok: r.status < 500,
-      detail: r.status < 500 ? `接口可达（${r.status}），模型已开通` : `上游 ${r.status}，稍后再试`,
-    }
-  }
-  // 方舟没有列模型的接口，用一次空 content 提交探模型是否开通（不会真的建任务）。
-  const r = await fetch(`${p.baseUrl}/contents/generations/tasks`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${p.apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: p.model, content: [] }),
-  })
-  if (r.status === 404) return { ok: false, detail: `模型 ${p.model} 未开通（去方舟控制台开通 Seedance）` }
-  return { ok: true, detail: '接口可达，模型已开通' }
+  return last.result
 }
 
 /**
@@ -730,10 +756,10 @@ async function asyncVideoStatus(p, id) {
 }
 
 export async function generateVideo(providerId, opts) {
-  const { prompt, imageFile, outPath, srtText, srtPath, signal, onProgress } = opts
+  const { prompt, imageFile, lastFrameFile, outPath, srtText, srtPath, signal, onProgress } = opts
   const p = resolveVideoProvider(providerId)
   // 本地通道不需要 API Key：豆包桌面版走本机已登录的豆包，comfyui-video 走本机服务
-  if (!['doubao-desktop', 'kling-video', 'comfyui-video', 'comfyui-video-cloud', 'comyflash-video', 'comyflash-video-ltx', 'framepack', 'magpie-video', 'h3-ncnn'].includes(p.kind) && !p.apiKey) {
+  if (!['doubao-desktop', 'kling-video', 'comfyui-video', 'comfyui-video-cloud', 'comyflash-video', 'comyflash-video-ltx', 'framepack', 'magpie-video', 'h3-ncnn', 'tela-h3-ref2va', 'tela-h3-fl2va'].includes(p.kind) && !keysOf(p).length) {
     throw new Error(`${p.label} 还没填 API Key，去「设置 → 视频通道」填一下`)
   }  if (!prompt || !String(prompt).trim()) throw new Error('这一镜没有可用的提示词')
   // 豆包画布支持纯文生视频（不需要首帧）；H3 的 ref2va 能纯文字出片（参考图可选），其余通道必须有首帧
@@ -787,6 +813,28 @@ export async function generateVideo(providerId, opts) {
     if (srtPath && srtText) srtH = writeSrt(srtText, seconds, srtPath)
     onProgress?.({ stage: '完成', pct: 100 })
     return { path: r.path, srt: srtH, seconds: Math.round(seconds * 100) / 100, duration }
+  }
+
+  // Tela MiniMax H3 的 Ref2VA / FL2VA：独立于旧的 h3-ncnn 通道，统一经本地 Tela CLI。
+  if (p.kind === 'tela-h3-ref2va' || p.kind === 'tela-h3-fl2va') {
+    const r = await generateTelaVideo(p, {
+      prompt,
+      imageFile,
+      lastFrameFile,
+      refImages: opts.refImages,
+      outPath,
+      width: opts.width,
+      height: opts.height,
+      duration,
+      seed: opts.seed,
+      signal,
+      onProgress,
+    })
+    const seconds = await probeSeconds(r.path, r.seconds || duration)
+    let srtTela = ''
+    if (srtPath && srtText) srtTela = writeSrt(srtText, seconds, srtPath)
+    onProgress?.({ stage: '完成', pct: 100 })
+    return { path: r.path, srt: srtTela, seconds: Math.round(seconds * 100) / 100, duration }
   }
 
   // ComyFlash 引擎（常驻进程，不走 ComfyUI HTTP）
@@ -905,6 +953,11 @@ export async function generateVideo(providerId, opts) {
     }, { providerId: p.id || p.label })
     taskId = r.id
     pp = { ...p, apiKey: r.k }
+  } else if (keys.length === 1) {
+    // 单 Key 也要用归一后的单把：原始 apiKey 可能夹着换行/逗号（比如 "k1\n"），
+    // 直接进 Authorization 会抛 invalid header value。
+    pp = { ...p, apiKey: keys[0] }
+    taskId = await makeTask(pp)
   } else {
     taskId = await makeTask(p)
   }

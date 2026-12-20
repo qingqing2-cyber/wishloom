@@ -111,6 +111,14 @@ export const CHANNEL_SPECS = {
         baseHint: 'https://ai.api.nvidia.com/v1',
         note: 'NVIDIA 那套 genai 接口，模型名直接拼在路径里。',
       },
+      {
+        id: 'agnes-image',
+        kind: 'agnes-image',
+        label: 'Agnes Image（POST /images/generations）',
+        baseHint: 'https://api.agnes-ai.cn/v1',
+        advanced: ['proxy'],
+        note: 'Agnes Image 2.5 Flash：文生图 / 图生图 / 多图合成，1K–4K。国内版地址 https://api.agnes-ai.cn/v1；海外版 https://apihub.agnes-ai.com/v1（国内直连不通，要填代理，如 http://127.0.0.1:7897）。',
+      },
     ],
   },
 

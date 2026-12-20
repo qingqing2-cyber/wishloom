@@ -25,6 +25,7 @@ import { writableOrDataRoot } from '../data-root.js'
 import { normalizeMode } from '../modes.js'
 import { disabledSet } from './skill-switch.js'
 import { allScopes, factoryDefault } from './skill-scope.js'
+import { activeExpertSkillDir as expertSkillDir } from '../experts/index.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PROJECT_ROOT = path.resolve(HERE, '../..')
@@ -209,7 +210,8 @@ function parseSkill(text) {
       if (c <= 0) continue
       const key = line.slice(0, c).trim()
       let val = line.slice(c + 1).trim()
-      if (/^[|>][+-]?$/.test(val)) {
+      const scalar = /^([|>])([+-]?)$/.exec(val)
+      if (scalar) {
         const buf = []
         while (i + 1 < lines.length) {
           const nx = lines[i + 1]
@@ -218,7 +220,26 @@ function parseSkill(text) {
           buf.push(nx.replace(/^\s+/, ''))
           i++
         }
-        val = buf.join('\n').trim()
+        if (scalar[2] !== '+') {
+          while (buf.length && buf[buf.length - 1] === '') buf.pop()
+        }
+        if (scalar[1] === '>') {
+          // YAML 折叠标量（> / >- / >+）：相邻非空行折成空格，空行保留为段落换行。
+          const paras = []
+          let cur = []
+          for (const ln of buf) {
+            if (ln === '') {
+              if (cur.length) { paras.push(cur.join(' ')); cur = [] }
+              paras.push('')
+            } else {
+              cur.push(ln.trim())
+            }
+          }
+          if (cur.length) paras.push(cur.join(' '))
+          val = paras.join('\n').trim()
+        } else {
+          val = buf.join('\n').trim()
+        }
       } else {
         val = val.replace(/^["']|["']$/g, '')
       }
@@ -288,21 +309,68 @@ export async function listSkills(mode = 'drama') {
       }
     }
   }
+  // 当前模式选中的专家包自带的技能（<数据根>/experts/<包>/skills/*）：只在该专家激活时可见
+  // （2026-12-19）。包内技能天然属于这个模式，不参与跨模式归属判断。
+  const expertDir = expertSkillDir(want)
+  if (expertDir) {
+    let names = []
+    try { names = await fs.readdir(expertDir) } catch { names = [] }
+    for (const n of names) {
+      if (seen.has(n)) continue
+      try {
+        const text = await fs.readFile(path.join(expertDir, n, 'SKILL.md'), 'utf8')
+        const { meta } = parseSkill(text)
+        const desc = meta.description || ''
+        const wordsForScore = relevantFor(want)
+        seen.add(n)
+        out.push({
+          name: meta.name || n,
+          dir: n,
+          description: desc,
+          chars: text.length,
+          score: scoreOf(`${n} ${meta.name || ''} ${desc}`, wordsForScore),
+          shared: false,
+          scope: want,
+          home: want,
+          enabled: !off.has(n),
+          expert: true,
+        })
+      } catch { /* 没有 SKILL.md 的目录跳过 */ }
+    }
+  }
   out.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
   return out
 }
-/** 读一个 skill 的正文。找不到时把现有的列出来，省得它瞎猜名字。 */
-export async function readSkill(name, { maxChars = 12000, mode = 'drama' } = {}) {
+/** 校验 skill 内附文件的相对路径；引用文件只能留在该 skill 自己的目录内。 */
+function safeSkillFilePath(file) {
+  const raw = String(file ?? '').trim().replace(/\\/g, '/')
+  if (!raw || raw.startsWith('/') || /^[a-zA-Z]:/.test(raw) || raw.includes('\0')) {
+    throw new Error('skill 附件路径必须是非空的相对路径')
+  }
+  const parts = raw.split('/')
+  if (parts.some((part) => !part || part === '.' || part === '..')) {
+    throw new Error('skill 附件路径不能包含空目录、. 或 ..')
+  }
+  return parts.join('/')
+}
+
+/** 读一个 skill 的正文或其目录内的附属文件。找不到时列出当前模式已有技能。 */
+export async function readSkill(name, { maxChars = 12000, mode = 'drama', file = '' } = {}) {
   const want = String(name || '').trim().toLowerCase()
   if (!want) throw new Error('要给一个 skill 名字，比如 read_skill("manju-shot-video-prompt")')
+  const relativeFile = file ? safeSkillFilePath(file) : ''
   const off = disabledSet(mode)
   const wantMode = normalizeMode(mode)
   const otherMode = wantMode === 'novel' ? 'drama' : 'novel'
   const scopes = allScopes()
   const ownDirs = new Set(skillDirs(wantMode).map((d) => path.resolve(d)))
+  // 当前模式选中的专家包自带的技能目录也算本模式自己的（2026-12-19）。
+  const curExpertDir = expertSkillDir(wantMode)
+  if (curExpertDir) ownDirs.add(path.resolve(curExpertDir))
   // 通用 skill 在另一边的目录里也要能读到 —— 否则「拖到通用」只是界面上好看，
   // Agent 依然读不到（隔离就只做了展示层，这正是这次要修的东西）。
   const dirs = [...skillDirs(wantMode)]
+  if (curExpertDir) dirs.push(curExpertDir)
   for (const d of skillDirs(otherMode)) {
     if (!dirs.some((x) => path.resolve(x) === path.resolve(d))) dirs.push(d)
   }
@@ -335,10 +403,43 @@ export async function readSkill(name, { maxChars = 12000, mode = 'drama' } = {})
           : otherMode
     const scope = scopes[hit] || factoryDefault(hit) || home || 'common'
     if (scope !== 'common' && scope !== wantMode) continue
-    const { meta, body } = parseSkill(text)
+    let resultText = ''
+    if (!relativeFile || relativeFile === 'SKILL.md') {
+      resultText = parseSkill(text).body
+    } else {
+      const skillRoot = path.resolve(dir, hit)
+      const target = path.resolve(skillRoot, relativeFile)
+      const rel = path.relative(skillRoot, target)
+      if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        throw new Error('skill 附件路径必须位于该 skill 目录内')
+      }
+      const rootReal = await fs.realpath(skillRoot)
+      const targetReal = await fs.realpath(target)
+      const realRel = path.relative(rootReal, targetReal)
+      if (realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+        throw new Error('skill 附件不能指向 skill 目录以外')
+      }
+      const st = await fs.stat(targetReal)
+      if (!st.isFile()) throw new Error(`skill 附件不是文件：${relativeFile}`)
+      if (st.size > 10 * 1024 * 1024) throw new Error('skill 附件超过 10MB，拒绝载入')
+      resultText = await fs.readFile(targetReal, 'utf8')
+      if (resultText.includes('\0')) throw new Error('skill 附件不是 UTF-8 文本文件')
+    }
     const clipped =
-      body.length > maxChars ? `${body.slice(0, maxChars)}\n\n（正文太长，这里截到 ${maxChars} 字）` : body
-    return { name: meta.name || hit, description: meta.description || '', text: clipped }
+      resultText.length > maxChars
+        ? `${resultText.slice(0, maxChars)}\n\n（正文太长，这里截到 ${maxChars} 字）`
+        : resultText
+    return {
+      name: m0.name || hit,
+      description: m0.description || '',
+      file: relativeFile || 'SKILL.md',
+      // 这个 skill 的绝对目录。SKILL.md 里常写「从本 skill 根执行 node scripts/…」，
+      // 不把根路径交出来，Agent 只拿到相对路径，脚本就永远跑不起来（2026-12-18）。
+      root: path.join(dir, hit),
+      chars: resultText.length,
+      truncated: resultText.length > maxChars,
+      text: clipped,
+    }
   }
   const all = await listSkills(mode)
   const where = wantMode === 'novel' ? '小说模式（通用 + 小说专用）' : '短剧模式（通用 + 短剧专用）'

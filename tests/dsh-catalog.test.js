@@ -67,8 +67,10 @@ test('P3-1 两个新能力包已注册，工具能按名字找到', async () => 
 test('P3-2 skill 清单按目录归属隔离：短剧看不到小说专用，反之亦然', async () => {
   const home = freshHome('skill')
   const skills = await import('../core/agent/skills.js')
-  const dramaRoot = skills.SKILL_DIRS[0]
-  const novelRoot = skills.NOVEL_SKILL_DIRS[0]
+  // 2026-12-19：不再往仓库 skills/ 里写临时目录 —— 并发跑测试时别的文件正在扫同一个目录，
+  // 会数出多出来的 skill（npm test 偶发 41 !== 42）。改用各自临时数据根的插件目录。
+  const dramaRoot = path.join(home, 'plugins', 'skill')
+  const novelRoot = path.join(home, 'plugins', 'skill-novel')
   const tag = `zz-cat-${Date.now().toString(36)}`
   const dramaName = `${tag}-drama`
   const novelName = `${tag}-novel`
@@ -103,7 +105,9 @@ test('P3-3 用户显式改归属后，skill 跨模式出现（拖过的用户说
   const home = freshHome('scope')
   const skills = await import('../core/agent/skills.js')
   const scope = await import('../core/agent/skill-scope.js')
-  const dramaRoot = skills.SKILL_DIRS[0]
+  // 2026-12-19：不再往仓库 skills/ 里写临时目录 —— 并发跑测试时别的文件正在扫同一个目录，
+  // 会数出多出来的 skill（npm test 偶发 41 !== 42）。改用各自临时数据根的插件目录。
+  const dramaRoot = path.join(home, 'plugins', 'skill')
   const tag = `zz-scope-${Date.now().toString(36)}`
   try {
     makeSkill(dramaRoot, tag, '原本属于短剧')
@@ -130,8 +134,10 @@ test('P3-4 dsh_skill_list：项目模式说了算，ctx.mode=maintain 不能顶�
   const home = freshHome('tool')
   const skills = await import('../core/agent/skills.js')
   const tools = await import('../core/dsh-lite/tools.js')
-  const dramaRoot = skills.SKILL_DIRS[0]
-  const novelRoot = skills.NOVEL_SKILL_DIRS[0]
+  // 2026-12-19：不再往仓库 skills/ 里写临时目录 —— 并发跑测试时别的文件正在扫同一个目录，
+  // 会数出多出来的 skill（npm test 偶发 41 !== 42）。改用各自临时数据根的插件目录。
+  const dramaRoot = path.join(home, 'plugins', 'skill')
+  const novelRoot = path.join(home, 'plugins', 'skill-novel')
   const tag = `zz-tool-${Date.now().toString(36)}`
   try {
     makeSkill(dramaRoot, `${tag}-d`, '短剧那一个')

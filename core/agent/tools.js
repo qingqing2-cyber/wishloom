@@ -22,7 +22,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { app } from 'electron'
 import * as promptLoader from '../prompt-loader.js'
-import { novelRoot } from '../novel-fs.js'
+import { novelRoot, writeCharacters } from '../novel-fs.js'
 import { readProject, writeProject, loadConfig, dataRoot } from '../store.js'
 import {
   generateShots,
@@ -33,16 +33,21 @@ import {
   regenerateShotLines,
   patchCharacter,
   patchChapter,
+  CHARACTER_EDITABLE_FIELDS,
   selectCardVersion,
   generateShotImage,
   generateShotVideo,
   generateShotAudio,
 } from '../project-flow.js'
 import * as manuscript from '../manuscript.js'
-import { chapterPosition, assertChapterName, CHAPTER_ORDER_NOTE } from '../chapter-identity.js'
+import { normalizeMode } from '../modes.js'
+import { chapterPosition, CHAPTER_ORDER_NOTE } from '../chapter-identity.js'
 import * as blueprint from '../blueprint.js'
 import * as threads from '../threads.js'
+import { TOMATO_BROWSER_TOOLS } from './tools-tomato-browser.js'
 import * as library from '../library.js'
+import * as embeddings from '../embeddings.js'
+import { retrievalCfg } from '../retrieval-config.js'
 import * as novelDoc from '../novel-doc.js'
 import { removeDraftWithRecord } from '../jianying/index.js'
 import { deleteFilm as deleteFilmRecord } from '../film.js'
@@ -66,6 +71,9 @@ import { listMgStyles, getMgStyle } from '../mg-styles.js'
 import { listEnabledServers, serverTools, serverCall, serverResources, serverRead } from '../mcp/servers.js'
 import { flowCall as flowBridgeCall, FLOW_ACTIONS } from '../flow/bridge.js'
 import { CAP_TOOLS } from '../dsh-lite/tools.js'
+import { EXPERT_TOOLS } from './tools-expert.js'
+import { activeExpertPackage } from '../experts/index.js'
+import { currentMemberRole } from '../experts/runtime.js'
 import { disabledToolNames, bundleOfTool } from '../dsh-lite/registry.js'
 import { readState } from '../dsh-lite/state.js'
 import { isWriteTool } from './policy.js'
@@ -106,11 +114,34 @@ function field(shot, key) {
   return scriptData(shot)?.[key]
 }
 
-const pickChapter = (p, key) => {
+/**
+ * 按 key 找章节：先精确匹配 id，再精确匹配完整章名，最后才做包含匹配。
+ * 包含匹配命中多章时不瞎选（返回多个，由调用方报错列出候选）。
+ */
+function chapterMatches(p, key) {
   const chs = p?.chapters ?? []
-  if (!key) return chs[0]
+  if (!key) return chs.length ? [chs[0]] : []
   const k = String(key)
-  return chs.find((c) => c.id === k || c.name === k || String(c.name || '').includes(k)) || null
+  const byId = chs.filter((c) => c.id === k)
+  if (byId.length) return byId
+  const exact = chs.filter((c) => String(c.name) === k)
+  if (exact.length) return exact
+  return chs.filter((c) => String(c.name || '').includes(k))
+}
+
+const pickChapter = (p, key) => {
+  const list = chapterMatches(p, key)
+  return list.length === 1 ? list[0] : null
+}
+
+/** 给工具用：返回 { ch } 或 { error }（找不到 / 模糊命中多章都写清原因）。 */
+function pickChapterResult(p, key) {
+  const list = chapterMatches(p, key)
+  if (list.length === 1) return { ch: list[0] }
+  if (!list.length) return { error: `找不到这一章：${key ?? '（没给章）'}` }
+  return {
+    error: `「${key}」匹配到 ${list.length} 章：${list.map((c) => `${c.id}「${c.name}」`).join('、')}。请传完整的章 id 或完整章名。`,
+  }
 }
 
 const findChar = (p, key) =>
@@ -290,11 +321,11 @@ const READ_TOOLS = [
     label: '看有哪些 skill',
     desc:
       '列出这台机器上装好的 skill（一套套成套的做法，比如怎么拆分镜、怎么写视频提示词、怎么修图）。' +
-      '挑不出工具、或不确定某类活该怎么干时，先看这里，再 read_skill 把那一套读进来照着做。' +
-      '**只看得到当前模式自己那套**：短剧模式读 skills/，小说模式读 skills-novel/，两边不互通。',
+      '当前请求已经附带本模式实时可用技能目录；任务匹配描述或用户点名时，无需提醒就主动 read_skill 读正文再做。' +
+      '需要重新查目录时使用本工具。短剧与小说技能按 scope 隔离，标为 common 的技能可跨模式使用。',
     params: {},
     run: async (ctx) => {
-      const mode = ctx?.mode || 'drama'
+      const mode = normalizeMode(ctx?.projectMode || ctx?.mode || 'drama')
       const all = await listSkills(mode)
       const where = mode === 'novel' ? '小说模式（skills-novel/）' : '短剧模式（skills/）'
       const on = all.filter((s) => s.enabled !== false)
@@ -308,11 +339,14 @@ const READ_TOOLS = [
       return ok(`能用 ${on.length} 个 skill${all.length > on.length ? `（另有 ${all.length - on.length} 个被停用）` : ''}`, {
         mode,
         skills: on.map((s) => ({
-          name: s.name,
-          about: clip(s.description || '（这个 skill 没写 description）', 120),
+          name: s.dir,
+          dir: s.dir,
+          displayName: s.name,
+          about: String(s.description || '（这个 skill 没写 description）'),
+          scope: s.scope,
           relevent: s.score > 0 ? (mode === 'novel' ? '跟写作有关' : '跟漫剧有关') : '(可能无关)',
         })),
-        hint: '要看某一个的正文：read_skill({name:"…"})',
+        hint: '按 name/dir 字段调用 read_skill({name:"…"})；displayName 仅用于展示。',
       })
     },
   },
@@ -322,16 +356,31 @@ const READ_TOOLS = [
     label: '读一套做法',
     desc:
       '把一个 skill 的正文读进来（里面有步骤、表格、硬规则、现成的模板），然后照它做。' +
-      '**这是「按某套成熟做法干活」的入口**：拆分镜、写角色描述、写视频提示词、配音、修图，都有对应的 skill。' +
-      '名字不确定就先 list_skills。小说模式读不到短剧那套 skill，反过来也一样。',
-    params: { name: 'skill 名字，例如 manju-shot-video-prompt' },
+      '需要读取该 skill 附带的参考文档时，可传 skill 目录内的相对路径 file（例如 references/pov-guide.md）。' +
+      '**这是「按某套成熟做法干活」的入口**：任务匹配 Skill 适用描述或用户点名时，无需提醒就主动读取并按正文执行。' +
+      'name 使用技能目录调用标识；正文不在当前上下文时重新读取，需要 Skill 内参考文档时传 file 相对路径。',
+    params: {
+      name: 'skill 名字，例如 manju-shot-video-prompt',
+      file: '可选：skill 内相对文件路径，例如 references/pov-guide.md',
+      maxChars: '可选：最多返回多少字，默认 20000（上限 30000）',
+    },
     run: async (ctx, a) => {
       const name = String(a?.name ?? a?.skill ?? '').trim()
       if (!name) return bad('要给名字，例如 read_skill({name:"manju-shot-video-prompt"})')
       try {
-        const s = await readSkill(name, { mode: ctx?.mode || 'drama' })
-        return ok(`skill · ${s.name}`, {
+        const file = String(a?.file ?? '').trim()
+        const mode = normalizeMode(ctx?.projectMode || ctx?.mode || 'drama')
+        // 默认 20000：sepia（1.7 万字）、novel-writing（1.25 万字）这类长 SKILL.md
+        // 按老的 12000 截，末尾的守则整段看不到。最多 30000，单个结果仍在 spill 阈值内。
+        const asked = Number(a?.maxChars)
+        const maxChars = Number.isFinite(asked) && asked > 0 ? Math.max(1000, Math.min(30000, Math.floor(asked))) : 20000
+        const s = await readSkill(name, { mode, file, maxChars })
+        return ok(`skill · ${s.name}${file ? ` / ${file}` : ''}`, {
           about: clip(s.description, 160),
+          file: s.file,
+          root: s.root,
+          chars: s.chars,
+          truncated: s.truncated,
           text: s.text,
         })
       } catch (e) {
@@ -402,7 +451,7 @@ const READ_TOOLS = [
     name: 'project_info',
     kind: 'read',
     label: '看项目总览',
-    desc: '看一眼这个项目的整体情况：多少章、多少角色、多少镜头、每个阶段做到哪了。**每次开工第一条**，别猜。',
+    desc: '看一眼这个项目的整体情况：多少章、多少角色、多少镜头、每个阶段做到哪了。小说项目还返回本书详情（简介、题材等）。**每次开工第一条**，别猜。',
     params: {},
     run: async (ctx) => {
       const p = await readProject(ctx.projectId)
@@ -419,7 +468,11 @@ const READ_TOOLS = [
             characters: (p.characters ?? []).length, shots: shots.length,
             style: p.style, aspectRatio: p.aspectRatio, stage: p.stage,
             images: withImg, videos: withVid, audios: withAud,
+            ...(ctx?.mode === 'novel' ? { detail: novelDoc.readDoc(ctx.projectId).detail } : {}),
           },
+          ...(Array.isArray(p.agent?.formatErrors) && p.agent.formatErrors.length
+            ? { formatErrors: p.agent.formatErrors.slice(-5) }
+            : {}),
         },
       )
     },
@@ -438,12 +491,15 @@ const READ_TOOLS = [
       const off = Math.max(0, Math.floor(Number(a.offset) || 0))
       const lim = Math.max(1, Math.floor(Number(a.limit) || 30))
       const novel = ctx?.mode === 'novel'
+      const disk = novel ? manuscript.refreshChapterChars(ctx.projectId, p).info : null
       const rows = []
       for (const c of all.slice(off, off + lim)) {
-        // 小说模式的正文在 章节/*.md，不在卡上 —— 卡上的 source 永远是空的，
+        // 小说模式的正文在 正文.md，不在卡上 —— 卡上的 source 可能为空，
         // 直接拿它判断会告诉模型「没正文」，然后它就会去写一遍覆盖掉作者的稿子。
-        const onDisk = novel ? manuscript.hasChapterText(ctx.projectId, c.id) : Boolean(String(c.source || '').trim())
-        const chars = novel ? c.chars || 0 : c.chars || String(c.source || '').length
+        const info = disk?.get(String(c.id))
+        const hasSource = Boolean(String(c.source || '').trim())
+        const onDisk = novel ? Boolean(info?.exists || hasSource) : hasSource
+        const chars = novel ? (Number(info?.chars) || 0) : (c.chars || String(c.source || '').length)
         rows.push(
           `第 ${chapterPosition(all, c.id).position} 位｜${c.id}｜${c.name}｜前章 ${chapterPosition(all, c.id).previousId || '无'}｜后章 ${chapterPosition(all, c.id).nextId || '无'}｜${chars} 字｜${(c.shotIds ?? []).length} 镜｜${onDisk ? '有正文' : '**没正文**'}`,
         )
@@ -460,20 +516,23 @@ const READ_TOOLS = [
     label: '读一章正文',
     desc:
       '读一章的正文全文。拆角色、拆分镜、写台词都要先读它。正文很长时会截断并告诉你总字数。' +
-      '（小说模式里读的是 章节/*.md 的手稿，等价于 read_manuscript。）',
-    params: { chapter: '章节 id（如 C01）或名字；不传 = 第一章' },
+      '（小说模式里读的是磁盘手稿，等价于 read_manuscript，可用 offset/limit 分页读全。）',
+    params: {
+      chapter: '章节 id（如 C01）或名字；不传 = 第一章',
+      offset: '小说正文起始字符偏移，默认 0；继续读取时使用上次返回的 nextOffset',
+      limit: '小说正文每次最多返回多少字符，默认 9000，上限 9000',
+    },
     run: async (ctx, a) => {
-      const p = await readProject(ctx.projectId)
-      // 章可以不传（默认第一章），也可以叫 chapterId / ch / chapterName
+      // 章可以不传（默认第一章），也可以叫 chapterId / ch / chapterName。
       const ref = a.chapter ?? a.chapterId ?? a.ch ?? a.chapterName ?? a.id
-      const ch = pickChapter(p, ref)
-      if (!ch) return bad(`找不到这一章：${ref ?? '（没给章）'}。传章名或章 id，不传就写第一章。`)
-      // 双模式：小说项目的正文在磁盘上，短剧项目在卡上的 source 里。
-      // 走错来源的后果不是「读不到」，是「读到空的然后重写一遍」，把作者的稿子盖掉。
-      const novel = ctx?.mode === 'novel'
-      const src = novel
-        ? String(manuscript.readChapterText(ctx.projectId, ch.id) || '').trim()
-        : String(ch.source || '').trim()
+      // 小说统一走磁盘手稿与分页，避免另一个入口只读到长章的前半段。
+      if (ctx?.mode === 'novel') {
+        return NOVEL_TOOLS.find((tool) => tool.name === 'read_manuscript').run(ctx, { ...a, chapter: ref })
+      }
+      const p = await readProject(ctx.projectId)
+      const { ch, error: chapterError } = pickChapterResult(p, ref)
+      if (!ch) return bad(`${chapterError}。传章名或章 id，不传就写第一章。`)
+      const src = String(ch.source || '').trim()
       if (!src) return bad(`「${ch.name}」还没有正文`)
       return ok(`读完了「${ch.name}」，正文 ${src.length} 字`, {
         chapter: { id: ch.id, name: ch.name, chars: src.length, shots: (ch.shotIds ?? []).length },
@@ -513,13 +572,19 @@ const READ_TOOLS = [
       return ok(`读到「${c.name}」`, {
         character: {
           id: c.id, name: c.name, form: c.formLabel || c.form || '', role: c.role || '',
+          aliases: c.aliases ?? [], gender: c.gender || '', tags: c.tags ?? [],
           face: clip(c.face, 400), faceEn: clip(c.faceEn, 400),
           frame: clip(c.frame, 400), frameEn: clip(c.frameEn, 400),
           look: clip(c.look, 300), lookEn: clip(c.lookEn, 300),
           identity: clip(c.identity, 300), identityEn: clip(c.identityEn, 300),
           formDelta: clip(c.formDelta, 300), formDeltaEn: clip(c.formDeltaEn, 300),
           outfit: clip(c.outfit, 200), appearance: clip(c.appearance, 200),
+          props: clip(c.props, 200),
           personality: clip(c.personality, 200), speakingStyle: clip(c.speakingStyle, 200),
+          background: clip(c.background, 400), bio: clip(c.bio, 400), quotes: clip(c.quotes, 400),
+          goal: clip(c.goal, 200), fear: clip(c.fear, 200), want: clip(c.want, 300), arc: clip(c.arc, 300),
+          relations: c.relations ?? [], keyScenes: c.keyScenes ?? [],
+          keepFace: c.keepFace !== false,
           voiceProfile: c.voiceProfile ?? null,
           showcaseZh: clip(c.showcaseZh, 300), showcaseEn: clip(c.showcaseEn, 300),
           forms: (p.characters ?? []).filter((x) => x.identityFrom === c.id || x.id === c.identityFrom).map((x) => x.id),
@@ -543,8 +608,8 @@ const READ_TOOLS = [
     },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
-      const ch = pickChapter(p, a.chapter)
-      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const { ch, error: chapterError } = pickChapterResult(p, a.chapter)
+      if (!ch) return bad(chapterError)
       const ids = (ch.shotIds ?? []).length
         ? ch.shotIds
         : (p.shots ?? []).filter((s) => s.chapterId === ch.id).map((s) => s.id)
@@ -595,8 +660,8 @@ const READ_TOOLS = [
     params: { chapter: '章节 id 或名字；不传 = 第一章' },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
-      const ch = pickChapter(p, a.chapter)
-      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const { ch, error: chapterError } = pickChapterResult(p, a.chapter)
+      if (!ch) return bad(chapterError)
       const shots = (ch.shotIds ?? []).map((id) => (p.shots ?? []).find((s) => s.id === id)).filter(Boolean)
       const rep = auditShots(shots)
       const extra = flowRules(shots, p)
@@ -668,8 +733,8 @@ const WRITE_TOOLS = [
     },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
-      const ch = pickChapter(p, a.chapter)
-      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const { ch, error: chapterError } = pickChapterResult(p, a.chapter)
+      if (!ch) return bad(chapterError)
       const before = (ch.shotIds ?? []).length
       const r = await generateShots(ctx.projectId, {
         chapterId: ch.id,
@@ -778,7 +843,8 @@ const WRITE_TOOLS = [
     name: 'write_character',
     kind: 'text',
     label: '改角色卡字段',
-    desc: '直接改角色卡的某个字段。常用：faceEn（脸）、lookEn（体型）、formDeltaEn（这张形态的服装/年纪增量）、voiceProfile、showcaseZh。**出图真正吃的是英文那几个字段**，中文只给人看。',
+    desc:
+      '直接改角色卡的某个字段。常用：faceEn（脸）、lookEn（体型）、formDeltaEn（这张形态的服装/年纪增量）、voiceProfile、showcaseZh、personality、speakingStyle、appearance、outfit、props、background、bio、quotes、goal、fear、arc、want、aliases、tags、relations、keyScenes、keepFace。**出图真正吃的是英文那几个字段**，中文只给人看。不认识的键会明确列出来，不会假装已改。',
     params: {
       character: '角色名或 id',
       patch: '要改的字段对象',
@@ -787,49 +853,86 @@ const WRITE_TOOLS = [
       const p0 = await readProject(ctx.projectId)
       const c = findChar(p0, a.character ?? a.name)
       if (!c) return bad(`没有这个角色：${a.character ?? a.name}`)
-      if (!a.patch || typeof a.patch !== 'object') return bad('要给 patch 对象')
+      if (!a.patch || typeof a.patch !== 'object' || Array.isArray(a.patch)) return bad('要给 patch 对象')
+      const allowed = new Set(CHARACTER_EDITABLE_FIELDS)
+      const allKeys = Object.keys(a.patch)
+      const knownKeys = allKeys.filter((k) => allowed.has(k))
+      const ignoredKeys = allKeys.filter((k) => !allowed.has(k))
+      if (!knownKeys.length) {
+        return bad(
+          `一个能改的字段都没给。可用：${CHARACTER_EDITABLE_FIELDS.join('、')}` +
+            (ignoredKeys.length ? `（不认识的键：${ignoredKeys.join('、')}）` : ''),
+          { ignored: ignoredKeys },
+        )
+      }
+      const patch = Object.fromEntries(knownKeys.map((k) => [k, a.patch[k]]))
+      const ignoredHint = ignoredKeys.length ? `（这几个键不认识，已忽略：${ignoredKeys.join('、')}）` : ''
       // 候选模式：只把要改的东西交给界面，不写盘。等作者点「采用」再真改。
       if (ctx?.candidateMode) {
-        const kv = Object.entries(a.patch).map(([k, v]) => `${k}：${String(v)}`).join('\n')
-        return ok(`候选：改「${c.name}」的 ${Object.keys(a.patch).join('、')}（还没落库）`, {
+        const kv = Object.entries(patch).map(([k, v]) => `${k}：${typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v)}`).join('\n')
+        return ok(`候选：改「${c.name}」的 ${knownKeys.join('、')}（还没落库）${ignoredHint}`, {
           candidate: {
             kind: 'character',
             characterId: c.id,
             characterName: c.name,
-            patch: a.patch,
+            patch,
             text: kv,
           },
+          ...(ignoredKeys.length ? { ignored: ignoredKeys } : {}),
         })
       }
-      await patchCharacter(ctx.projectId, c.id, a.patch)
-      return ok(`已改「${c.name}」：${Object.keys(a.patch).join('、')}`)
+      await patchCharacter(ctx.projectId, c.id, patch)
+      // 角色镜像 角色/<名>/角色卡.md 同步跟着写（改名会搬目录、清旧目录）
+      if ((ctx?.mode || p0.mode) === 'novel') {
+        try {
+          const p1 = await readProject(ctx.projectId)
+          writeCharacters(ctx.projectId, p1.characters ?? [])
+        } catch (e) {
+          console.error('[write_character] 同步角色镜像失败', e?.message || e)
+        }
+      }
+      return ok(`已改「${c.name}」：${knownKeys.join('、')}${ignoredHint}`, ignoredKeys.length ? { ignored: ignoredKeys } : {})
     },
   },
   {
     name: 'patch_chapter',
     kind: 'text',
     label: '改章节字段',
-    desc: '改章节卡上的字段（名字、正文、时长等）。改正文要小心：分镜是按正文拆的，正文变了分镜就对不上了。',
-    params: { chapter: '章节 id 或名字', patch: '要改的字段对象' },
+    desc: '改章节卡上的字段（name 章名 / source 正文 / summary 概要 / duration 建议时长 / volume 卷号）。小说模式改章名或卷号会连章节文件夹一起搬，正文不会丢。改正文要小心：分镜是按正文拆的，正文变了分镜就对不上了。',
+    params: { chapter: '章节 id 或完整章名', patch: '要改的字段对象（可用：name / source / summary / duration / volume）' },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
-      const ch = pickChapter(p, a.chapter)
-      if (!ch) return bad(`找不到这一章：${a.chapter}`)
-      if (!a.patch || typeof a.patch !== 'object') return bad('要给 patch 对象')
+      const { ch, error: chapterError } = pickChapterResult(p, a.chapter)
+      if (!ch) return bad(chapterError)
+      if (!a.patch || typeof a.patch !== 'object' || Array.isArray(a.patch)) return bad('要给 patch 对象')
+      const allowed = new Set(['name', 'source', 'summary', 'duration', 'volume'])
+      const allKeys = Object.keys(a.patch)
+      const knownKeys = allKeys.filter((k) => allowed.has(k))
+      const ignoredKeys = allKeys.filter((k) => !allowed.has(k))
+      if (!knownKeys.length) {
+        return bad(`一个能改的字段都没给。可用：name、source、summary、duration、volume${ignoredKeys.length ? `（不认识的键：${ignoredKeys.join('、')}）` : ''}`, { ignored: ignoredKeys })
+      }
+      const patch = Object.fromEntries(knownKeys.map((k) => [k, a.patch[k]]))
+      const ignoredHint = ignoredKeys.length ? `（这几个键不认识，已忽略：${ignoredKeys.join('、')}）` : ''
       if (ctx?.candidateMode) {
-        const kv = Object.entries(a.patch).map(([k, v]) => `${k}：${String(v)}`).join('\n')
-        return ok(`候选：改「${ch.name}」的 ${Object.keys(a.patch).join('、')}（还没落库）`, {
+        const kv = Object.entries(patch).map(([k, v]) => `${k}：${String(v)}`).join('\n')
+        return ok(`候选：改「${ch.name}」的 ${knownKeys.join('、')}（还没落库）${ignoredHint}`, {
           candidate: {
             kind: 'chapter',
             chapterId: ch.id,
             chapterName: ch.name,
-            patch: a.patch,
+            patch,
             text: kv,
           },
+          ...(ignoredKeys.length ? { ignored: ignoredKeys } : {}),
         })
       }
-      await patchChapter(ctx.projectId, ch.id, a.patch)
-      return ok(`已改「${ch.name}」：${Object.keys(a.patch).join('、')}`)
+      try {
+        const updated = await patchChapter(ctx.projectId, ch.id, patch)
+        return ok(`已改「${updated.name || ch.name}」：${knownKeys.join('、')}${ignoredHint}`, ignoredKeys.length ? { ignored: ignoredKeys } : {})
+      } catch (e) {
+        return bad(`改不了：${e?.message || e}`)
+      }
     },
   },
   {
@@ -857,31 +960,10 @@ const WRITE_TOOLS = [
     },
   },
   /* ------------------------------------------------------------------
-   * 删章 / 剪映草稿 / 成片 —— 「项目里的东西都要能改」缺的三块（用户 m37418）。
+   * 剪映草稿 / 成片 —— 「项目里的东西都要能改」缺的是这块（用户 m37418）。
    * 都是**掉了就回不来**的动作，所以：先给看清单的工具，删之前跟人确认。
+   * 删章工具统一在 OPS_TOOLS 里（带 confirm + 清章节文件夹/孤儿引用），这里不再重复定义。
    * ------------------------------------------------------------------ */
-  {
-    name: 'delete_chapter',
-    kind: 'text',
-    label: '删章',
-    desc: '删掉一章及章节文件夹，至少留一章。先列章节读取当前完整章名，expectedName 必须完全匹配；按当前审批模式执行。',
-    params: { chapter: '章节 id 或完整章名', expectedName: '必填：最新列表中的完整章名' },
-    run: async (ctx, a) => {
-      const p = await readProject(ctx.projectId)
-      const list = p.chapters || []
-      if (list.length <= 1) return bad('只剩一章了，不能再删')
-      const matches = list.filter((c) => c.id === a.chapter || c.name === a.chapter)
-      if (matches.length !== 1) return bad('请列章节后传入唯一 chapter ID 与当前完整章名。')
-      const ch = matches[0]
-      try {
-        assertChapterName(ch, a.expectedName)
-        const r = manuscript.removeChapter(ctx.projectId, ch.id, { expectedName: a.expectedName })
-        return ok(`删掉了「${ch.name}」`, r)
-      } catch (e) {
-        return bad(`删不了：${e?.message || e}`)
-      }
-    },
-  },
   {
     name: 'list_drafts',
     kind: 'read',
@@ -1113,21 +1195,41 @@ const NOVEL_TOOLS = [
     name: 'read_manuscript',
     kind: 'read',
     label: '读一章正文',
-    desc: '把某一章的正文读进来。接着写、改稿、查前后矛盾之前都要先读。正文很长时会截断并告诉你还剩多少字。',
-    params: { chapter: '章节 id（如 C01）或章名；不传 = 第一章' },
+    desc: '读取磁盘上的章节正文原文，不改稿。长章按 offset/limit 分页；nextOffset 不为 null 时继续读取，按顺序拼接 text 才是完整正文，不得只上传首段。',
+    params: {
+      chapter: '章节 id（如 C01）或章名；不传 = 第一章',
+      offset: '从第几个字符开始读取（从 0 算起），默认 0；下一段用返回的 nextOffset',
+      limit: '每段最多返回的字符数，默认及上限为 9000',
+      backup: 'true = 读上一次覆盖前的旧稿备份（正文.md.bak），不传读当前正文',
+    },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
-      const ch = pickChapter(p, a.chapter)
-      if (!ch) return bad(`找不到这一章：${a.chapter}`)
-      const text = manuscript.readChapterText(ctx.projectId, ch.id)
+      const { ch, error: chapterError } = pickChapterResult(p, a.chapter)
+      if (!ch) return bad(chapterError)
+      const wantBackup = a.backup === true || String(a.backup ?? '').toLowerCase() === 'true'
+      let text = manuscript.readChapterText(ctx.projectId, ch.id, p)
+      if (wantBackup) {
+        const bak = manuscript.readChapterBackup(ctx.projectId, ch.id, p)
+        if (!bak.trim()) return bad(`「${ch.name}」没有旧稿备份（正文.md.bak）`)
+        text = bak
+      }
       if (!text.trim()) return bad(`「${ch.name}」还是空的，还没写`)
+      const offset = Math.min(text.length, Math.max(0, Math.floor(Number(a.offset) || 0)))
+      const limit = Math.max(1, Math.min(9000, Math.floor(Number(a.limit) || 9000)))
+      const page = text.slice(offset, offset + limit)
+      const end = offset + page.length
+      const nextOffset = end < text.length ? end : null
       const st = manuscript.chapterStats(text)
-      return ok(`读完了「${ch.name}」，${st.chars} 字`, {
+      return ok(`「${ch.name}」${wantBackup ? '旧稿备份' : '全文'} ${st.chars} 字，本次读取 ${page.length} 字符${nextOffset === null ? '，已到章末' : `；请用 offset=${nextOffset} 继续读全`}`, {
         chapter: { id: ch.id, name: ch.name, chars: st.chars, paragraphs: st.paragraphs, dialogue: st.dialogue },
-        text:
-          text.length > 9000
-            ? `${text.slice(0, 9000)}\n\n（后面还有 ${text.length - 9000} 字没给。要看后半段，说清楚要哪一段。）`
-            : text,
+        text: page,
+        offset,
+        nextOffset,
+        totalLength: text.length,
+        truncated: nextOffset !== null,
+        backup: wantBackup,
+        // 正文文件绝对路径：去 AI 味脚本要把这个路径当参数传。
+        path: manuscript.chapterFilePath(ctx.projectId, ch.id, p),
       })
     },
   },
@@ -1139,6 +1241,7 @@ const NOVEL_TOOLS = [
       '把一章的正文整篇写进去（**整章覆盖**，不是追加）。写完字数会自动刷到章节卡上。' +
       '写入前系统会按「单章目标字数」校验；不足会拒绝保存并返回当前字数、目标与缺少字数，请补足后重新提交。' +
       '要接着往下写就先 read_manuscript 读出已有内容，拼上新写的，再整篇写回。' +
+      '**写完这一章必须按系统提示第 6 条过 story-deslop 去味**：读 story-deslop 正文与 references/deslop-guide.md，用 shell（cwd 传 read_skill 返回的 root）对返回的 path 跑 check-ai-patterns.js 预检，有命中就改、整章写回再复扫，清零才能推进下一章。' +
       '一次只写一章，写完停下来让作者看。',
 
     params: {
@@ -1147,19 +1250,21 @@ const NOVEL_TOOLS = [
     },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
-      const ch = pickChapter(p, a.chapter)
-      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const { ch, error: chapterError } = pickChapterResult(p, a.chapter)
+      if (!ch) return bad(chapterError)
       const text = String(a.text ?? '')
       if (!text.trim()) return bad('正文是空的，没写')
       const length = manuscript.validateChapterLength(text)
       if (!length.ok) {
         return bad(
           `正文字数不足，系统已拒绝保存：当前 ${length.chars} 字，目标至少 ${length.target} 字，还差 ${length.missing} 字。` +
-          `请补写至至少 ${length.target} 字，再重新调用 write_manuscript 提交完整正文。计数不含空白。`,
-          { length },
+          `请重写本章完整正文至至少 ${length.target} 字，再重新调用 write_manuscript 提交。计数不含空白。`,
+          { code: 'CHAPTER_LENGTH', chapterId: ch.id, length },
         )
       }
       const stats = manuscript.chapterStats(text)
+      const chapterPath = manuscript.chapterFilePath(ctx.projectId, ch.id, p)
+      const nextHint = `按系统提示第 6 条过 story-deslop 去味：用 shell（cwd 传 read_skill 返回的 root）跑 node scripts/check-ai-patterns.js --check --fail-on=review_required --mode=auto "${chapterPath}"；有 review_required/blocking 就按 deslop-guide 改完整章写回再复扫，清零才能推进下一章。`
       if (ctx?.candidateMode) {
         const n = text.trim().split(/\n\s*\n/).filter(Boolean).length
         return ok(`候选：「${ch.name}」正文 ${stats.chars} 字（还没落库，等作者点采用）`, {
@@ -1171,11 +1276,16 @@ const NOVEL_TOOLS = [
             chars: stats.chars,
             paragraphs: n,
           },
+          path: chapterPath,
+          next: nextHint,
         })
       }
       const r = manuscript.writeChapterText(ctx.projectId, ch.id, text)
       return ok(`「${ch.name}」写好了：${r.chars} 字，${r.paragraphs} 段，${r.dialogue} 处对话`, {
         chapter: { id: ch.id, name: ch.name, chars: r.chars },
+        // 写完后要按 story-deslop 跑脚本复扫，路径直接给到。
+        path: chapterPath,
+        next: nextHint,
       })
     },
   },
@@ -1186,11 +1296,15 @@ const NOVEL_TOOLS = [
     desc: '在书里新建一章（空稿）。插在某章后传 after；不存在则报错。返回实际位置、前后章。' + CHAPTER_ORDER_NOTE,
     params: { name: '章名，例如「第 7 章 雨夜」', after: '插在这一章后面（章节 id）；不传 = 加到最后' },
     run: async (ctx, a) => {
-      const ch = manuscript.addChapter(ctx.projectId, {
-        name: String(a.name ?? ''),
-        afterId: String(a.after ?? ''),
-      })
-      return ok(`加了「${ch.name}」（${ch.id}），实际第 ${ch.position} 位；前章 ${ch.previousId || '无'}，后章 ${ch.nextId || '无'}`, { chapter: ch, orderNote: CHAPTER_ORDER_NOTE })
+      try {
+        const ch = manuscript.addChapter(ctx.projectId, {
+          name: String(a.name ?? ''),
+          afterId: String(a.after ?? ''),
+        })
+        return ok(`加了「${ch.name}」（${ch.id}），实际第 ${ch.position} 位；前章 ${ch.previousId || '无'}，后章 ${ch.nextId || '无'}`, { chapter: ch, orderNote: CHAPTER_ORDER_NOTE })
+      } catch (e) {
+        return bad(`加不了：${e?.message || e}`)
+      }
     },
   },
   {
@@ -1198,17 +1312,22 @@ const NOVEL_TOOLS = [
     kind: 'text',
     label: '改章名或概要',
     desc: '改章节卡上的章名和一句话概要。**不改正文** —— 正文用 write_manuscript。',
-    params: { chapter: '章节 id 或章名', name: '新章名（不改就不传）', summary: '这一章的一句话概要（不改就不传）' },
+    params: { chapter: '章节 id 或章名', name: '新章名（不改就不传）', summary: '这一章的一句话概要（不改就不传）', volume: '卷号（可选，改了会搬到对应卷的文件夹）' },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
-      const ch = pickChapter(p, a.chapter)
-      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const { ch, error: chapterError } = pickChapterResult(p, a.chapter)
+      if (!ch) return bad(chapterError)
       const patch = {}
       if (a.name !== undefined) patch.name = a.name
       if (a.summary !== undefined) patch.summary = a.summary
-      if (!Object.keys(patch).length) return bad('没给要改的东西（name / summary 至少给一个）')
-      const r = manuscript.patchChapterMeta(ctx.projectId, ch.id, patch)
-      return ok(`已改「${r.name}」：${Object.keys(patch).join('、')}`)
+      if (a.volume !== undefined) patch.volume = a.volume
+      if (!Object.keys(patch).length) return bad('没给要改的东西（name / summary / volume 至少给一个）')
+      try {
+        const r = manuscript.patchChapterMeta(ctx.projectId, ch.id, patch)
+        return ok(`已改「${r.name}」：${Object.keys(patch).join('、')}`)
+      } catch (e) {
+        return bad(`改不了：${e?.message || e}`)
+      }
     },
   },
   {
@@ -1251,8 +1370,8 @@ const NOVEL_TOOLS = [
           },
         )
       }
-      const ch = pickChapter(p, a.chapter)
-      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const { ch, error: chapterError } = pickChapterResult(p, a.chapter)
+      if (!ch) return bad(chapterError)
       const bp = all.byId[ch.id]
       if (!blueprint.isFilled(bp)) return bad(`「${ch.name}」还没有蓝图。可以用 save_blueprint 现写一份再动笔。`)
       const miss = blueprint.missingRequired(bp)
@@ -1282,8 +1401,8 @@ const NOVEL_TOOLS = [
     },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
-      const ch = pickChapter(p, a.chapter)
-      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const { ch, error: chapterError } = pickChapterResult(p, a.chapter)
+      if (!ch) return bad(chapterError)
       // 八格可能在顶层，也可能被包进 fields / blueprint / data —— 顶层优先，容器兜底。
       // 键名先过一遍别名表（key_events / endState / openingHook 这些也认），
       // 认不出来的键要报回去：以前静默丢掉，界面上就是空格，人以为没存上。
@@ -1301,6 +1420,16 @@ const NOVEL_TOOLS = [
       const missHint = dropped.length ? `（这几个键没认出来，已忽略：${dropped.join('、')}；八格是 ${blueprint.BLUEPRINT_FIELDS.map((f) => f.key).join(' / ')}）` : ''
       if (!Object.keys(patch).length) {
         return bad(`八格一个都没给：用法 {"chapter":"第二章","hook":"…","keyEvents":"…"}${missHint}`)
+      }
+      // 单格超长不再静默截断：明确拒绝并报出哪几格超了、超多少。
+      const maxField = blueprint.BLUEPRINT_FIELD_MAX || 4000
+      const over = Object.entries(patch).filter(([, v]) => String(v).length > maxField)
+      if (over.length) {
+        const labelOf = (k) => blueprint.BLUEPRINT_FIELDS.find((f) => f.key === k)?.label || k
+        return bad(
+          `蓝图每格最多 ${maxField} 字，超长的有：${over.map(([k, v]) => `${labelOf(k)} ${String(v).length} 字`).join('、')}。请精简后再写（本次未保存）。`,
+          { code: 'BLUEPRINT_TOO_LONG', max: maxField, over: over.map(([k, v]) => ({ key: k, chars: String(v).length })) },
+        )
       }
       const cur = blueprint.readBlueprints(ctx.projectId).byId[ch.id] || {}
       const miss = blueprint.missingRequired({ ...cur, ...patch })
@@ -1381,6 +1510,39 @@ const NOVEL_TOOLS = [
     },
   },
   {
+    name: 'patch_thread',
+    kind: 'text',
+    label: '改/收一条伏笔',
+    desc: '按 id 改线索板上的一条伏笔：改名、改备注、改埋设/回收章序，或传 done:true 标成已收。id 用 list_threads 拿。',
+    params: {
+      id: '线索 id（如 T01）',
+      name: '新名字（不改就不传）',
+      note: '新备注（不改就不传）',
+      planted: '第几章埋的（章序数字）',
+      due: '第几章该收（章序数字）',
+      done: 'true = 已收（重新打开传 false）',
+    },
+    run: async (ctx, a) => {
+      const id = String(a.id || '').trim()
+      if (!id) return bad('要给 id（先用 list_threads 看有哪些）')
+      const patch = {}
+      if (a.name !== undefined) patch.name = String(a.name)
+      if (a.note !== undefined) patch.note = String(a.note)
+      if (a.planted !== undefined) patch.planted = Number(a.planted) || 0
+      if (a.due !== undefined) patch.due = Number(a.due) || 0
+      if (a.done !== undefined) {
+        patch.done = a.done === true || ['true', '1', 'yes'].includes(String(a.done).trim().toLowerCase())
+      }
+      if (!Object.keys(patch).length) return bad('没给要改的字段（name / note / planted / due / done 至少一个）')
+      try {
+        const th = threads.patchThread(ctx.projectId, id, patch)
+        return ok(`线索「${th.name}」（${th.id}）已更新${th.done ? '（已收）' : th.due ? `，第 ${th.due} 章该收` : ''}`)
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
+  {
     name: 'search_library',
     kind: 'read',
     label: '查资料库',
@@ -1390,6 +1552,7 @@ const NOVEL_TOOLS = [
     params: {
       query: '要查的词或短句（中文按两字一组切词，别整段贴）',
       limit: '最多几条，默认 5',
+      mode: '检索模式：auto（默认，已有匹配索引时混合）、keyword、semantic、hybrid',
     },
     run: async (ctx, a) => {
       // 模型不同家叫法不同：query / q / keyword / keywords / text 都收。
@@ -1397,14 +1560,55 @@ const NOVEL_TOOLS = [
       const rawQ = a.query ?? a.q ?? a.keyword ?? a.keywords ?? a.text ?? a.term
       const q = String(Array.isArray(rawQ) ? rawQ.join(' ') : rawQ ?? '').trim()
       if (!q) return bad('没拿到关键词：用法 {"query":"枇杷"}（一个词或短句，别整段贴）')
-      const hits = library.search(ctx.projectId, q, Number(a.limit) || 5)
-      if (!hits.length) return bad(`资料库里没有跟「${q}」对得上的。换个说法，或者先让作者放材料进去。`)
-      return ok(`找到 ${hits.length} 条`, {
-        hits: hits.map((h) => ({
-          docId: h.id,
+      const limit = Math.max(1, Math.min(100, Number(a.limit) || 5))
+      const requestedMode = String(a.mode || 'auto').toLowerCase()
+      const mode = ['keyword', 'semantic', 'hybrid', 'auto'].includes(requestedMode) ? requestedMode : 'auto'
+      const keyword = () => library.search(ctx.projectId, q, limit)
+      let rows = []
+      let source = 'keyword'
+      let warning = ''
+      const cfg = retrievalCfg()
+      const space = embeddings.checkSpace(ctx.projectId, cfg)
+      const hasRetrievalKey = Boolean(embeddings.resolveKey(cfg))
+      const canUseSemantic = space.ok && embeddings.status(ctx.projectId).built && hasRetrievalKey
+      const unavailableReason = !space.ok
+        ? (space.code === 'SPACE_NOT_MATCHED' ? '索引与当前检索配置不匹配' : '没有已构建索引')
+        : !hasRetrievalKey
+          ? '检索模型没有 API Key'
+          : '索引没有可用数据'
+      try {
+        if (mode === 'keyword') {
+          rows = keyword()
+        } else if (!canUseSemantic) {
+          rows = keyword()
+          warning = `语义检索不可用，已退回关键词：${unavailableReason}`
+        } else if (mode === 'semantic') {
+          rows = await embeddings.search(ctx.projectId, q, cfg, limit)
+          source = 'semantic'
+        } else {
+          const mixed = await embeddings.hybrid(ctx.projectId, q, cfg, limit, {
+            keywordSearch: (qq, n) => library.search(ctx.projectId, qq, n),
+          })
+          rows = mixed.items
+          source = mixed.semOk ? 'hybrid' : 'keyword'
+          warning = mixed.warning ? `语义检索失败，已退回关键词：${mixed.warning}` : ''
+        }
+      } catch (e) {
+        rows = keyword()
+        source = 'keyword'
+        warning = `语义检索不可用，已退回关键词：${String(e?.message || e)}`
+      }
+      if (!rows.length) {
+        return bad(`资料库里没有跟「${q}」对得上的。换个说法，或者先让作者放材料进去。`, { mode: source, source, warning })
+      }
+      const summary = [`找到 ${rows.length} 条`, `来源：${source}`, warning].filter(Boolean).join('；')
+      return ok(summary, {
+        source,
+        mode: source,
+        warning,
+        hits: rows.map((h) => ({
+          docId: h.docId || h.id,
           title: h.title,
-          // 段号与全文命中数都带上：只给 snippet 的话，模型没法判断「这段是不是通篇在讲」，
-          // 也没法让作者回原文核对（资料库不收录就无法引用）。
           where: h.where || '',
           hits: h.hits || 0,
           snippet: h.snippet,
@@ -1418,12 +1622,12 @@ const NOVEL_TOOLS = [
     label: '体检一章',
     desc:
       '给一章做基础体检：字数、段落数、对话密度、有没有明显的排版问题（比如整章没有分段、' +
-      '一段超过 600 字、对话全挤在一段里）。**只报数字和硬伤，不评价写得好不好**。',
+      '一段超过 600 字、对话全挤在一段里）。字数「偏短」按当前单章目标（targetChapterChars）判断。**只报数字和硬伤，不评价写得好不好**。',
     params: { chapter: '章节 id 或章名；不传 = 第一章' },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
-      const ch = pickChapter(p, a.chapter)
-      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const { ch, error: chapterError } = pickChapterResult(p, a.chapter)
+      if (!ch) return bad(chapterError)
       const text = manuscript.readChapterText(ctx.projectId, ch.id)
       if (!text.trim()) return bad(`「${ch.name}」还是空的`)
       const st = manuscript.chapterStats(text)
@@ -1433,7 +1637,8 @@ const NOVEL_TOOLS = [
       const longPara = paras.find((s) => manuscript.countChars(s) > 600)
       if (longPara) problems.push(`有一段超过 600 字（开头：${longPara.slice(0, 24)}…）`)
       if (st.chars > 400 && st.dialogue === 0) problems.push('全章没有一处引号对话（纯叙述）')
-      if (st.chars < 800) problems.push(`这一章只有 ${st.chars} 字，偏短`)
+      const target = manuscript.targetChapterChars()
+      if (st.chars < target) problems.push(`这一章只有 ${st.chars} 字，偏短（当前单章目标至少 ${target} 字）`)
       return ok(
         problems.length ? `「${ch.name}」有 ${problems.length} 处硬伤` : `「${ch.name}」没有硬伤`,
         { stats: st, problems },
@@ -1541,7 +1746,7 @@ const NOVEL_TOOLS = [
       }
       const h = hits[0]
       const body = String(h.entry.body || '')
-      const cap = Math.max(500, Number(a.maxChars) || 12000)
+      const cap = Math.max(1, Number(a.maxChars) || 12000)
       const cut = body.length > cap
       return ok(
         `${h.groupName}｜「${h.entry.title || '（没标题）'}」（${h.entry.id}，${body.length}字${h.entry._file ? `，文件 ${h.entry._file}` : ''}）\n` +
@@ -1563,6 +1768,8 @@ const NOVEL_TOOLS = [
       id: '要改的那条 id（不传 = 新建）',
       title: '标题',
       body: '正文（可以多行）',
+      chapter: '仅 outline/chapter 用：关联到哪一章（章节 id 或章名）；不传则按标题/章序号自动认领',
+      done: '仅 outline/chapter 用：true/false 表示这一章章纲是否已完成',
     },
     run: async (ctx, a) => {
       const section = String(a.section || 'settings').trim()
@@ -1572,17 +1779,32 @@ const NOVEL_TOOLS = [
       if (!def) return bad(`没有这一组：${group}。可用：${defs.map((d) => `${d.key}（${d.name}）`).join('、')}`)
       const title = a.title === undefined ? undefined : String(a.title)
       const body = a.body === undefined ? undefined : String(a.body)
+      const isChapterOutline = section === 'outline' && group === 'chapter'
+      let chapterId
+      if (a.chapter !== undefined && a.chapter !== null && String(a.chapter).trim() !== '') {
+        if (!isChapterOutline) return bad('chapter 参数只用于 outline/chapter（章纲）分组')
+        const p = await readProject(ctx.projectId)
+        const { ch, error: chapterError } = pickChapterResult(p, String(a.chapter).trim())
+        if (!ch) return bad(chapterError)
+        chapterId = ch.id
+      }
+      const doneVal = a.done === undefined ? undefined : (a.done === true || ['true', '1', 'yes'].includes(String(a.done).trim().toLowerCase()))
       if (!a.id && !String(title ?? '').trim()) return bad('新建一条至少要给 title')
       try {
         if (a.id) {
           const patch = {}
           if (title !== undefined) patch.title = title
           if (body !== undefined) patch.body = body
+          if (chapterId !== undefined) patch.chapter = chapterId
+          if (doneVal !== undefined) patch.done = doneVal
           const item = novelDoc.updateEntry(ctx.projectId, section, group, String(a.id), patch)
-          return ok(`改好了：${def.name}「${item.title || '（没标题）'}」（${item.id}）`, { entry: item })
+          return ok(`改好了：${def.name}「${item.title || '（没标题）'}」（${item.id}）${item.chapter ? `→ ${item.chapter}` : ''}`, { entry: item })
         }
-        const item = novelDoc.addEntry(ctx.projectId, section, group, { title: title || '', body: body || '' })
-        return ok(`新建了：${def.name}「${item.title}」（${item.id}）`, { entry: item })
+        const extra = {}
+        if (chapterId !== undefined) extra.chapter = chapterId
+        if (doneVal !== undefined) extra.done = doneVal
+        const item = novelDoc.addEntry(ctx.projectId, section, group, { title: title || '', body: body || '', ...extra })
+        return ok(`新建了：${def.name}「${item.title}」（${item.id}）${item.chapter ? `→ ${item.chapter}` : ''}`, { entry: item })
       } catch (e) {
         return bad(String(e?.message || e))
       }
@@ -1612,13 +1834,13 @@ const NOVEL_TOOLS = [
     kind: 'text',
     label: '改本书详细',
     desc:
-      '改「本书详细」里的字段（题材、主题、目标读者、人称、叙事视角、基调、文风、节奏结构…）。' +
+      '改「本书详细」里的字段：书名（title）、副题（subtitle）、题材（genre）、风格（style）、一句话简介（logline）、详细简介（synopsis）、目标读者（audience）、预计篇幅（length）、人称（person）、叙事视角（pov）、基调（tone）、参考作品（refs）、卖点（sellpoint）、备注（note）。' +
       '只传要改的键；传空字符串表示清空这一项。',
     params: {
-      patch: '要改的键值对象，键名见 read_book_doc 里的「本书详细」；也接受把这些键直接平铺在参数里',
+      patch: '要改的键值对象（键名：title / subtitle / genre / style / logline / synopsis / audience / length / person / pov / tone / refs / sellpoint / note）；也接受把这些键直接平铺在参数里',
     },
     run: async (ctx, a) => {
-      const allowed = new Set(novelDoc.DETAIL_FIELDS.map((f) => f.key))
+      const allowed = new Set([...novelDoc.DETAIL_FIELDS.map((f) => f.key), ...novelDoc.DETAIL_EXTRA_FIELDS.map((f) => f.key)])
       const raw = a.patch && typeof a.patch === 'object' ? a.patch : a
       const patch = {}
       const ignored = []
@@ -1668,7 +1890,7 @@ const NOVEL_TOOLS = [
         return bad(`资料库里没有 ${id}。现有：${(r.docs || []).slice(0, 12).map((d) => `${d.id}「${d.title}」`).join('；') || '（空）'}`)
       }
       const text = String(library.readDoc(ctx.projectId, id) || '')
-      const cap = Math.max(500, Number(a.maxChars) || 12000)
+      const cap = Math.max(1, Number(a.maxChars) || 12000)
       const cut = text.length > cap
       return ok(
         `「${meta.title || '（没标题）'}」（${id}，${text.length}字${meta.source ? `，来源 ${meta.source}` : ''}）\n` +
@@ -1688,7 +1910,9 @@ const NOVEL_TOOLS = [
     run: async (ctx, a) => {
       try {
         if (a.id) {
-          const d = library.updateText(ctx.projectId, String(a.id), { title: a.title, text: a.text })
+          const payload = { title: a.title, text: a.text }
+          if (a.source !== undefined) payload.source = a.source
+          const d = library.updateText(ctx.projectId, String(a.id), payload)
           return ok(`改好了：资料「${d.title}」${d.chars}字（${d.id}）`, { doc: d })
         }
         const d = library.addText(ctx.projectId, { title: a.title, text: a.text, source: a.source })
@@ -1925,7 +2149,7 @@ const MEMORY_TOOLS = [
               .split(/[,，、\s]+/)
               .filter(Boolean)
       }
-      if (a?.injected !== undefined) patch.injected = Boolean(a.injected)
+      if (a?.injected !== undefined) patch.injected = a.injected
       if (a?.topic !== undefined) patch.topic = String(a.topic)
       try {
         const rec = memory.update(ctx.mode, id, patch)
@@ -2811,10 +3035,13 @@ export const TOOLS = [
   ...OPS_TOOLS,
   ...FS_TOOLS,
   ...ALIAS_TOOLS,
+  ...TOMATO_BROWSER_TOOLS,
   // 只读的搜索（grep / glob）：三个模式都能用，所以不进 MAINTAIN_ONLY。
   ...SEARCH_TOOLS,
   // 能力包（core/dsh-lite）的工具。静态拼进来，因为 BY_NAME 在模块加载时就定型了。
   ...CAP_TOOLS,
+  // 专家团派活工具（2026-12-19）：只在选中了「有成员的专家包」时出现在工具表里（见 toolsForMode/toolByName）。
+  ...EXPERT_TOOLS,
 ]
 
 /**
@@ -2824,6 +3051,26 @@ export const TOOLS = [
  * audit_manuscript / list_manuscript / write_manuscript 都是纯写作的活。
  */
 const NOVEL_ONLY = new Set(NOVEL_TOOLS.map((t) => t.name))
+const TOMATO_BROWSER_ONLY = new Set(TOMATO_BROWSER_TOOLS.map((t) => t.name))
+/** The Tomato publisher may read only the currently selected local novel project. */
+const TOMATO_PUBLISH_LOCAL_READ_ONLY = new Set([
+  'project_info',
+  'list_chapters',
+  'read_chapter',
+  'list_characters',
+  'read_character',
+  'list_manuscript',
+  'read_manuscript',
+  'read_blueprint',
+  'list_threads',
+  'list_doc_entries',
+  'read_doc_entry',
+  'list_library',
+  'read_library_doc',
+  'search_library',
+  'tool_read',
+])
+const TOMATO_PUBLISH_LOCAL_READ_TOOLS = TOOLS.filter((tool) => TOMATO_PUBLISH_LOCAL_READ_ONLY.has(tool.name) && tool.kind === 'read')
 
 /**
  * 只有短剧模式能用的工具名 —— 出图、出视频、配音、剪辑、拆分镜、章板、流程桥。
@@ -2862,6 +3109,9 @@ const DRAMA_ONLY = new Set([
   'flow_gen',
   'list_mgstyles',
   'read_mgstyle',
+  'list_drafts',
+  'delete_draft',
+  'delete_film',
 ])
 
 const BY_NAME = new Map(TOOLS.map((t) => [t.name, t]))
@@ -2961,29 +3211,163 @@ function planModeOn() {
   }
 }
 
-export function toolsForMode(mode = 'drama') {
+/* ── 专家包兼容层（2026-12-19）──────────────────────────────────────────────
+ * 当前模式选中了专家包（core/experts）时：
+ *   · 额外开放少量「文件读写/跑命令」工具（平时只有维护者能用），让 WorkBuddy 专家原文里的
+ *     Read / Write / Edit / Bash / Glob / Grep / Skill 有对应的手能干活；
+ *   · 有成员的专家团才出现 expert_team_dispatch 派活工具。
+ * 只是「选中的专家包在这个模式」时才生效；没选专家包时工具表与以前完全一致。 */
+const EXPERT_EXTRA_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'run_command', 'list_dir'])
+const EXPERT_TEAM_ONLY = new Set(EXPERT_TOOLS.map((t) => t.name))
+
+/**
+ * 专家团主理人（主对话）不能直接用的「成员干活类」工具（2026-12-19 晚）。
+ *
+ * 用户截图：选了「番茄小说全流程写作」团，主理人却自己读设定、写本章蓝图，一次都没派活。
+ * 原因是这些工具还挂在主理人工具表里，模型一顺手就自己干了。主理人的职责是诊断 / 路由 /
+ * 质量门 / 汇总 —— 写正文、写设定、写蓝图、写角色、改稿、拆分镜、出图出片都是成员的活。
+ * 这里按 kind 拿掉（text / write / gen 三类，白名单里的协调类除外）：
+ *   · 工具表里看不见 → 模型不会去调；
+ *   · 真点名调 → toolByName 返回 null，上层回「没有这个工具 + 可用清单（含派活工具）」。
+ * 成员车道（withMemberRole 里的当前角色非空）不受此限制，照常拿全量工具；单人专家也不受限。
+ */
+const TEAM_LEAD_ALLOWED_DOING = new Set([
+  'expert_team_dispatch', 'export_manuscript', 'flow_stage', 'set_progress', 'remember',
+  'dsh_goal_create', 'dsh_goal_update', 'dsh_todo_write', 'dsh_review_tool',
+])
+function leadBlockedTool(t) {
+  if (!t || t.name === 'expert_team_dispatch') return false
+  const k = String(t.kind || '')
+  if (k !== 'text' && k !== 'write' && k !== 'gen') return false
+  return !TEAM_LEAD_ALLOWED_DOING.has(t.name)
+}
+
+/** 当前模式是否选中了专家包（以及是否是有成员的团 / 当前是不是团主理人）。 */
+function expertStateFor(mode, flavor) {
+  if (mode === 'maintain') return { on: false, team: false, lead: false }
+  if (mode === 'novel' && flavor === 'tomato-publish') return { on: false, team: false, lead: false }
+  try {
+    const pkg = activeExpertPackage(mode === 'novel' ? 'novel' : 'drama')
+    const team = Boolean(pkg && pkg.expertType === 'team' && pkg.members.length)
+    let inMemberLane = false
+    try { inMemberLane = Boolean(currentMemberRole()) } catch { inMemberLane = false }
+    return { on: Boolean(pkg), team, lead: Boolean(pkg && team && !inMemberLane) }
+  } catch {
+    return { on: false, team: false, lead: false }
+  }
+}
+
+/**
+ * 这个工具名是不是「专家团主理人不能自己干、必须派给成员」的那类。
+ * 上层拿到 true 时给一句人话提示（派活工具怎么用），而不是只说「没有这个工具」。
+ */
+export function teamLeadBlockedHint(toolName, mode = 'drama', flavor = '') {
+  try {
+    const ex = expertStateFor(mode, flavor)
+    if (!ex.lead) return ''
+    const raw = String(toolName ?? '').trim()
+    const t = BY_NAME.get(raw) || BY_NAME.get(WB_TOOL_ALIASES[raw.toLowerCase()]?.tool || '') || null
+    if (!t || !leadBlockedTool(t)) return ''
+    return `「${t.name}」是专家团成员的专业活，主理人不能自己干：请用 expert_team_dispatch 派给名册里对应的成员。`
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * WorkBuddy 专家原文里的工具名 → 许愿台工具名 + 参数键映射（2026-12-19）。
+ * 只在按原名找不到工具时兜底（BY_NAME 里没有 'Read' 这种大写名）；模型直接写许愿台
+ * 工具名时走原路。参数映射只做键名归一（file_path→path 等），不改语义。
+ */
+const WB_TOOL_ALIASES = {
+  read: { tool: 'read', mapArgs: (a) => ({ ...a, path: a.path ?? a.file_path ?? a.filePath }) },
+  read_file: { tool: 'read', mapArgs: (a) => ({ ...a, path: a.path ?? a.file_path ?? a.filePath }) },
+  write: {
+    tool: 'write_file',
+    mapArgs: (a) => ({ ...a, path: a.path ?? a.file_path ?? a.filePath, text: a.text ?? a.content }),
+  },
+  edit: {
+    tool: 'edit_file',
+    mapArgs: (a) => ({
+      ...a,
+      path: a.path ?? a.file_path ?? a.filePath,
+      old_string: a.old_string ?? a.oldString,
+      new_string: a.new_string ?? a.newString,
+      replace_all: a.replace_all ?? a.replaceAll,
+    }),
+  },
+  bash: { tool: 'shell', mapArgs: (a) => ({ ...a, timeoutMs: a.timeoutMs ?? a.timeout }) },
+  shell: { tool: 'shell', mapArgs: (a) => ({ ...a, timeoutMs: a.timeoutMs ?? a.timeout }) },
+  glob: { tool: 'glob' },
+  grep: { tool: 'grep', mapArgs: (a) => ({ ...a, include: a.include ?? a.glob ?? a.file_pattern }) },
+  skill: { tool: 'read_skill', mapArgs: (a) => ({ ...a, name: a.name ?? a.skill ?? a.skill_name }) },
+  ls: { tool: 'ls' },
+  list_dir: { tool: 'ls', mapArgs: (a) => ({ ...a, path: a.path ?? a.dir ?? a.directory }) },
+}
+
+export function toolsForMode(mode = 'drama', flavor = '') {
   const off = offCapNames()
   const plan = planModeOn()
   const usable = (t) => !off.has(t.name) && !(plan && isWriteTool(t))
   if (mode === 'maintain') return MAINTAIN_ALL.filter(usable)
+  if (mode === 'novel' && flavor === 'tomato-publish') {
+    return [...TOMATO_BROWSER_TOOLS, ...TOMATO_PUBLISH_LOCAL_READ_TOOLS].filter(usable)
+  }
   const novel = mode === 'novel'
-  return TOOLS.filter(
-    (t) => usable(t) && (novel ? !DRAMA_ONLY.has(t.name) : !NOVEL_ONLY.has(t.name)) && !MAINTAIN_ONLY.has(t.name),
-  )
+  const ex = expertStateFor(mode, flavor)
+  return TOOLS.filter((t) => {
+    if (!usable(t)) return false
+    if (EXPERT_TEAM_ONLY.has(t.name)) return ex.team
+    if (TOMATO_BROWSER_ONLY.has(t.name)) return false
+    if (novel ? DRAMA_ONLY.has(t.name) : NOVEL_ONLY.has(t.name)) return false
+    if (MAINTAIN_ONLY.has(t.name)) {
+      if (!(ex.on && EXPERT_EXTRA_TOOLS.has(t.name))) return false
+      return !(ex.lead && leadBlockedTool(t))
+    }
+    if (ex.lead && leadBlockedTool(t)) return false
+    return true
+  })
 }
 
-export function toolByName(name, mode = 'drama') {
-  const t = BY_NAME.get(String(name)) || null
+export function toolByName(name, mode = 'drama', flavor = '') {
+  const raw = String(name ?? '').trim()
+  let t = BY_NAME.get(raw) || null
+  let alias = null
+  if (!t && raw) {
+    // 专家原文的工具名（Read/Write/Edit/Bash/Glob/Grep/Skill…）：按小写查别名表
+    const a = WB_TOOL_ALIASES[raw.toLowerCase()] || null
+    if (a) {
+      t = BY_NAME.get(a.tool) || null
+      alias = a
+    }
+  }
   if (!t) return null
   if (offCapNames().has(t.name)) return null
   // 方案模式：写工具在这里就不存在。返回 null 会让上层回一句「没有这个工具」，
   // 并附上当前能用的清单 —— 模型下一轮就会改成「先写方案」。
   if (planModeOn() && isWriteTool(t)) return null
-  if (mode === 'maintain') return MAINTAIN_ALL.includes(t) ? t : null
-  if (MAINTAIN_ONLY.has(t.name)) return null
-  const novel = mode === 'novel'
-  if (novel && DRAMA_ONLY.has(t.name)) return null
-  if (!novel && NOVEL_ONLY.has(t.name)) return null
+  if (mode === 'maintain') {
+    if (!MAINTAIN_ALL.includes(t)) return null
+  } else if (mode === 'novel' && flavor === 'tomato-publish') {
+    if (!(TOMATO_BROWSER_ONLY.has(t.name) || TOMATO_PUBLISH_LOCAL_READ_TOOLS.includes(t))) return null
+  } else {
+    const novel = mode === 'novel'
+    const ex = expertStateFor(mode, flavor)
+    if (EXPERT_TEAM_ONLY.has(t.name)) {
+      if (!ex.team) return null
+    } else {
+      if (TOMATO_BROWSER_ONLY.has(t.name)) return null
+      if (novel && DRAMA_ONLY.has(t.name)) return null
+      if (!novel && NOVEL_ONLY.has(t.name)) return null
+      if (MAINTAIN_ONLY.has(t.name) && !(ex.on && EXPERT_EXTRA_TOOLS.has(t.name))) return null
+    }
+    // 专家团主理人：成员的「动手」工具一律不给（要派活，不要自己干）。
+    if (ex.lead && leadBlockedTool(t)) return null
+  }
+  // 别名命中：返回同一个工具对象，但带上参数映射函数（execTool 在路径闸与执行前会先映射）。
+  if (alias) {
+    return { ...t, aliasedFrom: raw, __aliasArgs: alias.mapArgs || null }
+  }
   return t
 }
 
@@ -3017,14 +3401,14 @@ function expandWords(words) {
   return out
 }
 
-export function suggestTools(name, mode = 'drama', limit = 3) {
+export function suggestTools(name, mode = 'drama', limit = 3, flavor = '') {
   const raw = String(name || '').toLowerCase().trim()
   if (!raw) return []
   const parts = raw.split(/[^a-z0-9]+/).filter((p) => p.length >= 3)
   if (!parts.length) return []
   const want = expandWords(parts)
   const scored = []
-  for (const t of toolsForMode(mode)) {
+  for (const t of toolsForMode(mode, flavor)) {
     const nm = t.name.toLowerCase()
     if (nm === raw) continue
     const have = nm.split('_')
@@ -3048,8 +3432,8 @@ export function toolKind(name) {
  * 把工具表写成给模型看的说明书。
  * 只写 name / kind / desc / params —— 不写 run，那是代码，模型不需要看。
  */
-export function toolCatalog({ only = null, mode = 'drama' } = {}) {
-  const pool = toolsForMode(mode)
+export function toolCatalog({ only = null, mode = 'drama', flavor = '' } = {}) {
+  const pool = toolsForMode(mode, flavor)
   const list = only ? pool.filter((t) => only.includes(t.name)) : pool
   return list
     .map((t) => {

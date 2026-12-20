@@ -161,7 +161,7 @@ test('4 个元工具：toolCatalog 只多 4 个，kind 分档正确', () => {
   assert.match(cat, /flow_describe（read）/)
   assert.match(cat, /flow_stage（text）/)
   assert.match(cat, /flow_gen（gen）/)
-  assert.ok(TOOLS.length < 60, '工具表不能铺成 41 个能力')
+  assert.ok(FLOW_ACTIONS.every((action) => !TOOLS.some((tool) => tool.name === action.action)), '能力保持经 4 个元工具调用，不铺成独立工具')
   // 真正花钱的外部调用仍是 gen，没被本地能力改档
   assert.equal(toolByName('mcp_call')?.kind, 'gen')
   assert.equal(toolByName('flow_stage')?.kind, 'text')

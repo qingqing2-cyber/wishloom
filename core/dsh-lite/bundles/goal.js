@@ -41,10 +41,9 @@ function cfg() {
     projectId: String(c.projectId ?? ''),
     state: ['active', 'paused', 'done', 'blocked'].includes(c.state) ? c.state : 'idle',
     rounds: Number(c.rounds ?? 0) || 0,
-    // 轮数不再设上限（用户 m36879：「不要设置agent的轮数限制」）。
-    // 老配置里可能还写着 40，那个值只用于界面显示历史，判断里一律不看 ——
-    // 否则「把 112 章整理完」这种长活跑到第 40 轮就被硬停，看着像软件坏了。
-    // 真正的刹车在 runOneLoop 的 noOk / sameKey 和模型预算。
+    // 轮数不设上限（用户 m36879：「不要设置agent的轮数限制」）。
+    // 老配置里可能还写着 40/200，一律不看也不回显 —— 传进来的 maxRounds 直接忽略，
+    // 状态里只报「已跑 N 轮」，不再出现 0/0 或 N/限。
     maxRounds: 0,
     startedAt: c.startedAt ?? null,
     updatedAt: c.updatedAt ?? null,
@@ -67,10 +66,14 @@ function save(patch) {
   return next
 }
 
+function roundText(g) {
+  return `已跑 ${g.rounds} 轮`
+}
+
 function brief(g) {
   if (!g.objective) return '没有设定目标'
   const tag = { active: '进行中', paused: '已暂停', done: '已完成', blocked: '卡住了', idle: '未设' }[g.state] ?? g.state
-  return `${tag}：${clip(g.objective, 80)}（第 ${g.rounds}/${g.maxRounds} 轮）`
+  return `${tag}：${clip(g.objective, 80)}（${roundText(g)}）`
 }
 
 registerBundle({
@@ -100,8 +103,7 @@ registerBundle({
         '不至于跑着跑着跑偏。objective 要写成「什么算做完」，不是「去做什么」——' +
         '「把前 20 章拆完并写出分集大纲」比「处理这本书」有用。',
       params: {
-        objective: '必填。完成标准，一句话',
-        maxRounds: '可选。最多几轮；不填 = 不限轮数，上限 200',
+        objective: '必填。完成标准，一句话（目标不设轮数上限）',
       },
       run: async (_ctx, a) => {
         const objective = clip(String(a?.objective ?? '').trim(), 400)
@@ -113,7 +115,7 @@ registerBundle({
           state: 'active',
           rounds: 0,
           startedAt: new Date().toISOString(),
-          maxRounds: Number(a?.maxRounds ?? MAX_ROUNDS) || MAX_ROUNDS,
+          maxRounds: 0,
         })
         append(dataRoot(), 'goal', { event: 'create', objective })
         return ok(`目标已设定：${clip(objective, 60)}`, g)
@@ -127,7 +129,9 @@ registerBundle({
       params: {},
       run: async () => {
         const g = cfg()
-        return ok(brief(g) + (g.startedAt ? `，开始于 ${ago(g.startedAt)}` : ''), g)
+        const started = g.startedAt ? Date.parse(g.startedAt) : NaN
+        const when = Number.isFinite(started) ? started : Number(g.startedAt)
+        return ok(brief(g) + (Number.isFinite(when) && when > 0 ? `，开始于 ${ago(when)}` : ''), g)
       },
     },
     {
@@ -154,7 +158,7 @@ registerBundle({
         }
         if (action === 'round') {
           const next = save({ rounds: g.rounds + 1 })
-          return ok(`第 ${next.rounds}/${next.maxRounds} 轮`, next)
+          return ok(`第 ${next.rounds} 轮`, next)
         }
         if (action === 'done') {
           const next = save({ state: 'done', blockedHits: 0, blockedReason: '' })
@@ -180,7 +184,7 @@ registerBundle({
         if (action === 'edit') {
           const note = clip(String(a?.note ?? '').trim(), 400)
           if (!note) return bad('edit 要写 note：新的完成标准是什么')
-          return ok('目标已改', save({ objective: note, state: 'active', rounds: 0, blockedHits: 0, blockedReason: '' }))
+          return ok('目标已改', save({ objective: note, state: 'active', rounds: 0, note: '', blockedHits: 0, blockedReason: '' }))
         }
         return bad(`不认识的 action：${action}。只有 round / done / paused / blocked / edit`)
       },

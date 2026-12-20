@@ -48,15 +48,39 @@ function h2Options(options) {
  *   bodyTimeout     响应体两次数据之间的最大空档（流式 SSE 不受影响）
  * 所以「慢但一直在吐字」的长回复不会被误杀，真挂死的才会报错。
  * 调用方可以用 options.timeouts = { connect, headers, body } 覆盖；传 0 表示不设。
+ *
+ * 2026-12-20（用户报障：magpie 供应商一遍遍重试就是出不来结果）：
+ *   headers 从 180s 提到 600s。LLM 通道走的是**非流式**（stream:false），响应头要等
+ *   整段回答生成完才回来 —— 免费推理模型一次吐 1~2 万 token 要 2~4 分钟，实测
+ *   180s 一到 undici 就抛 UND_ERR_HEADERS_TIMEOUT（magpie 账本记 499、ms≈184s），
+ *   fetchRetry 把它当网络抖动无限重试，于是永远出不来结果。
+ *   600s 比 fetchRetry 的单次超时（默认 590s，core/http.js）略大：真挂了时先触发
+ *   我们自己的超时（文案说人话），而不是 undici 的内部码。
+ *   自带 AbortSignal.timeout 的探活/本地服务不受影响：signal 照常先掐。
  */
-const DEFAULT_TIMEOUTS = { connect: 20_000, headers: 180_000, body: 300_000 }
+const DEFAULT_TIMEOUTS = { connect: 20_000, headers: 600_000, body: 300_000 }
+
+function envMs(name, fallback) {
+  const v = Number(process.env[name])
+  return Number.isFinite(v) && v > 0 ? v : fallback
+}
+
+/** 当前生效的默认超时（毫秒）。每次现读环境变量，测试可以中途改。 */
+export function defaultTimeouts() {
+  return {
+    connect: envMs('MANJU_NET_CONNECT_TIMEOUT_MS', DEFAULT_TIMEOUTS.connect),
+    headers: envMs('MANJU_NET_HEADERS_TIMEOUT_MS', DEFAULT_TIMEOUTS.headers),
+    body: envMs('MANJU_NET_BODY_TIMEOUT_MS', DEFAULT_TIMEOUTS.body),
+  }
+}
 
 function timeoutOptions(options) {
+  const d = defaultTimeouts()
   const t = options?.timeouts || {}
-  const pick = (v, d) => (v === 0 ? 0 : Number(v ?? d))
-  const connect = pick(t.connect, DEFAULT_TIMEOUTS.connect)
-  const headers = pick(t.headers, DEFAULT_TIMEOUTS.headers)
-  const body = pick(t.body, DEFAULT_TIMEOUTS.body)
+  const pick = (v, def) => (v === 0 ? 0 : Number(v ?? def))
+  const connect = pick(t.connect, d.connect)
+  const headers = pick(t.headers, d.headers)
+  const body = pick(t.body, d.body)
   const out = {}
   // undici 里 0 = 不超时；不想要这个键就干脆别写
   if (connect > 0) out.connect = { timeout: connect }

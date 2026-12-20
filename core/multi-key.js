@@ -92,15 +92,17 @@ function loadState() {
 
 function saveState(s) {
   const f = STATE_FILE()
+  // 2026-12-19 审计：原来 catch 里又调了一次 Date.now() 去拼 unlink 路径 —— 跟上面
+  // 创建的临时文件名对不上，失败时永远删不掉残留。先把 tmp 存下来。
+  const tmp = `${f}.tmp-${process.pid}-${Date.now().toString(36)}`
   try {
     mkdirSync(dirname(f), { recursive: true })
     // 原子写：半截 JSON 会让下一次 loadState 直接回落到空状态，
     // 「上次用哪个 key / 谁在冷却」全丢，用户会看到刚冷却完的 key 又被拿去撞墙。
-    const tmp = `${f}.tmp-${process.pid}-${Date.now().toString(36)}`
     writeFileSync(tmp, JSON.stringify(s, null, 2), 'utf8')
     renameSync(tmp, f)
   } catch (e) {
-    try { unlinkSync(`${f}.tmp-${process.pid}-${Date.now().toString(36)}`) } catch { /* 尽力 */ }
+    try { unlinkSync(tmp) } catch { /* 尽力 */ }
     /* 状态文件写不进去不影响主流程 */
   }
 }
@@ -157,8 +159,18 @@ export function orderKeys(providerId, keys) {
  * @param {(key: string) => Promise<any>} fn 用单个 key 执行的函数
  * @param {object} opts { providerId, onExhaust, maxTry }
  */
+/** 截断不是 key 失效：即使文案碰巧带「用完 / 上限」这类词也不能当额度问题轮换（A3）。 */
+function isTruncatedError(e, msg) {
+  return e?.code === 'TRUNCATED' || /输出被截断|TRUNCATED/.test(String(msg || ''))
+}
+
 export async function withKeyRotation(keys, fn, { providerId, onExhaust, maxTry } = {}) {
-  const list = keys.slice(0, Math.max(1, maxTry || keys.length || 1))
+  // 2026-12-19 审计：原来 orderKeys() 全仓 0 调用 —— markKeyExhausted / markKeyOk
+  // 写进 multi-key-state.json 的冷却与「上次成功」信息从来没人读，冷却中的 key
+  // 下次还是第一个被试。统一在这里排序，所有调用点（llm/image/tts/video/vision/
+  // embeddings）一次到位：冷却中的排最后、上次成功的排最前。
+  const ordered = orderKeys(providerId, Array.isArray(keys) ? keys : [])
+  const list = ordered.slice(0, Math.max(1, maxTry || ordered.length || 1))
   if (!list.length) throw new Error('这个通道还没有可用的 API Key')
   const fails = []
   for (const key of list) {
@@ -168,9 +180,15 @@ export async function withKeyRotation(keys, fn, { providerId, onExhaust, maxTry 
       return r
     } catch (e) {
       const msg = String(e?.message || e || '')
+      // 输出被截断（TRUNCATED）跟哪把 key 无关：不轮换、不冷却、不记额度用尽，
+      // 直接把带 code 的原错误抛给调用方（Agent 靠 code 走「拆小重写」分支）。
+      if (isTruncatedError(e, msg)) {
+        if (e && typeof e === 'object' && !e.code) e.code = 'TRUNCATED'
+        throw e
+      }
       const exhausted = KEY_EXHAUST_PATTERN.test(msg)
       if (exhausted) {
-        fails.push({ key: maskKey(key), why: msg, tag: '额度用尽' })
+        fails.push({ key: maskKey(key), why: msg, tag: '额度用尽', code: String(e?.code || '') })
         markKeyExhausted(providerId, key, msg, 10)
         onExhaust?.({ key, reason: msg })
         continue
@@ -182,10 +200,14 @@ export async function withKeyRotation(keys, fn, { providerId, onExhaust, maxTry 
   const byTag = {}
   for (const f of fails) (byTag[f.tag] = byTag[f.tag] || []).push(f.why)
   const parts = Object.entries(byTag).map(([t, arr]) => `${t}（${arr.length} 个）`)
-  throw new Error(
+  const err = new Error(
     `填了 ${list.length} 个 Key，连着试都没通 —— ${parts.join('、')}。` +
     '检查这些 Key 的额度/有效期，或把额度用尽的从设置里删掉。'
   )
+  // 所有 key 都是同一类带 code 的错误时，把 code 保留到汇总错误上，别在汇总时丢掉。
+  const codes = new Set(fails.map((f) => f.code).filter(Boolean))
+  if (codes.size === 1) err.code = [...codes][0]
+  throw err
 }
 
 /** 掩码显示 key（日志/界面用，别把完整 key 打出来）。 */

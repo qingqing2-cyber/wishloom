@@ -55,7 +55,8 @@ export function parseLineEmotion(text) {
 
 /** 一句 → 完整 TTS 参数。voiceId 从角色槽透传，不在这里选音色。 */
 export function voiceParamsFor(line, { voiceId = '', emotion = null, overrides = {} } = {}) {
-  const parsed = emotion ? { emotion: s(emotion), source: 'explicit', text: s(line) } : parseLineEmotion(line)
+  const detected = parseLineEmotion(line)
+  const parsed = emotion ? { ...detected, emotion: s(emotion), source: 'explicit' } : detected
   const base = EMOTION_PRESETS[parsed.emotion] || EMOTION_PRESETS['平静']
   const o = obj(overrides)
   return {
@@ -83,23 +84,39 @@ export function buildEmotionTrack(shots, { voiceMap = {}, defaultVoice = '' } = 
   const cues = []
   arr(shots).forEach((raw, i) => {
     const sh = obj(raw)
-    const dur = typeof sh.duration === 'number' && Number.isFinite(sh.duration) ? sh.duration : 3
-    const line = s(sh.line ?? sh.dialogue ?? sh.narration ?? sh.旁白 ?? sh.台词)
-    const who = s(sh.speaker ?? sh.character ?? sh.who ?? '')
-    const voiceId = map[who] || defaultVoice
-    if (line.trim()) {
+    const dur = typeof sh.duration === 'number' && Number.isFinite(sh.duration) ? Math.max(0, sh.duration) : 3
+    const entries = Array.isArray(sh.lines) && sh.lines.length ? sh.lines : [{ text: sh.line ?? sh.dialogue ?? sh.narration ?? sh.旁白 ?? sh.台词, who: sh.speaker ?? sh.character ?? sh.who }]
+    const weight = entries.reduce((total, entry) => total + s(entry?.text).trim().length, 0)
+    let offset = 0
+    entries.forEach((entry, lineIndex) => {
+      const line = s(entry?.text)
+      const who = s(entry?.who ?? entry?.speaker ?? '')
+      if (!line.trim()) return
+      const duration = weight ? dur * line.trim().length / weight : 0
+      const voiceId = entry.voice || map[who] || defaultVoice
       cues.push({
         shotId: s(sh.id ?? sh.shotId ?? `S${String(i + 1).padStart(2, '0')}`),
-        at: Math.round(at * 100) / 100,
-        duration: dur,
+        lineIndex,
+        at: Math.round((at + offset) * 100) / 100,
+        duration: Math.round(duration * 100) / 100,
         speaker: who,
         line: line.trim(),
-        ...voiceParamsFor(line, { voiceId }),
+        ...voiceParamsFor(line, { voiceId, emotion: entry.emotion || null, overrides: entry.voiceParams || {} }),
       })
-    }
+      offset += duration
+    })
     at += dur
   })
   return { totalSeconds: Math.round(at * 100) / 100, cues }
+}
+
+export function speechParamsFor(line, { baseRate = '' } = {}) {
+  const entry = obj(line)
+  if (!entry.voiceParams && !entry.emotion) return { text: s(entry.text), rate: baseRate, emotion: '' }
+  const params = voiceParamsFor(entry.text, { emotion: entry.emotion || entry.voiceParams?.emotion, overrides: entry.voiceParams })
+  const speed = (value) => typeof value === 'number' ? value : 1 + (Number.parseFloat(value) || 0) / 100
+  const percent = Math.round((speed(baseRate) * speed(params.rate) - 1) * 100)
+  return { ...params, rate: (percent >= 0 ? '+' : '') + percent + '%' }
 }
 
 /** 摘要：情绪分布 / 用了哪些音色 / 总停顿。 */

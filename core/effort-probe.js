@@ -29,6 +29,7 @@
 import { loadConfig, patchConfig } from './store.js'
 import { fetchRetry } from './http.js'
 import { EFFORTS } from './reasoning.js'
+import { firstKey } from './multi-key.js'
 
 /** 探测用的最小对话。要它回一个字，token 花销可以忽略。 */
 const PROBE_MESSAGES = [
@@ -117,6 +118,8 @@ export function candidatesFor(effort) {
 async function probeOne(p, model, cand, signal) {
   const base = String(p.baseUrl || '').replace(/\/+$/, '')
   const url = `${base}/chat/completions`
+  // 多行/逗号/数组形态的 apiKey 归一成第一把再进 header
+  const key = firstKey(p) || 'none'
   const body = {
     model,
     messages: PROBE_MESSAGES,
@@ -132,7 +135,7 @@ async function probeOne(p, model, cand, signal) {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          authorization: `Bearer ${p.apiKey || 'none'}`,
+          authorization: `Bearer ${key}`,
         },
         body: JSON.stringify(body),
       },

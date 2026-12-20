@@ -219,6 +219,10 @@
       <button class="nav-item on" data-view="manuscript"><i class="ni"></i>正文</button>
     </nav>
     <div class="nav-foot">
+      <button id="btn-tomato-writer" class="rail-btn wide" type="button" title="在软件内打开番茄作家专区，登录状态会保存在本机">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8C7 5 3 9 3 14c0 4 4 7 9 7s9-3 9-7c0-5-4-9-9-6Z"/><path d="m8 4 4 4 4-4M12 8V2"/></svg>
+        番茄作家专区
+      </button>
       <!-- 回主页：位置和短剧模式一模一样（左栏最下面第一个），图标也一样。
            早先它挂在顶栏右上角，跟「换一本」的下拉挤在一排 —— 那是「有位置就放」
            的位置，不是人找它的位置。短剧那边人已经养成「左下角第一个」的习惯，
@@ -253,6 +257,8 @@
   <div id="nm-nav-resizer" title="拖动调整导航宽度，双击复位"></div>
 
   <main id="nm-main">
+    <!-- 收起右栏后的展开把手：只在 agent-folded 时由 applyAgentFold() 显示 -->
+    <button id="btn-unfold-agent" class="nm-unfold-agent" type="button" title="展开 Agent 区" hidden>‹ Agent</button>
 
     <!-- 本书详情：书名、风格、简介等 -->
     <section class="view" data-view="detail">
@@ -386,7 +392,10 @@
           <header class="editor-head">
             <input id="ch-vol" class="ch-vol" type="number" min="1" step="1" title="这一章属于第几卷（改完会把文件夹搬到对应的「第N卷」下面）" />
             <input id="ch-name" class="ch-name" placeholder="章名" />
+            <span id="ch-selected-stat" class="ch-selected-stat" aria-live="polite" hidden></span>
             <span id="ch-stat" class="ch-stat"></span>
+            <button id="btn-ch-copy" class="btn ghost mini" type="button" title="复制整章正文">复制</button>
+            <button id="btn-ch-restore-backup" class="btn ghost mini" type="button" title="用上一版备份（正文.md.bak）替换当前正文；现在的正文会留作新的备份">恢复上一版</button>
             <button id="btn-ch-save" class="btn ghost mini" title="把这一章立刻存盘（平时也会自动保存，Ctrl+S 也行）">保存</button>
             <button id="btn-ch-del" class="btn ghost mini" title="删掉这一章（正文文件一起删）">删章</button>
           </header>
@@ -403,6 +412,7 @@
               </div>
               <button id="btn-rescue" class="btn ghost mini" title="写不下去时用：让它给岔路，不写正文">卡文急救</button>
               <button id="btn-revision" class="btn ghost mini" title="导出带修改建议的 Word（书根/导出/）">修改稿</button>
+              <button id="btn-manuscript-export" class="btn ghost mini" title="把所有已写章节导出成一个 TXT 文件">导出全文</button>
               <!-- 文本模型线：这三个键不经过 Agent，点一下就是一次调用。
                    Agent 那条线要带工具表、带历史、带记忆，一轮几十秒；写一章、
                    查一次矛盾、照意见改一遍都是「一次就完」的活，走这条快得多。 -->
@@ -448,10 +458,11 @@
         <option value="full">全自动</option>
       </select>
       <button id="btn-agent-reset" class="btn ghost mini" title="清掉这个项目的对话记录">重置</button>
+      <button id="btn-fold-agent" class="pane-fold" type="button" title="收起 Agent 区，把宽度还给正文">›</button>
     </header>
 
     <!-- 能力卡：目标 / 子任务 / 清单 / 下一步 / 用量。挂在消息区外面，
-         renderMessages 整块重画也清不掉（同 #nm-tracebar 的理由）。 -->
+         renderMessages 整块重画也清不掉（常驻 DOM，不随消息区重画）。 -->
     <div id="nm-cap-side" class="cap-side" hidden></div>
 
     <div id="nm-messages" class="messages">
@@ -468,7 +479,13 @@
 
 
     <div class="composer">
+      <div id="agent-image-preview" class="composer-image-preview" hidden></div>
       <textarea id="input" rows="3" placeholder="跟小说家说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+      <div class="composer-image-tools">
+        <button id="agent-image-pick" class="btn ghost mini" type="button" title="选择图片，也可以粘贴或拖入图片">＋ 图片</button>
+        <span>支持粘贴 / 拖入，最多 6 张</span>
+        <input id="agent-image-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+      </div>
       <div id="queue-box" class="queue-box" hidden>
         <button id="queue-head" class="queue-head" type="button">
           <i class="queue-icon"></i>
@@ -752,6 +769,8 @@
       <button class="sn-item" type="button" data-cat="market">插件市场</button>
       <button class="sn-item" type="button" data-cat="mcp">MCP</button>
       <button class="sn-item" type="button" data-cat="presets">Agent 预设</button>
+      <button class="sn-item" type="button" data-cat="experts">专家包</button>
+      <button class="sn-item" type="button" data-cat="remote">手机连接</button>
       <button class="sn-item" type="button" data-cat="memory">记忆</button>
       <!-- 上下文压缩：与短剧模式同一个页面 —— 整页 iframe 内嵌 bili 自己的 Web UI，
            所以两边看到的是同一份压缩状态、同一套页签。两模式共用同一份 bili 实例。 -->
@@ -857,6 +876,13 @@
           </div>
           <input id="cfg-agent-max-tool-calls" type="number" min="0" step="1" placeholder="0 = 不限"
                  style="width:110px;flex:none;margin-top:0" title="0 表示不限；正数表示这一轮最多执行多少个工具动作。" />
+        </div>
+        <div class="sw-row">
+          <div class="sw-text">
+            <b>子任务默认自动放行</b>
+            <span>子任务（含专家团成员）内部遇到需要确认的写入/生成动作时，由程序自动批准，不再停下等主对话点头（默认开）。关掉就回到「停下交回主对话，由人确认」。</span>
+          </div>
+          <label class="tg"><input type="checkbox" id="cfg-agent-subagent-auto-approve" /><span></span></label>
         </div>
       </section>
 
@@ -1084,6 +1110,9 @@
             <label>Base URL<input id="set-llm-base" type="text" placeholder="https://..." /></label>
             <label>模型<select id="set-llm-model-select" data-mp data-mp-kind="llm"></select></label>
             <div class="row" style="margin-top:2px">
+              <button id="btn-manage-novel-llm-models" class="btn ghost mini" type="button" title="挑这家供应商里哪些模型进「模型」下拉，也能手动加/删模型">模型管理</button>
+            </div>
+            <div class="row" style="margin-top:2px">
               <span class="hint" style="margin:0">思考强度</span>
               <button id="btn-probe-llm-effort" class="btn ghost mini" type="button" style="margin-left:auto" title="实测这个模型到底认哪几档（每档一次请求，只花几个 token）">实测</button>
               <select id="set-llm-effort" class="mini-select" title="实测优先；没测过按通道出厂表"></select>
@@ -1151,6 +1180,34 @@
         <div id="skill-status" class="hint" style="margin-bottom:8px"></div>
         <div id="skill-list" class="skill-list"></div>
         <input id="skill-file" type="file" accept=".md,.markdown,.json,.txt" hidden />
+      </section>
+
+      <!-- 专家包（2026-12-19）：小说模式自己的专家 / 专家团。这里只列「装到小说模式」的包，
+           与短剧模式的专家包互不相通；选哪个用哪个，不选就回到 Agent 预设。 -->
+      <section class="settings-section wide" data-cat="experts">
+        <div class="section-head">
+          <h3>专家包（小说模式）</h3>
+        </div>
+        <p class="hint" style="margin:0 0 10px">
+          把 WorkBuddy 的专家 / 专家团包（带 <code>.codebuddy-plugin/plugin.json</code> 的 zip 或文件夹）装进来直接用。
+          <b>这里只管小说模式</b>：短剧模式的专家包在短剧页的设置里装，两边互不相通。
+          <b>选哪个就用哪个</b>：点「使用这个」后右栏「谁在干活」变成这位专家；点「取消使用」或改选一个预设就回到普通预设。
+          专家团的主理人会把活派给成员（成员在独立对话车道里执行，结论回传主理人）。
+        </p>
+        <div id="experts-panel-novel"></div>
+      </section>
+
+      <!-- 手机连接（2026-12-20）：与短剧设置页同一份实现（renderer/remote-ui.js）。 -->
+      <section class="settings-section wide" data-cat="remote">
+        <div class="section-head">
+          <h3>手机连接</h3>
+        </div>
+        <p class="hint" style="margin:0 0 10px">
+          手机连上电脑后，可以跟电脑上同一个 Agent 对话、看执行过程、审批，在手机上接着写章节、改大纲 / 角色 / 设定，
+          也能看短剧项目的分镜和图片视频。<b>数据都留在这台电脑上</b>，电脑关机或软件没开就连不上。
+          <b>只配对你自己信任的手机</b>；不想用了随时在下面点「吊销」。
+        </p>
+        <div id="remote-panel-novel"></div>
       </section>
 
       <!-- 插件：文件型插件（plugins/<类型>/ 里的 .tool.js / .umd.js / .ext.js / .agent.zip）。
@@ -1496,27 +1553,18 @@
         </div>
 
         <div class="sw-row">
-          <div class="sw-text"><b>模拟平台</b><span>只在调试时用：让软件以为自己跑在别的系统上。</span></div>
-          <select id="cfg-dev-platform" class="mini-select">
-            <option value="actual">实际平台</option>
-            <option value="win32">Windows</option>
-            <option value="darwin">macOS</option>
-            <option value="linux">Linux</option>
-          </select>
-        </div>
-
-        <div class="sw-row">
           <div class="sw-text"><b>首次使用引导</b><span>重置短剧模式的引导标记（引导页只在短剧模式有）。</span></div>
           <button id="btn-reset-wizard" class="btn ghost mini" type="button">重置引导标记</button>
         </div>
 
         <!-- 2026-12-06 按用户要求去掉「更新说明」一行。 -->
 
-        <h3 style="margin-top:20px">自定义更新源</h3>
-        <p class="hint" style="margin:0 0 8px">留空则用内置地址。改完下次启动检查更新时生效。</p>
+        <h3 style="margin-top:20px">DSH 网页地址</h3>
+        <p class="hint" style="margin:0 0 8px">「打开 DSH」按钮用这个地址；留空用默认 http://127.0.0.1:52234。</p>
         <div class="inline-row">
-          <input id="cfg-update-source" placeholder="https://example.com/desktopUpdates" />
-          <button id="btn-save-update-source" class="btn ghost mini" type="button">保存</button>
+          <input id="cfg-dsh-web-url" placeholder="http://127.0.0.1:52234" />
+          <button id="btn-save-dsh-web-url" class="btn ghost mini" type="button">保存</button>
+          <button id="btn-open-dsh-web" class="btn ghost mini" type="button">打开 DSH</button>
         </div>
 
         <!-- 2026-12-06 移除「手动安装插件」（与短剧模式同一个理由）：
@@ -1589,18 +1637,24 @@
         </div>
         <div class="about-grid">
           <div class="ag-item"><span>运行环境</span><b id="about-runtime">Electron</b></div>
-          <div class="ag-item"><span>数据目录</span><b id="about-dataroot">—</b></div>
-          <div class="ag-item"><span>项目目录</span><b id="about-projroot">—</b></div>
-          <div class="ag-item"><span>配置文件</span><b id="about-cfgfile">—</b></div>
+          <div class="ag-item"><span>数据目录</span><b id="about-dataroot">—</b><button id="btn-about-change-data" class="btn ghost mini" type="button">修改并迁移</button></div>
+          <div class="ag-item"><span>项目目录</span><b id="about-projroot">—</b><button id="btn-about-change-projects" class="btn ghost mini" type="button">修改并迁移</button></div>
+          <div class="ag-item"><span>配置文件</span><b id="about-cfgfile">—</b><button id="btn-about-change-config" class="btn ghost mini" type="button">修改并迁移</button></div>
+          <div class="ag-item"><span>备份目录（手动）</span><b id="about-backupdir">—</b><button id="btn-about-change-backup" class="btn ghost mini" type="button">修改路径</button></div>
         </div>
         <div class="row">
-          <button id="btn-about-paths" class="btn ghost" type="button">查看数据目录</button>
+          <button id="btn-about-paths" class="btn ghost" type="button">查看路径</button>
           <button id="btn-about-copy" class="btn ghost" type="button">复制环境信息</button>
+          <button id="btn-about-backup" class="btn primary" type="button">立即备份</button>
         </div>
         <pre id="about-paths" class="about-paths" hidden></pre>
+        <div id="about-storage-status" class="about-storage-status" aria-live="polite"></div>
 
         <!-- config.json 读坏了才会出现：告诉用户原文件还在，别以为数据全丢了。 -->
         <div id="about-config-warn" class="about-warn" hidden></div>
+
+        <!-- 写作助手最近的格式错误（project.json agent.formatErrors）：有才显示。 -->
+        <div id="about-format-errors" class="about-warn" hidden></div>
 
         <!-- 自动更新：三个按钮按 phase 轮流出现，状态文字始终在。
              结构与短剧模式那一页完全一致，样式在 style.css 里两页共用。 -->

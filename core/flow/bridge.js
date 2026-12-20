@@ -8,8 +8,7 @@
  *
  * 硬规矩（用户 m02584）：
  *   · 这里全部是本地纯数据/文件操作，零模型、零网络、零余额消耗。
- *   · 唯一会「写项目」的是 applyStyle（只写 JSON，不调模型）；其余写盘都限
- *     本地 .tasks / traces / skills 目录。
+ *   · 导入、择优、风格与配音参数会写项目 JSON；不启动媒体生成。
  *   · 会花钱的 mcp_call 不在这里，仍在 agent/tools.js 里标 gen 停等点头。
  *
  * 每类能力为什么在这：见各模块头部注释与 core/flow/*.test.mjs。
@@ -23,6 +22,7 @@ import * as sp from '../skills-pack.js'
 import * as pool from './candidate-pool.js'
 import * as st from './style-extract.js'
 import * as ev from './emotion-voice.js'
+import { projectShots, projectChapters, mergeIdentityProject, mergeGenLogProject, verifiedCandidate, pickProjectImages } from './project-data.js'
 
 /**
  * 读项目只为了数产物，读不到就当空项目 —— 任务中心不能因为项目还没建好就报错。
@@ -71,11 +71,11 @@ export const FLOW_ACTIONS = [
   { action: 'identityLibrary', label: '跨集身份库', kind: 'read', group: 'ability', category: '角色一致性', desc: '合并角色/场景/道具/声线，报跨集冲突' },
   { action: 'findVariants', label: '查身份变体', kind: 'read', group: 'ability', category: '角色一致性', desc: '按名字查每集造型/seed 变体' },
   { action: 'exportLibrary', label: '导出身份库', kind: 'read', group: 'ability', category: '角色一致性', desc: '导出 JSON 容器' },
-  { action: 'importLibrary', label: '导入身份库', kind: 'read', group: 'ability', category: '角色一致性', desc: '校验 JSON 容器（不写盘）' },
+  { action: 'importLibrary', label: '导入身份库', kind: 'local-write', group: 'ability', category: '角色一致性', desc: '校验并合并到当前项目的身份库与角色卡', paramHint: '{"text":"身份库 JSON 文本"}；apply:false 可先预览' },
   { action: 'genLog', label: '生成账', kind: 'read', group: 'ability', category: '生成账与轨迹', desc: '收拢 prompt/seed/参数，供复现与重跑' },
   { action: 'rerunParams', label: '重跑参数', kind: 'read', group: 'ability', category: '生成账与轨迹', desc: '判断一条生成记录能否原样复现' },
   { action: 'exportGenLog', label: '导出生成账', kind: 'read', group: 'ability', category: '生成账与轨迹', desc: '导出 JSON' },
-  { action: 'importGenLog', label: '导入生成账', kind: 'read', group: 'ability', category: '生成账与轨迹', desc: '校验 JSON' },
+  { action: 'importGenLog', label: '导入生成账', kind: 'local-write', group: 'ability', category: '生成账与轨迹', desc: '校验并合并到当前项目，重复记录不再导入', paramHint: '{"text":"生成账 JSON 文本"}；apply:false 可先预览' },
   { action: 'traces', label: 'Agent 轨迹', kind: 'read', group: 'ability', category: '生成账与轨迹', desc: '按天读 jsonl + 摘要' },
   { action: 'recordAgentTurn', label: '记一步轨迹', kind: 'local-write', group: 'ability', category: '生成账与轨迹', desc: '主进程/Agent 调用后落盘（脱敏）' },
   { action: 'skills', label: '已装 Skill', kind: 'read', group: 'ability', category: 'Skill 扩展', desc: '列出 skills/ 下全部 skill' },
@@ -83,13 +83,13 @@ export const FLOW_ACTIONS = [
   { action: 'inspectSkillPack', label: '检查 Skill 包', kind: 'read', group: 'ability', category: 'Skill 扩展', desc: '校验包结构与路径穿越（不写盘）' },
   { action: 'importSkillPack', label: '导入 Skill 包', kind: 'local-write', group: 'ability', category: 'Skill 扩展', desc: '装进 skills/（默认不覆盖同名）' },
   { action: 'candidatePlan', label: '图池计划', kind: 'read', group: 'ability', category: '多图择优', desc: '出图前定候选数，多角色镜多给位' },
-  { action: 'pickBest', label: '图池择优', kind: 'read', group: 'ability', category: '多图择优', desc: '按确定性评分挑图，全低分不自动补生成' },
+  { action: 'pickBest', label: '图池择优', kind: 'local-write', group: 'ability', category: '多图择优', desc: '检查已有图片文件，按文件信息和提示词评分，并切换到选中的版本', paramHint: '留空处理当前项目；shotId 指定一镜；apply:false 只预览；不补生成' },
   { action: 'scoreCandidate', label: '单图打分', kind: 'read', group: 'ability', category: '多图择优', desc: '给一张候选图打分' },
   { action: 'styleParams', label: '风格参数', kind: 'read', group: 'ability', category: '统一画风', desc: '参考图文案→全片统一风格参数与提示词' },
   { action: 'mergeStyle', label: '合并风格', kind: 'read', group: 'ability', category: '统一画风', desc: '两套风格参数高优先级合并' },
   { action: 'fromReferenceText', label: '反推风格', kind: 'read', group: 'ability', category: '统一画风', desc: '从 reverse-prompt 文本粗抽风格字段' },
   { action: 'applyStyle', label: '套用风格', kind: 'local-write', group: 'ability', category: '统一画风', desc: '把风格提示写进项目（只写 JSON，不调模型）' },
-  { action: 'emotionTrack', label: '情绪配音轨', kind: 'read', group: 'ability', category: '配音', desc: '按台词情绪生成配音参数时间轴' },
+  { action: 'emotionTrack', label: '情绪配音轨', kind: 'local-write', group: 'ability', category: '配音', desc: '按真实台词生成情绪参数并套用到配音，之后在配音页生成声音', paramHint: '留空套用到当前项目；chapterId 或 shotId 限定范围；apply:false 只预览' },
   { action: 'voiceParams', label: '单句配音参数', kind: 'read', group: 'ability', category: '配音', desc: '一句话的 rate/pitch/音量/停顿' },
   { action: 'parseLineEmotion', label: '识别台词情绪', kind: 'read', group: 'ability', category: '配音', desc: '从台词与舞台提示判情绪' },
   { action: 'mcpServerInfo', label: '反向 MCP 用法', kind: 'read', group: 'ability', category: '概览', desc: '如何把本软件作为只读 MCP server 挂给外部 Agent' },
@@ -169,11 +169,11 @@ export async function flowCall(action, payload = {}) {
 
     // ---- review-and-repair（出图前自检，不调模型）----
     case 'reviewShots':
-      return { ...rr.reviewAndRepair(p.shots ?? [], p.opts ?? {}) }
+      return { ...rr.reviewAndRepair(projectShots(p.shots != null ? null : await projectOf(pid), p), p.opts ?? {}) }
     case 'lintShots':
-      return { ...rr.lintShotTable(p.shots ?? [], p.opts ?? {}) }
+      return { ...rr.lintShotTable(projectShots(p.shots != null ? null : await projectOf(pid), p), p.opts ?? {}) }
     case 'lintScript':
-      return { ...rr.lintScript(p.chapters ?? []) }
+      return { ...rr.lintScript(projectChapters(p.chapters != null ? null : await projectOf(pid), p)) }
 
     // ---- 跨集身份资产库 ----
     case 'identityLibrary': {
@@ -182,11 +182,17 @@ export async function flowCall(action, payload = {}) {
       return { library, conflicts: idn.identityConflicts(library) }
     }
     case 'findVariants':
-      return { matches: idn.findVariants(p.library ?? {}, p.query ?? '') }
+      return { matches: idn.findVariants(p.library ?? idn.buildIdentityLibrary(await projectOf(pid)), p.query ?? '') }
     case 'exportLibrary':
-      return { text: idn.exportLibrary(p.library ?? {}) }
-    case 'importLibrary':
-      return { library: idn.importLibrary(p.text ?? '') }
+      return { text: idn.exportLibrary(p.library ?? idn.buildIdentityLibrary(await projectOf(pid))) }
+    case 'importLibrary': {
+      const library = idn.importLibrary(p.text ?? '')
+      if (p.apply === false) return { library, written: false }
+      const store = await import('../store.js')
+      const merged = mergeIdentityProject(await projectOf(pid), library)
+      store.writeProject(merged.project)
+      return { library: idn.buildIdentityLibrary(merged.project), imported: merged.imported, projectId: pid, written: true }
+    }
 
     // ---- 统一生成日志（可复现 / 重跑）----
     case 'genLog': {
@@ -199,8 +205,14 @@ export async function flowCall(action, payload = {}) {
       const log = p.log ?? (await gl.collectGenLogById(pid, p.opts ?? {}))
       return { text: gl.exportGenLog(log) }
     }
-    case 'importGenLog':
-      return { log: gl.importGenLog(p.text ?? '') }
+    case 'importGenLog': {
+      const log = gl.importGenLog(p.text ?? '')
+      if (p.apply === false) return { log, written: false }
+      const store = await import('../store.js')
+      const merged = mergeGenLogProject(await projectOf(pid), log)
+      store.writeProject(merged.project)
+      return { log: merged.log, imported: merged.imported, projectId: pid, written: true }
+    }
 
     // ---- Agent 轨迹 ----
     case 'traces':
@@ -220,13 +232,22 @@ export async function flowCall(action, payload = {}) {
 
     // ---- 图池择优 ----
     case 'candidatePlan': {
-      const plans = pool.makeCandidatePlan(p.shots ?? [], p.policy ?? {})
+      const plans = pool.makeCandidatePlan(projectShots(p.shots != null ? null : await projectOf(pid), p), p.policy ?? {})
       return { plans, summary: pool.poolSummary(plans, p.picks ?? {}) }
     }
-    case 'pickBest':
-      return { ...pool.pickBest(p.candidates ?? [], p.shot ?? {}, p.policy ?? {}) }
-    case 'scoreCandidate':
-      return { score: pool.scoreCandidate(p.candidate ?? {}, p.shot ?? {}) }
+    case 'pickBest': {
+      if (!pid) return { ...pool.pickBest(p.candidates ?? [], p.shot ?? {}, p.policy ?? {}) }
+      const store = await import('../store.js')
+      const project = await projectOf(pid)
+      const result = pickProjectImages(project, p, store.projectPath(pid))
+      if (result.changed) store.writeProject(project)
+      return { ...result, projectId: pid, written: result.changed > 0 }
+    }
+    case 'scoreCandidate': {
+      const store = pid ? await import('../store.js') : null
+      const candidate = store ? verifiedCandidate(p.candidate, store.projectPath(pid)) : p.candidate
+      return { score: pool.scoreCandidate(candidate ?? {}, p.shot ?? {}) }
+    }
 
     // ---- 参考图提风格参数 ----
     case 'styleParams': {
@@ -240,18 +261,35 @@ export async function flowCall(action, payload = {}) {
     case 'fromReferenceText':
       return { params: st.fromReferenceText(p.text ?? '') }
     case 'applyStyle': {
-      // 唯一会写项目 JSON 的能力：只把风格提示并进项目，不调任何模型。
       const store = await import('../store.js')
       const project = await store.readProject(pid)
       const applied = st.applyStyleToProject(project, st.normalizeStyleParams(p.params ?? {}))
+      if (!applied.hint && !applied.styleParams.negative) throw new Error('请先填写画风、光线、配色或避免内容等风格参数')
       await store.writeProject(pid, applied.project)
       return { projectId: pid, hint: applied.hint, styleParams: applied.styleParams, written: true }
     }
 
     // ---- 情绪感知配音 ----
     case 'emotionTrack': {
-      const track = ev.buildEmotionTrack(p.shots ?? [], p.opts ?? {})
-      return { track, summary: ev.trackSummary(track), presets: ev.EMOTION_PRESETS }
+      const project = pid ? await projectOf(pid) : null
+      const track = ev.buildEmotionTrack(projectShots(project, p), p.opts ?? {})
+      let appliedLines = 0
+      if (project && p.apply !== false) {
+        for (const cue of track.cues) {
+          const shot = projectShots(project, { shotId: cue.shotId })[0]
+          if (!shot) continue
+          if (!Array.isArray(shot.lines) || !shot.lines.length) shot.lines = [{ who: cue.speaker, text: cue.text }]
+          const line = shot.lines[cue.lineIndex]
+          if (!line) continue
+          line.emotion = cue.emotion
+          line.voiceParams = { text: cue.text, rate: cue.rate, pitch: cue.pitch, volume: cue.volume, pauseAfter: cue.pauseAfter, voiceId: cue.voiceId, emotion: cue.emotion }
+          appliedLines += 1
+        }
+        project.emotionTrack = track
+        const store = await import('../store.js')
+        store.writeProject(project)
+      }
+      return { track, summary: ev.trackSummary(track), presets: ev.EMOTION_PRESETS, appliedLines, written: Boolean(project && p.apply !== false) }
     }
     case 'voiceParams':
       return { ...ev.voiceParamsFor(p.line ?? '', p.opts ?? {}) }

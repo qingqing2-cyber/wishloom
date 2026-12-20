@@ -106,7 +106,7 @@ export function addText(projectId, { title = '', text = '', source = '' } = {}) 
  * 为什么需要：Agent 要能改项目里的任何东西（用户 m37339）。原来资料库只有
  * 「加一份 / 删一份」，改一个字都得先删再加 —— id 变了，引用它的地方就全断。
  */
-export function updateText(projectId, id, { title = '', text = '' } = {}) {
+export function updateText(projectId, id, { title = '', text = '', source } = {}) {
   const key = String(id || '').trim()
   if (!key) throw new Error('要给资料 id')
   const all = readIndex(projectId)
@@ -119,7 +119,9 @@ export function updateText(projectId, id, { title = '', text = '' } = {}) {
     fs.writeFileSync(f, body, 'utf8')
   }
   if (title) all.docs[at].title = String(title).slice(0, 200)
+  if (source !== undefined) all.docs[at].source = String(source || '').slice(0, 300)
   all.docs[at].chars = body.length
+  chunkMem.delete(`${projectId}|${key}`)
   writeIndex(projectId, all)
   return all.docs[at]
 }
@@ -165,6 +167,7 @@ export function readDoc(projectId, id) {
 export function removeDoc(projectId, id) {
   const all = readIndex(projectId)
   all.docs = all.docs.filter((d) => d.id !== id)
+  chunkMem.delete(`${projectId}|${id}`)
   writeIndex(projectId, all)
   try {
     fs.unlinkSync(docFile(projectId, id))
@@ -409,13 +412,17 @@ function buildChunks(text) {
 }
 
 /**
- * 块缓存。签名用 chars + addedAt：同一篇重新放进来（新 id）自然换键，
- * 改内容则 chars 变。这不是哈希，纯为免掉「每次搜索都重读全部文件」。
+ * 块缓存。签名用磁盘文件的 size + mtimeMs：等长改写或外部编辑都会改 mtime，
+ * 不会再拿旧块应付检索。读不到 stat 时退回 chars + addedAt。
  */
 const chunkMem = new Map()
 function chunksFor(projectId, d) {
   const key = `${projectId}|${d.id}`
-  const sig = `${d.chars || 0}:${d.addedAt || ''}`
+  let sig = `${d.chars || 0}:${d.addedAt || ''}`
+  try {
+    const st = fs.statSync(docFile(projectId, d.id))
+    sig = `${st.size}:${st.mtimeMs}`
+  } catch { /* 文件不在时按元数据签名，读出来的就是空块 */ }
   const hit = chunkMem.get(key)
   if (hit && hit.sig === sig) return hit.chunks
   const chunks = buildChunks(readDoc(projectId, d.id))

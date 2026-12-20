@@ -28,6 +28,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { projectPath, readProject, writeProject, loadConfig } from './store.js'
 import * as novelFs from './novel-fs.js'
+import * as blueprint from './blueprint.js'
+import * as novelDoc from './novel-doc.js'
 import { allocateChapterId, reserveChapterIds, chapterPosition, assertChapterName, CHAPTER_ORDER_NOTE } from './chapter-identity.js'
 
 /** 章节 id 只允许 C01 / C02 这种形状，防止拼路径时跑出项目目录。 */
@@ -59,6 +61,14 @@ function folderOf(projectId, chapterId, project) {
 function chapterFile(projectId, chapterId, project) {
   const f = folderOf(projectId, chapterId, project)
   return path.join(f.folder, novelFs.LAYOUT.chapterText)
+}
+
+/**
+ * 一章正文文件的绝对路径（带项目对象时不用重新读 project.json）。
+ * 给 Agent 跑去 AI 味 / 字数脚本时当参数用（2026-12-18）。
+ */
+export function chapterFilePath(projectId, chapterId, project) {
+  return chapterFile(projectId, chapterId, project)
 }
 
 function outlineFile(projectId, chapterId, project) {
@@ -154,10 +164,111 @@ export function readChapterText(projectId, chapterId, project) {
 
 export function hasChapterText(projectId, chapterId, project) {
   try {
-    return fs.statSync(chapterFile(projectId, chapterId, project)).isFile()
+    if (fs.statSync(chapterFile(projectId, chapterId, project)).isFile()) return true
+  } catch {
+    /* 文件不在，看卡片里有没有兜底正文 */
+  }
+  try {
+    const p = project || readProject(projectId)
+    const card = (p.chapters || []).find((c) => c.id === safeChapterId(chapterId))
+    return Boolean(card && typeof card.source === 'string' && card.source.trim())
   } catch {
     return false
   }
+}
+
+/**
+ * 一章正文的实际磁盘信息：文件存在性 + 现算字数；文件不在时退回卡片里的 source。
+ * 列表类接口用它校准字数，避免外部改了 正文.md 之后列表还显示旧字数。
+ */
+export function chapterTextInfo(projectId, chapterId, project) {
+  const f = chapterFile(projectId, chapterId, project)
+  try {
+    const text = fs.readFileSync(f, 'utf8')
+    return { exists: true, chars: countChars(text), source: 'file', file: f }
+  } catch (e) {
+    if (e?.code !== 'ENOENT') throw e
+  }
+  try {
+    const p = project || readProject(projectId)
+    const card = (p.chapters || []).find((c) => c.id === safeChapterId(chapterId))
+    if (card && typeof card.source === 'string' && card.source.trim()) {
+      return { exists: false, chars: countChars(card.source), source: 'card', file: f }
+    }
+  } catch { /* 读不到卡片就按空章 */ }
+  return { exists: false, chars: 0, source: '', file: f }
+}
+
+/**
+ * 把 project.json 里的章节字数按磁盘正文校准一遍（有变化才写回一次）。
+ * 返回 info: Map<chapterId, {exists, chars, source}>，同时就地更新 p.chapters[].chars。
+ */
+export function refreshChapterChars(projectId, project) {
+  const p = project || readProject(projectId)
+  const info = new Map()
+  let dirty = false
+  for (const c of p.chapters || []) {
+    let r
+    try {
+      r = chapterTextInfo(projectId, c.id, p)
+    } catch {
+      r = { exists: false, chars: Number(c.chars) || 0, source: '' }
+    }
+    info.set(String(c.id), r)
+    const actual = r.chars
+    if ((Number(c.chars) || 0) !== actual) {
+      c.chars = actual
+      dirty = true
+    }
+  }
+  if (dirty) {
+    try {
+      writeProject(projectId, p)
+    } catch { /* 校准失败不挡住列表展示 */ }
+  }
+  return { project: p, info }
+}
+
+/** 这一章的文件夹绝对路径（删章/移动前定位用）。 */
+export function chapterFolderPath(projectId, chapterId, project) {
+  try {
+    return folderOf(projectId, chapterId, project).folder
+  } catch {
+    return ''
+  }
+}
+
+/** 上一次覆盖前留下的旧稿（正文.md.bak）；没有就返回空串。 */
+export function readChapterBackup(projectId, chapterId, project) {
+  const f = chapterFile(projectId, chapterId, project)
+  try {
+    return fs.readFileSync(`${f}.bak`, 'utf8')
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 清掉指向已删章节的孤儿引用：蓝图.json 里那一章、大纲章纲里绑定那一章的条目。
+ * 删章（界面 manuscript.removeChapter / Agent project-flow.deleteChapters）共用。
+ */
+export function cleanupChapterReferences(projectId, chapterIds) {
+  const ids = new Set((Array.isArray(chapterIds) ? chapterIds : [chapterIds]).map(String).filter(Boolean))
+  if (!ids.size) return
+  for (const id of ids) {
+    try {
+      blueprint.removeBlueprint(projectId, id)
+    } catch { /* 蓝图删除失败不影响删章 */ }
+  }
+  try {
+    const doc = novelDoc.readDoc(projectId)
+    const list = Array.isArray(doc?.outline?.chapter) ? doc.outline.chapter : []
+    const kept = list.filter((it) => !ids.has(String(it.chapter || '')))
+    if (kept.length !== list.length) {
+      doc.outline.chapter = kept
+      novelDoc.writeDoc(projectId, doc)
+    }
+  } catch { /* 章纲清理失败不影响删章 */ }
 }
 
 /**
@@ -240,9 +351,20 @@ export function readChapterOutline(projectId, chapterId, project) {
   try {
     const text = fs.readFileSync(outlineFile(projectId, chapterId, project), 'utf8')
     return novelFs.splitFront(text).body
-  } catch {
-    return ''
-  }
+  } catch { /* 章纲文件还没进章节文件夹，退回大纲里按 chapter/标题找 */ }
+  try {
+    const p = project || readProject(projectId)
+    const card = (p.chapters || []).find((c) => c.id === safeChapterId(chapterId))
+    const raw = novelFs.readDocFiles(projectId)
+    const list = Array.isArray(raw?.outline?.chapter) ? raw.outline.chapter : []
+    const direct = list.find((it) => String(it.chapter || '') === String(chapterId))
+    if (direct) return String(direct.body || '').replace(/^\r?\n/, '')
+    if (card) {
+      const hit = list.find((it) => !it.chapter && novelFs.matchChapterByTitle([card], it.title) === card)
+      if (hit) return String(hit.body || '').replace(/^\r?\n/, '')
+    }
+  } catch { /* 读不到就当没有章纲 */ }
+  return ''
 }
 
 /**
@@ -254,9 +376,12 @@ export function listManuscript(projectId) {
   // 2026-12-06 审计：原来这里每章都调 chapterFile(projectId, c.id)，
   // 而 chapterFile 内部又会 readProject 一次 —— 108 章 = 解析 108 遍 7.6MB 的档案，
   // 实测 25 秒、界面全程假死。把已经读好的 p 传下去，只解析一次。
+  // 2026-12-18：字数按磁盘正文现算并回写（外部编辑过 正文.md 也能立刻看到）。
+  const { info } = refreshChapterChars(projectId, p)
   const chapters = (p.chapters || []).map((c) => {
     const file = chapterFile(projectId, c.id, p)
-    let exists = false
+    const r = info.get(String(c.id)) || { exists: false, chars: Number(c.chars) || 0 }
+    let exists = Boolean(r.exists)
     let mtime = ''
     try {
       const st = fs.statSync(file)
@@ -268,9 +393,9 @@ export function listManuscript(projectId) {
     return {
       ...chapterPosition(p.chapters, c.id),
       summary: c.summary || '',
-      chars: Number(c.chars) || 0,
+      chars: Number(r.chars) || 0,
       // 派生，不读字段：字数就是唯一的真相，文件在不在只是补充信息。
-      status: (Number(c.chars) || 0) > 0 ? 'written' : 'empty',
+      status: (Number(r.chars) || 0) > 0 ? 'written' : 'empty',
       volume: Number(c.volume) || 1,
       exists,
       mtime,
@@ -308,6 +433,20 @@ export function addChapter(projectId, { name = '', afterId = '', volume = 0 } = 
   else list.push(ch)
   p.chapters = list
   writeProject(projectId, p)
+  // 新建章节时，把大纲里还没绑章节的同名/同序号章纲认领过来（否则章纲永远留在孤儿目录）。
+  try {
+    const doc = novelDoc.readDoc(projectId)
+    const entries = Array.isArray(doc?.outline?.chapter) ? doc.outline.chapter : []
+    let changed = false
+    for (const it of entries) {
+      if (String(it.chapter || '').trim()) continue
+      if (novelFs.matchChapterByTitle(list, it.title)?.id === id) {
+        it.chapter = id
+        changed = true
+      }
+    }
+    if (changed) novelDoc.writeDoc(projectId, doc)
+  } catch { /* 章纲关联失败不影响加章 */ }
   return { ...ch, ...chapterPosition(list, id) }
 }
 
@@ -331,6 +470,7 @@ export function removeChapter(projectId, chapterId, { expectedName } = {}) {
   } catch {
     /* 没写过就把文件夹删了，不算失败 */
   }
+  cleanupChapterReferences(projectId, [id])
   return { removed: id, chapters: list }
 }
 

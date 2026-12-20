@@ -1,7 +1,7 @@
 # 情绪外显库（Show, Don't Tell）
 
 > 网文最忌"喊情绪"——"我很心疼""我好痛苦"。要把情绪**演出来**，让读者自己感受到。
-> 供 `emotion` / `expand` / `deslop` / `dialogue` / `shuangdian` 调用。
+> 供 `human` / `expand` / `story-deslop` / `expand` / `shuangdian` 调用。
 
 ---
 
@@ -67,6 +67,6 @@
 ---
 
 ## 相关
-- 情绪描写技能 → `skills/emotion`
+- 情绪演出来 → 本文件 `show-emotion.md`（改稿交 `human` / `story-deslop`）
 - 去 AI 味（无缘无故修辞/语域）→ `anti-ai-checklist.md`
 - 虐点（克制的失望）→ `trope-library.md`　台词潜台词 → `dialogue-library.md`

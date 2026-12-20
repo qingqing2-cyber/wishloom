@@ -22,7 +22,10 @@ import { friendly } from './friendly.js'
 import { esc, svgAsImg } from './esc.js'
 import { renderSkillPanes } from './skill-panes.js'
 import { createMarketView } from './market-ui.js'
-import { initModelPicker, mountModelPickers, syncModelPickers } from './model-picker.js'
+import { initModelPicker, mountModelPickers, syncModelPickers, openModelManager, pickedOf, extraOf } from './model-picker.js'
+import { bindAboutStorage } from './about-storage.js'
+import { bindExpertsCat } from './experts-ui.js'
+import { bindRemoteCat } from './remote-ui.js'
 
 const api = window.manju
 
@@ -55,13 +58,13 @@ function unwrap(res) {
  * renderer/model-picker.js 保留原生 select 当唯一数据源、只是把它藏起来，
  * 所以 fillModelSelect / saveLlmField 那些读写全都不用改。
  *
- * 依赖为什么这么简陋：小说页没有短剧页那份 state（liveModels / mergeModelSources /
- * modelLabelOf 一堆）。这里只做「搜索 + 选中」两件事 ——
- *   · labelOf 给空串，让 model-picker 退回用 option 自己的文字
- *     （小说页的 option 是「DS4.1F · 路由组」这种带服务商的人话标签，比 id 好看）；
- *   · mergeSources / refreshModelList / patchCfg 是「模型管理」面板才用的，
- *     小说页没有那个入口，给空实现即可。
+ * 「模型管理」面板依赖几份清单（实时探活 / 手刷 / 内置），小说页没有短剧页那份
+ * state，这里用三个模块级缓存补齐，合并规则与短剧页 mergeModelSources 对齐。
  */
+let novelLiveCache = {}
+let novelBuiltinCache = {}
+const novelFetchedCache = {}
+
 let pickerReady = false
 export function mountNovelModelPicker() {
   if (pickerReady) {
@@ -72,11 +75,54 @@ export function mountNovelModelPicker() {
   initModelPicker({
     api,
     getConfig: () => cfgCache || {},
-    patchCfg: async () => false,
-    refreshModelList: async () => {},
+    patchCfg: async (patch) => {
+      const r = await api.patchConfig(patch).catch(() => null)
+      if (!r?.ok) {
+        toast(r?.error || '保存失败', 'error')
+        return false
+      }
+      try {
+        const fresh = await api.getConfig()
+        if (fresh?.ok && fresh.data) cfgCache = fresh.data
+      } catch {
+        /* 重读失败就沿用本地缓存 */
+      }
+      // 清单变了：把设置页的模型下拉跟着重画（勾掉的消失、手加的进来）
+      paintLlm().catch(() => {})
+      return true
+    },
+    refreshModelList: async (kind, providerId) => {
+      const r = await api.fetchModels(kind, providerId).catch(() => null)
+      if (r?.ok && r.data?.ok) {
+        const ids = Array.isArray(r.data.models) ? r.data.models : Array.isArray(r.data.ids) ? r.data.ids : []
+        novelFetchedCache[kind + ':' + providerId] = ids
+        novelLiveCache = { ...novelLiveCache, [kind + ':' + providerId]: { ok: true, ids } }
+        try {
+          const fresh = await api.getConfig()
+          if (fresh?.ok && fresh.data) cfgCache = fresh.data
+        } catch {
+          /* 同上 */
+        }
+      }
+    },
     toast,
-    mergeSources: () => [],
-    labelOf: () => '',
+    mergeSources: (kind, providerId) => {
+      const key = kind + ':' + providerId
+      const prov = cfgCache?.[kind]?.providers?.[providerId] || {}
+      const live = novelLiveCache[key]?.ok && Array.isArray(novelLiveCache[key].ids) ? novelLiveCache[key].ids : []
+      return [
+        ...new Set([
+          ...live,
+          ...(novelFetchedCache[key] || []),
+          ...(prov.models || []),
+          ...(novelBuiltinCache[key] || []),
+        ].filter(Boolean)),
+      ]
+    },
+    labelOf: (providerId, id) => {
+      const l = liveLabelOf(novelLiveCache, providerId, id)
+      return l ? (String(id).startsWith('group/') ? `${l} · 路由组` : l) : ''
+    },
     orderModels: (_pid, list) => list,
   })
   mountModelPickers()
@@ -179,6 +225,44 @@ function billionCat() {
   return billionCatRef
 }
 
+/**
+ * 「专家包」分类（小说模式，2026-12-19）。实现与短剧设置页共用 renderer/experts-ui.js；
+ * 这里只列装到小说模式的专家包（短剧的不会出现在这儿）。改动后由 experts-ui 派发
+ * manju:experts-changed，novel-mode.js 里的监听器刷新右栏「谁在干活」。
+ */
+let expertsCatRef = null
+function expertsCat() {
+  if (!expertsCatRef) {
+    expertsCatRef = bindExpertsCat({
+      api,
+      el,
+      toast,
+      friendly,
+      mode: 'novel',
+      mount: () => document.querySelector('#experts-panel-novel'),
+    })
+  }
+  return expertsCatRef
+}
+
+/**
+ * 「手机连接」分类（小说模式，2026-12-20）。实现与短剧设置页共用 renderer/remote-ui.js；
+ * 这里只传小说这一侧的挂载点。
+ */
+let remoteCatRef = null
+function remoteCat() {
+  if (!remoteCatRef) {
+    remoteCatRef = bindRemoteCat({
+      api,
+      el,
+      toast,
+      friendly,
+      mount: () => document.querySelector('#remote-panel-novel'),
+    })
+  }
+  return remoteCatRef
+}
+
 function setCat(cat) {
   for (const b of document.querySelectorAll('#settings-nav .sn-item')) b.classList.toggle('active', b.dataset.cat === cat)
   for (const s of document.querySelectorAll('#drawer .settings-section')) {
@@ -187,6 +271,8 @@ function setCat(cat) {
   // 进页才加载：Skill 清单要扫盘、预设要读文件，没必要一开抽屉全跑一遍
   if (cat === 'skill') renderSkills().catch(() => {})
   if (cat === 'presets') renderPresets().catch(() => {})
+  if (cat === 'experts') expertsCat().open().catch(() => {})
+  if (cat === 'remote') remoteCat().open().catch(() => {})
   if (cat === 'plugins') renderPluginCat().catch(() => {})
   if (cat === 'market') renderMarketCat().catch(() => {})
   if (cat === 'mcp') renderMcpList().catch(() => {})
@@ -245,8 +331,8 @@ const TPL_PRIORITY = '优先级：这本书 > 我的全局 > 内置；输出合�
 
 /**
  * 这些模板目前没有任何代码调用 —— 在设置页改它们，保存会成功，但写小说时
- * 不会有任何变化。由 `.probe/verify-template-wiring.mjs` 从源码扫出来并核对，
- * 接上调用方之后要同步删掉这里的 key（脚本会红）。
+ * 不会有任何变化。接线情况以 core/novel-line.js 等调用点为准，
+ * 接上调用方之后要同步删掉这里的 key。
  *
  * 2026-12-03：最后 5 份（立项简报 / 首章正文 / 连贯性审稿 / 章节精修 / 按审稿意见修订）
  * 都接到了 `core/novel-line.js` 的文本模型线上，这里清空。留着空集合是为了让
@@ -288,7 +374,13 @@ async function tplInvoke(name, ...args) {
   const bridge = tplApi()
   if (!bridge || typeof bridge[name] !== 'function') throw new Error(`当前桥接没有暴露 ${name}`)
   // 新 IPC 统一把项目 id 放在第一个参数：主进程要据此算「这本书」的提示词目录。
-  return tplUnwrap(await bridge[name](tplPid(), ...args))
+  const out = tplUnwrap(await bridge[name](tplPid(), ...args))
+  // 外层 handle 成功不代表动作成功：promptWrite / promptReset 失败时 data 里是
+  // { ok:false, error }，不在这里拦下来，界面会照样提示「已保存」。
+  if (out && typeof out === 'object' && out.ok === false) {
+    throw new Error(out.error || `${name} 失败`)
+  }
+  return out
 }
 
 function tplSetState(msg) {
@@ -487,12 +579,12 @@ function bindTemplateUI() {
     const systemRole = $('#tpl-role')?.value || ''
     const taskGuidance = $('#tpl-guidance')?.value || ''
     try {
-      // content 不在界面上出现，但必须原样带回：输出合同锁在内置 content 里
-      await tplInvoke('promptWrite', tplKey, tplLang, tplScope, {
-        systemRole,
-        content: tplDoc.content || '',
-        taskGuidance,
-      })
+      // content 不在界面上出现，但必须原样带回：输出合同锁在内置 content 里。
+      // 空串不写盘：留空 = 用内置，别把用户没改过的字段写成空串覆盖掉内置模板。
+      const payload = { content: tplDoc.content || '' }
+      if (systemRole.trim()) payload.systemRole = systemRole
+      if (taskGuidance.trim()) payload.taskGuidance = taskGuidance
+      await tplInvoke('promptWrite', tplKey, tplLang, tplScope, payload)
       toast(`已保存到「${TPL_SCOPE_LABEL[tplScope]}」`)
       await renderPromptCat()
     } catch (e) {
@@ -591,6 +683,16 @@ async function fillTemplate() {
   let doc
   try {
     doc = await tplInvoke('promptRead', tplKey, tplLang, tplScope)
+    // 当前层没有覆盖文件时主进程返回 null（不是空模板）：退回读内置层，
+    // 让「内置」态也能显示真正生效的内容，而不是一片空白。
+    if (!doc || typeof doc !== 'object') {
+      try {
+        const base = await tplInvoke('promptRead', tplKey, tplLang, 'builtin')
+        if (base && typeof base === 'object') doc = base
+      } catch {
+        /* 读不到内置就按空处理，保存时不会写空串 */
+      }
+    }
   } catch (e) {
     role.value = ''
     guidance.value = ''
@@ -610,11 +712,13 @@ async function fillTemplate() {
   const badge = tplBadgeOf(item)
   const overrideAtCurrent = tplOverrideAt(item, tplScope)
   if (badge === '内置' && !overrideAtCurrent) {
-    role.value = ''
-    guidance.value = ''
+    // 内置态也要把真正生效的内置内容摆出来：留空会让用户以为模板是空的，
+    // 一保存又把空串写进覆盖文件（B2）。这里显示的是 promptRead 返回的生效版本。
+    role.value = tplDoc.systemRole
+    guidance.value = tplDoc.taskGuidance
     role.placeholder = '留空即用内置'
     guidance.placeholder = '留空即用内置'
-    tplSetState(`「${tplKey}」留空即用内置 · 当前范围：${TPL_SCOPE_LABEL[tplScope]} · 现在生效：内置`)
+    tplSetState(`「${tplKey}」现在生效：内置 · 当前范围：${TPL_SCOPE_LABEL[tplScope]}（下方是生效中的内置内容，改了保存才会写覆盖）`)
   } else {
     let systemRole = tplDoc.systemRole
     let taskGuidance = tplDoc.taskGuidance
@@ -1742,6 +1846,21 @@ function paintUi(ui) {
     }
   }
 
+  // 子任务默认自动放行（2026-12-19）：和短剧模式「续跑设置」里的下拉是同一个
+  // config.agent.subagentAutoApprove；缺省（老配置没有这个键）按开处理。
+  const subAuto = $('#cfg-agent-subagent-auto-approve')
+  if (subAuto) {
+    subAuto.checked = cfgCache?.agent?.subagentAutoApprove !== false
+    subAuto.onchange = () => {
+      const v = subAuto.checked
+      cfgCache = { ...(cfgCache || {}), agent: { ...(cfgCache?.agent || {}), subagentAutoApprove: v } }
+      api.patchConfig({ agent: { subagentAutoApprove: v } }).then(
+        () => toast(v ? '子任务将默认自动放行内部待确认动作' : '子任务遇到待确认动作会停下交回主对话'),
+        (e) => toast(`没存上：${e.message}`, 'error'),
+      )
+    }
+  }
+
   // 正文字号与行距：小说模式自己的两个值，存在 ui 里跟其它界面偏好放一起
   const font = Number(ui?.novelFontSize) || 15
   const fontEl = $('#set-font')
@@ -1831,11 +1950,12 @@ export function applyZoom(percent) {
 }
 
 function bindZoom(ui) {
-  let pct = Number(ui?.zoom) || 100
-  applyZoom(pct)
+  // 读和写都对齐短剧页：zoom 与 fontScale 一起存，启动时优先 zoom、老配置回退 fontScale
+  let pct = Number(ui?.zoom) || Math.round((Number(ui?.fontScale) || 1) * 100) || 100
+  pct = applyZoom(pct)
   const stepTo = (next) => {
     pct = applyZoom(next)
-    api.patchConfig({ ui: { zoom: pct } })
+    api.patchConfig({ ui: { zoom: pct, fontScale: pct / 100 } })
   }
   const out = document.querySelector('#btn-zoom-out')
   if (out) out.onclick = () => stepTo(pct - 10)
@@ -2223,11 +2343,18 @@ async function paintLlm() {
   if (msel) {
     msel.innerHTML = ''
     const liveIds = liveIdsOf(live, activeId)
-    let ids = liveIds.length ? liveIds : []
-    if (!ids.length) {
-      const built = await api.builtinModels('llm', activeId).catch(() => null)
-      const builtIds = built && built.ok && Array.isArray(built.data) ? built.data : []
-      ids = [...new Set([...(p.models || []), ...builtIds].filter(Boolean))]
+    novelLiveCache = live || {}
+    const built = await api.builtinModels('llm', activeId).catch(() => null)
+    const builtIds = built && built.ok && Array.isArray(built.data) ? built.data : []
+    novelBuiltinCache = { ...novelBuiltinCache, ['llm:' + activeId]: builtIds }
+    let ids = liveIds.length ? [...liveIds] : [...new Set([...(p.models || []), ...builtIds].filter(Boolean))]
+    // 「模型管理」里取消勾选的模型不进下拉（没写过 modelsPicked = 全选），
+    // 手加的模型补进来；当前选中的值永远留住。和短剧页 mergeModelSources 同一套规则。
+    const picked = pickedOf(cfg, 'llm', activeId)
+    if (picked) {
+      const keep = new Set([...picked, p.model].filter(Boolean))
+      ids = ids.filter((m) => keep.has(m))
+      for (const m of picked) if (m && !ids.includes(m)) ids.push(m)
     }
     if (p.model && !ids.includes(p.model)) ids = [...ids, p.model]
     // 档位优先：选了 low/medium/high/max 就是明确要它想，老开关留着 true 也不能标成关闭
@@ -2298,6 +2425,17 @@ function bindLlmButtons(activeId) {
   if (probeBtn && !probeBtn.dataset.bound) {
     probeBtn.dataset.bound = '1'
     probeBtn.onclick = () => probeNovelEfforts()
+  }
+  // 「模型管理」：和短剧页那 5 个 data-mp-manage 按钮同一套面板（model-picker.js），
+  // 老板在小说页也挑模型、手加模型。
+  const mgr = $('#btn-manage-novel-llm-models')
+  if (mgr && !mgr.dataset.bound) {
+    mgr.dataset.bound = '1'
+    mgr.onclick = () => {
+      const pid = $('#set-llm-active')?.value || activeId || ''
+      if (!pid) return toast('先挑一家供应商', 'warn')
+      void openModelManager('llm', pid)
+    }
   }
 
   if (test && !test.dataset.bound) {
@@ -2454,7 +2592,7 @@ async function openNovelProviderModal(channel = 'llm') {
     b.disabled = true
     if (st) st.textContent = '正在拉模型清单…'
     try {
-      const r = await api.draftModels(channel, { baseUrl, apiKey: String($('#npp-key')?.value || '').trim() })
+      const r = await api.draftModels(spec?.modelKind || channel, { baseUrl, apiKey: String($('#npp-key')?.value || '').trim() })
       const d = r?.ok ? r.data || {} : {}
       if (d.ok && d.models?.length) {
         $('#npp-models').value = d.models.join('\n')
@@ -3317,7 +3455,13 @@ async function renderPresets() {
     // （不传会拿到 maker 的 active，高亮会错行）
     const all = unwrap(await api.presetList('novel'))
     const items = all?.items || []
-    presetCache = { active: all?.active || '', items }
+    // 专家包激活时预设不生效（专家优先）：卡片别再标「在用」，状态行说清楚谁在干活。
+    let exActive = null
+    try {
+      const ex = unwrap(await api.expertList('novel'))
+      exActive = (ex?.items || []).find((x) => x.id === ex?.active) || null
+    } catch { /* 读不到专家包就按纯预设显示 */ }
+    presetCache = { active: exActive ? '' : all?.active || '', items }
     const novel = items.filter((p) => presetScope(p) === 'novel')
     const any = items.filter((p) => presetScope(p) === 'any')
 
@@ -3340,8 +3484,12 @@ async function renderPresets() {
       }
     }
     if (st) {
-      const cur = items.find((p) => p.id === presetCache.active) || novel[0]
-      st.textContent = `${items.length} 套 · 现在用「${cur?.name || '—'}」`
+      if (exActive) {
+        st.textContent = `${items.length} 套 · 当前用专家包「${exActive.name}」（预设暂不生效；点「用这个」或到专家包页取消使用才切回）`
+      } else {
+        const cur = items.find((p) => p.id === presetCache.active) || novel[0]
+        st.textContent = `${items.length} 套 · 现在用「${cur?.name || '—'}」`
+      }
     }
   } catch (e) {
     if (st) st.textContent = `读不出来：${e.message}`
@@ -3424,6 +3572,16 @@ function presetCard(p, isActive) {
       e.stopPropagation()
       try {
         unwrap(await api.presetSetActive(p.id))
+        // 2026-12-19：选预设 = 不再用专家包（和右栏下拉 pickPreset / 短剧设置页 selectPreset 同一口径）。
+        // 以前这里直接 presetSetActive，专家包还留着 active → 系统提示仍用专家人设，
+        // 界面弹「已切到 XX」但实际还是专家在干活（专家和人设抢人设的漏洞入口）。
+        try {
+          const ex = unwrap(await api.expertList('novel'))
+          if (ex?.active) {
+            unwrap(await api.expertSetActive('novel', ''))
+            window.dispatchEvent(new CustomEvent('manju:experts-changed', { detail: { mode: 'novel' } }))
+          }
+        } catch { /* 清不掉专家也不挡换预设 */ }
         toast(`已切到「${p.name}」`)
         await renderPresets()
       } catch (err) {
@@ -3628,12 +3786,8 @@ const WZ_KEY = 'manju.wizardDone'
 function renderDevCat() {
   const cfg = cfgCache || {}
   const d = cfg.dev || {}
-  const plat = $('#cfg-dev-platform')
-  if (plat) plat.value = d.platform || 'actual'
-  const src = $('#cfg-update-source')
-  if (src) src.value = d.updateSource || ''
-  const force = $('#cfg-force-install')
-  if (force) force.checked = Boolean(d.forceInstall)
+  const dsh = $('#cfg-dsh-web-url')
+  if (dsh) dsh.value = d.dshWebUrl || ''
   renderLocalStorageList()
 }
 
@@ -3687,17 +3841,6 @@ function bindDevCat() {
       if (!r?.ok) toast(`打不开 DevTools：${r?.error || '未知原因'}`, 'error')
     }
   }
-  const devPlat = $('#cfg-dev-platform')
-  if (devPlat) {
-    devPlat.onchange = async () => {
-      try {
-        unwrap(await api.patchConfig({ dev: { platform: devPlat.value } }))
-        cfgCache = { ...(cfgCache || {}), dev: { ...(cfgCache?.dev || {}), platform: devPlat.value } }
-        toast('模拟平台已保存')
-      } catch (e) { toast(`保存失败：${e.message}`, 'error') }
-    }
-  }
-
   // 小说模式没有引导页，这个按钮重置的是短剧那边的引导标记（同一份 localStorage）。
   const wizBtn = $('#btn-reset-wizard')
   if (wizBtn) {
@@ -3713,95 +3856,27 @@ function bindDevCat() {
     }
   }
 
-  const chBtn = $('#btn-show-changelog')
-  if (chBtn) {
-    chBtn.onclick = async () => {
-      const r = await api.getChangelog().catch(() => null)
-      if (!r?.ok) return toast(`读不到更新说明：${r?.error || ''}`, 'error')
-      const d = r.data
-      const text = typeof d === 'string' ? d : (d?.text || '')
-      await askText({ title: '更新说明', desc: d?.source ? `来源：${d.source}` : '', value: text.slice(0, 12000), multiline: true })
-    }
-  }
-
-  const provBtn = $('#btn-dev-provider')
-  if (provBtn) provBtn.onclick = () => openNovelProviderModal('llm')
-
-  const apBtn = $('#btn-dev-agent-prompt')
-  if (apBtn) {
-    apBtn.onclick = async () => {
-      const r = await api.getAgentPrompt().catch(() => null)
-      if (!r?.ok) return toast(`读不到提示词：${r?.error || ''}`, 'error')
-      const text = await askText({
-        title: 'Agent 系统提示词',
-        desc: '这是制作 Agent 的默认系统提示（prompts/agent.md），两个模式共用。改完下一次对话生效。',
-        value: String(r.data?.text ?? r.data ?? '').slice(0, 40000),
-        multiline: true,
-      })
-      if (text === null) return
-      const s = await api.saveAgentPrompt(text).catch(() => null)
-      if (s?.ok) toast('提示词已保存，下一次对话生效')
-      else toast(`保存失败：${s?.error || ''}`, 'error')
-    }
-  }
-
-  const upSave = $('#btn-save-update-source')
-  if (upSave) {
-    upSave.onclick = async () => {
-      const v = ($('#cfg-update-source')?.value || '').trim()
-      if (v && !/^https?:\/\//i.test(v)) return toast('要填 http(s) 地址，留空表示用内置源', 'warn')
+  // DSH 网页地址：主进程 dsh:openWeb / dshWebUrl() 读 config.dev.dshWebUrl
+  const dshSave = $('#btn-save-dsh-web-url')
+  if (dshSave) {
+    dshSave.onclick = async () => {
+      const v = ($('#cfg-dsh-web-url')?.value || '').trim()
+      if (v && !/^https?:\/\//i.test(v)) return toast('要填 http(s) 地址，留空表示用默认地址', 'warn')
       try {
-        unwrap(await api.patchConfig({ dev: { updateSource: v } }))
-        cfgCache = { ...(cfgCache || {}), dev: { ...(cfgCache?.dev || {}), updateSource: v } }
-        toast('更新源已保存')
+        unwrap(await api.patchConfig({ dev: { dshWebUrl: v } }))
+        cfgCache = { ...(cfgCache || {}), dev: { ...(cfgCache?.dev || {}), dshWebUrl: v } }
+        toast('DSH 地址已保存')
       } catch (e) { toast(`保存失败：${e.message}`, 'error') }
     }
   }
-
-  const nodePick = $('#btn-pick-node-file')
-  if (nodePick) {
-    nodePick.onclick = async () => {
-      const st = $('#node-install-status')
-      const target = $('#cfg-node-target')?.value || 'board'
-      if (st) st.textContent = '选文件…'
-      const r = await api.nodeInstallFile(target).catch((e) => ({ ok: false, error: friendly(e) }))
-      if (!r?.ok) { if (st) st.textContent = `失败：${r?.error || ''}`; return }
-      if (r.data?.canceled) { if (st) st.textContent = '取消了'; return }
-      if (st) st.textContent = `已装到 ${r.data.path}`
-      toast('插件已落地，重启后生效', 'info')
+  // 「打开 DSH」：走 main.js 的 dsh:openWeb（读上面这个地址；留空用默认端口）
+  const dshOpen = $('#btn-open-dsh-web')
+  if (dshOpen) {
+    dshOpen.onclick = async () => {
+      const r = await api.dshOpenWeb().catch((e) => ({ ok: false, error: e?.message || String(e) }))
+      if (!r?.ok) toast(`打不开 DSH：${r?.error || '未知原因'}`, 'error')
     }
   }
-  const nodeUrl = $('#btn-install-node-url')
-  if (nodeUrl) {
-    nodeUrl.onclick = async () => {
-      const st = $('#node-install-status')
-      const url = ($('#cfg-node-url')?.value || '').trim()
-      if (!/^https?:\/\//i.test(url)) return toast('要填 http(s) 地址', 'warn')
-      const target = $('#cfg-node-target')?.value || 'board'
-      const force = Boolean($('#cfg-force-install')?.checked)
-      nodeUrl.disabled = true
-      if (st) st.textContent = '下载中…'
-      try {
-        const r = await api.nodeInstallUrl(url, target, { force }).catch((e) => ({ ok: false, error: friendly(e) }))
-        if (!r?.ok) { if (st) st.textContent = `失败：${r?.error || ''}`; return }
-        if (st) st.textContent = `已装：${r.data.name}（${Math.round((r.data.bytes || 0) / 1024)} KB）`
-        toast('插件已落地，重启后生效', 'info')
-      } finally {
-        nodeUrl.disabled = false
-      }
-    }
-  }
-  const forceBox = $('#cfg-force-install')
-  if (forceBox) {
-    forceBox.onchange = async () => {
-      try {
-        unwrap(await api.patchConfig({ dev: { forceInstall: forceBox.checked } }))
-        cfgCache = { ...(cfgCache || {}), dev: { ...(cfgCache?.dev || {}), forceInstall: forceBox.checked } }
-        toast('强制安装设置已保存')
-      } catch (e) { toast(`保存失败：${e.message}`, 'error') }
-    }
-  }
-
   const lsImport = $('#btn-ls-import')
   const lsFile = $('#ls-file')
   if (lsImport && lsFile) {
@@ -3870,12 +3945,12 @@ function aboutRuntimeText() {
 function aboutPathsText() {
   const d = aboutPathsCache
   if (!d) return '读不到路径'
-  return `数据目录：${d.dataRoot || '—'}\n项目目录：${d.projectsRoot || '—'}\n配置文件：${d.configFile || '—'}`
+  return `数据目录：${d.dataRoot || '—'}\n项目目录：${d.projectsRoot || '—'}\n配置文件：${d.configFile || '—'}\n备份目录：${d.backupDir || '—'}`
 }
 
 async function paintAbout() {
   // 这里每个 id 都直接取一次，不抽成 set(sel, v) —— 页面契约自检
-  // （.probe/page-contract.test.mjs）是靠「美元符号 + 括号 + 井号 id」这个字面量
+  // （tests/ 里的页面契约核对）是靠「美元符号 + 括号 + 井号 id」这个字面量
   // 判断「HTML 里的 id 有没有人用」的，包一层函数它就读不到了，
   // 会把这几个框报成死节点。
   const rt = $('#about-runtime')
@@ -3892,6 +3967,7 @@ async function paintAbout() {
     fill($('#about-dataroot'), p?.dataRoot)
     fill($('#about-projroot'), p?.projectsRoot)
     fill($('#about-cfgfile'), p?.configFile)
+    fill($('#about-backupdir'), p?.backupDir)
     // config.json 读坏时主进程会把现场带过来（见 core/store.js noteConfigLoadError）。
     // 这时 API key 全没了、用户只会觉得「软件坏了」，所以必须告诉他原文件还在。
     // 2026-12-05：这段原来只在短剧模式（app.js）有，小说模式这边漏了 ——
@@ -3916,7 +3992,50 @@ async function paintAbout() {
   } catch {
     /* 读不到就留破折号 */
   }
+  paintAgentFormatErrors()
   paintUpdaterUi()
+}
+
+/**
+ * 写作助手最近 5 条格式错误（project.json 里 agent.formatErrors 由主进程落盘）。
+ * 这是 project_info 工具同源的数据：排查「模型老是不按 JSON 回」时，用户不用先去翻 project.json。
+ * 没有记录（或还没打开书）时整块隐藏，不占地方。
+ */
+async function paintAgentFormatErrors() {
+  const box = $('#about-format-errors')
+  if (!box) return
+  box.hidden = true
+  box.innerHTML = ''
+  const pid = currentProjectId()
+  if (!pid || typeof api.readProject !== 'function') return
+  try {
+    const p = unwrap(await api.readProject(pid))
+    const errs = Array.isArray(p?.agent?.formatErrors) ? p.agent.formatErrors.slice(-5) : []
+    if (!errs.length) return
+    box.hidden = false
+    box.appendChild(el('b', null, `写作助手最近的格式错误（${errs.length} 条 · 《${p?.title || pid}》）`))
+    const ul = el('ul', null)
+    ul.style.cssText = 'margin:6px 0 0; padding-left:18px'
+    for (const e of errs) {
+      const li = el('li')
+      const at = e?.at ? new Date(e.at).toLocaleString() : ''
+      li.appendChild(document.createTextNode(
+        `${at ? `${at} · ` : ''}${e?.message || '格式错误'}${e?.hint ? ` —— ${e.hint}` : ''}`,
+      ))
+      if (e?.raw) {
+        const det = el('details')
+        det.appendChild(el('summary', null, '查看原始返回'))
+        const pre = el('pre', null, String(e.raw).slice(0, 800))
+        pre.style.cssText = 'margin:4px 0 0; white-space:pre-wrap; word-break:break-all; font-size:11px'
+        det.appendChild(pre)
+        li.appendChild(det)
+      }
+      ul.appendChild(li)
+    }
+    box.appendChild(ul)
+  } catch {
+    /* 读不到项目就不显示，别给关于页添乱 */
+  }
 }
 
 /** 复制到剪贴板：Electron 里 navigator.clipboard 无焦点时会抛，兜一个 textarea。 */
@@ -4007,6 +4126,12 @@ function paintUpdaterUi() {
 }
 
 function bindAboutButtons() {
+  bindAboutStorage({
+    api,
+    toast,
+    confirmPath: ({ title, body, okText }) => askConfirm({ title, body, okText }),
+    onPathsUpdated: (paths) => { aboutPathsCache = paths },
+  })
   const btnPaths = $('#btn-about-paths')
   if (btnPaths) {
     btnPaths.onclick = async () => {

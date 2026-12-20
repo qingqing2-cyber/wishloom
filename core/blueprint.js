@@ -85,7 +85,10 @@ export function canonicalBlueprint(raw) {
   return { bp, dropped }
 }
 
-function limit(v, max = 4000) {
+/** 单格上限（字）。超出时由写入方明确拒绝，不再静默截断。 */
+export const BLUEPRINT_FIELD_MAX = 4000
+
+function limit(v, max = BLUEPRINT_FIELD_MAX) {
   return String(v ?? '').slice(0, max)
 }
 

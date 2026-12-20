@@ -35,6 +35,7 @@ import {
 import { normalizeCharacter, normalizeProject } from '../cards.js'
 import { deleteCharacters, deleteChapters } from '../project-flow.js'
 import { exportManuscript, addChapter } from '../manuscript.js'
+import { writeCharacters } from '../novel-fs.js'
 import { assertChapterName, CHAPTER_ORDER_NOTE } from '../chapter-identity.js'
 import { listServices, startService, stopService, startAll, stopAll } from '../local-services.js'
 
@@ -422,6 +423,15 @@ export const OPS_TOOLS = [
         list.push(ch)
         p.characters = list
         await writeProject(normalizeProject(p))
+        // 小说模式的角色镜像 角色/<名>/角色卡.md 同步建出来
+        if ((ctx?.mode || p.mode) === 'novel') {
+          try {
+            const p2 = await readProject(ctx.projectId)
+            writeCharacters(ctx.projectId, p2.characters ?? [])
+          } catch (e) {
+            console.error('[new_character] 同步角色镜像失败', e?.message || e)
+          }
+        }
         return ok(`加了角色「${ch.name}」（${ch.id}）`, { characterId: ch.id })
       } catch (e) {
         return bad(`加不了：${e?.message || e}`)
@@ -449,6 +459,15 @@ export const OPS_TOOLS = [
       if (!ids.length) return bad(`一个都没找到：${miss.join('、')}`)
       try {
         const r = await deleteCharacters(ctx.projectId, ids)
+        // 小说模式：镜像目录里被删角色的 角色/<名>/角色卡.md 一并清掉
+        if ((ctx?.mode || p.mode) === 'novel') {
+          try {
+            const p2 = await readProject(ctx.projectId)
+            writeCharacters(ctx.projectId, p2.characters ?? [])
+          } catch (e) {
+            console.error('[delete_character] 同步角色镜像失败', e?.message || e)
+          }
+        }
         return ok(`删了 ${r.removed} 张卡：${(r.names || []).join('、')}${miss.length ? `（没找到：${miss.join('、')}）` : ''}`)
       } catch (e) {
         return bad(`删不了：${e?.message || e}`)

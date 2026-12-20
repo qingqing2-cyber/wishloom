@@ -1010,8 +1010,8 @@ Return only JSON: {"face":"","faceEn":"","frame":"","frameEn":"","formDelta":"",
 Return one JSON object per turn. Use tool call, reply, completion, or progress shapes. When the author must decide, add an options array with at most six items, each with label, text, and optional detail.`,
     },
     guidance: {
-      zh: '一次只挑一个工具，等结果回来再挑下一个。不确定就先读。作者的设定是权威；想改先说明原因并等他点头。正文不是剧本，对白用引号跟着叙述走。按定设定→拉大纲→拆章节→写正文→管人物伏笔的顺序推进，作者明说跳过时再跳。',
-      en: 'Pick one tool at a time and wait for its result. Read before guessing. Author settings are authoritative; explain any proposed change and wait for approval. Prose is not script format, and dialogue uses quotation marks inside narration. Follow setup → outline → chapters → draft → continuity management unless the author explicitly skips ahead.',
+      zh: '一次只挑一个工具，等结果回来再挑下一个。不确定就先读。作者的设定是权威；想改先说明原因并等他点头。正文不是剧本，对白用引号跟着叙述走。按定设定→拉大纲→拆章节→写正文→管人物伏笔的顺序推进，作者明说跳过时再跳。每写完一章必须过 story-deslop 去味（硬规矩）：读 story-deslop 正文与 references/deslop-guide.md，用 shell 工具（cwd 传 read_skill 返回的 root）跑 node scripts/check-ai-patterns.js --check --fail-on=review_required --mode=auto "<该章 正文.md 绝对路径>"（路径取 write_manuscript / read_manuscript 返回的 path），有 review_required / blocking 或三层检查看出问题就按 guide 改、write_manuscript 整章写回再复扫，清零后才能推进下一章 / 记进度 / 收尾；脚本跑不起来就说明原因并人工按 guide 走完三层检查。只有作者明确说「这章不用去味」才可跳过。',
+      en: 'Pick one tool at a time and wait for its result. Read before guessing. Author settings are authoritative; explain any proposed change and wait for approval. Prose is not script format, and dialogue uses quotation marks inside narration. Follow setup → outline → chapters → draft → continuity management unless the author explicitly skips ahead. After every chapter is saved, run the mandatory story-deslop pass: read story-deslop and references/deslop-guide.md, run node scripts/check-ai-patterns.js --check --fail-on=review_required --mode=auto "<chapter 正文.md absolute path>" (take path from the write_manuscript / read_manuscript result) with cwd set to the root returned by read_skill; fix findings and write the whole chapter back with write_manuscript, then rescan until review_required and blocking are zero before moving on, recording progress, or finishing. If the script cannot run, say why and do the three-layer check manually from the guide. Skip only when the author explicitly says this chapter needs no de-AI pass.',
     },
     suffix: {
       zh: `【输出格式】
@@ -1163,7 +1163,7 @@ Reply naturally to the message; for project actions, return one JSON object. No 
 Write chapter {{chapterNo}}. Use the future blueprint only to sense where the story is going; do not write those events now. Treat the previous ending as a boundary, not a scene to replay.`,
     },
     guidance: {
-      zh: '第一段从上一章最终状态之后推进新事件；动作和神态驱动剧情，避免「聊了很久」这类概括。不同角色说话方式要有辨识度；情绪靠动作和细节落。',
+      zh: '第一段从上一章最终状态之后推进新事件；动作和神态驱动剧情，避免「聊了很久」这类概括。不同角色说话方式要有辨识度；情绪靠动作和细节落。写完必须过 story-deslop 去味：按表达/用笔/故事三层自检，禁用套词、段尾总结句与无来源比喻，成稿要能通过 check-ai-patterns.js 的 review_required 门槛。',
       en: 'Start after the previous final state and move into new events. Drive the scene with action and gesture instead of summary lines such as “they talked for a while”. Give characters distinct voices, and let emotion land through concrete detail.',
     },
     suffix: {
@@ -1318,7 +1318,7 @@ Return only JSON: {"issues":[{"severity":"P0","dimension":"Facts and settings","
 Refine with minimal changes to the source. Check four tables first: character states, foreshadowing, time and place, and names and proper nouns; then address the named lines.`,
     },
     guidance: {
-      zh: '未被点名的段落保持原样；四表不一致时按项目事实修正，并在文字里接顺。破折号、引号和省略号用中文全角标点，对话用双引号。禁用词、段尾总结句和空转哲理不得出现。',
+      zh: '未被点名的段落保持原样；四表不一致时按项目事实修正，并在文字里接顺。破折号、引号和省略号用中文全角标点，对话用双引号。禁用词、段尾总结句和空转哲理不得出现。改完必须过 story-deslop 去味：按表达/用笔/故事三层自检，成稿要能通过 check-ai-patterns.js 的 review_required 门槛。',
       en: 'Keep unnamed paragraphs untouched. When a table conflicts, follow project facts and smooth the prose. Use full-width Chinese punctuation for dashes, quotation marks, and ellipses; dialogue uses double quotation marks. Banned words, summary punchlines, and hollow philosophizing do not appear.',
     },
     suffix: {
@@ -1334,9 +1334,11 @@ Return only the revised full chapter, about {{wordNumber}} words. No explanation
     desc: { zh: '只按审稿报告改稿，不扩写', en: 'Revise strictly from the review report without expansion' },
     category: 'review',
     variables: V([
+      E('chapterInfo', '本章信息', 'Chapter information'),
       E('reviewReport', '审稿报告', 'Review report'),
       E('draftContent', '待修正文', 'Draft content'),
       E('userRefinePrompt', '作者额外指导', 'Author refinement note'),
+      E('wordNumber', '字数', 'Target length'),
     ]),
     requiredContextVariables: REQUIRED,
     role: {
@@ -1349,6 +1351,9 @@ Return only the revised full chapter, about {{wordNumber}} words. No explanation
 
 【历史】
 {{historyText}}
+
+【本章信息】
+{{chapterInfo}}
 
 【审稿报告】
 {{reviewReport}}
@@ -1369,6 +1374,9 @@ Return only the revised full chapter, about {{wordNumber}} words. No explanation
 【History】
 {{historyText}}
 
+【Chapter information】
+{{chapterInfo}}
+
 【Review report】
 {{reviewReport}}
 
@@ -1384,7 +1392,7 @@ Return only the revised full chapter, about {{wordNumber}} words. No explanation
 Revise according to the review report. Each issue is either resolved or left explicitly undecided; do not add new plot, people, or foreshadowing.`,
     },
     guidance: {
-      zh: '只做审稿意见要求的改动，不扩写篇幅，不重写未点名段落。作者额外指导与审稿意见冲突时，以作者指导为准并保留正文事实。',
+      zh: '只做审稿意见要求的改动，不扩写篇幅，不重写未点名段落。作者额外指导与审稿意见冲突时，以作者指导为准并保留正文事实。改完必须过 story-deslop 去味：按表达/用笔/故事三层自检，成稿要能通过 check-ai-patterns.js 的 review_required 门槛。',
       en: 'Make only the changes the review asks for. Do not expand length or rewrite unnamed paragraphs. When the author note conflicts with the report, follow the author note while preserving chapter facts.',
     },
     suffix: {

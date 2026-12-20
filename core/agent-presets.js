@@ -62,7 +62,7 @@ export const BUILTIN_PRESETS = Object.freeze([
     scope: 'editor',
     runner: 'editor',
     promptFile: 'editor-agent',
-    description: '只管把出好的镜头剪成片：写决定书、算时长、出成片。不碰剧本和分镜。',
+    description: '跟随本剧集的剪辑路线：剪映草稿或 HyperFrames 本机出片。只剪已有素材，不碰剧本和分镜。',
     builtin: true,
   },
   {
@@ -72,6 +72,16 @@ export const BUILTIN_PRESETS = Object.freeze([
     runner: 'novel',
     promptFile: 'novel-agent',
     description: '只管把小说写出来：定设定、拉大纲、写正文、管人物与伏笔。不碰分镜、不出图。',
+    builtin: true,
+  },
+  {
+    id: 'tomato-publisher',
+    name: '番茄发布',
+    scope: 'novel',
+    runner: 'novel',
+    flavor: 'tomato-publish',
+    promptFile: 'tomato-publisher-agent',
+    description: '专管番茄作家专区里的建书、章节填写与发布；可只读当前本地小说项目作为上传来源，不修改本地稿件。',
     builtin: true,
   },
   {
@@ -318,11 +328,26 @@ export function readPresetPrompt(dataRoot, id) {
   const all = listPresets(dataRoot)
   const hit = all.find((p) => p.id === String(id ?? ''))
   if (!hit) throw new Error(`没有这个预设：${id}`)
-  try {
-    return fs.readFileSync(promptFilePath(hit.promptFile), 'utf8')
-  } catch {
-    return ''
+  // 先读用户可写层；没有就回落仓库内置 prompts/（全新环境里内置预设不能是空串，B14）。
+  const dirs = [...new Set([promptWriteDir(), promptDir()].filter(Boolean))]
+  for (const dir of dirs) {
+    const file = path.join(dir, `${hit.promptFile}.md`)
+    try {
+      const raw = fs.readFileSync(file, 'utf8')
+      // 用户自己存的是 wrapPrompt 格式，原样返回；内置的整段覆盖 md 带 SYSTEM + USER，
+      // 预设卡只编辑人设（SYSTEM 段），这里抠出 SYSTEM 正文再包回同一格式，UI stripPromptWrap 才对得上。
+      const builtinFile = path.resolve(promptDir(), `${hit.promptFile}.md`)
+      if (path.resolve(file) !== builtinFile) return raw
+      const m = /^=====\s*SYSTEM\s*=====\s*$/im.exec(raw)
+      if (!m) return raw
+      const rest = raw.slice(m.index + m[0].length)
+      const end = /^=====\s*(SYSTEM|USER)\s*=====\s*$/im.exec(rest)
+      return wrapPrompt(end ? rest.slice(0, end.index) : rest)
+    } catch {
+      /* 这一层没有，继续回落 */
+    }
   }
+  return ''
 }
 
 /**

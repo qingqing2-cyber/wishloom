@@ -16,19 +16,28 @@
 export const PLAN_PASS = new Set(['dsh_plan_enter', 'dsh_plan_exit', 'set_progress'])
 
 /**
+ * 会跑任意命令的工具名（`shell` 是 `run_command` 的别名，A11）。
+ * 它们 kind 都是 'write'，半自动档（auto）也要停下来问 —— 自动执行任意命令风险太高。
+ */
+export const SHELL_TOOLS = new Set(['shell', 'run_command'])
+
+/**
  * 这个工具会不会改东西。
  *
- * 判据只有两条：
- *   ① kind 是 text / gen —— 改字段、跑生成，都算动手；
+ * 判据只有三条：
+ *   ① kind 是 text / gen / write —— 改字段、跑生成、写文件、跑命令，都算动手；
  *   ② 声明成 read 但其实在写盘的少数几个（记忆文件）。
  * 其余（read）当只读。
+ *
+ * 2026-12-18（A11）：以前漏了 kind==='write'，导致 `shell`/`run_command`/`write_file`
+ * 这些声明的写工具绕过路径沙箱与方案模式隐藏。
  */
 export function isWriteTool(tool) {
   const name = String(tool?.name ?? '')
   if (!name) return false
   if (PLAN_PASS.has(name)) return false
   const kind = String(tool?.kind ?? '')
-  if (kind === 'gen' || kind === 'text') return true
+  if (kind === 'gen' || kind === 'text' || kind === 'write') return true
   return /^(memory_save|memory_update|memory_forget)$/.test(name)
 }
 
@@ -55,7 +64,9 @@ export function shouldAsk(level, tool) {
   const lv = normalizeLevel(level)
   if (lv === 'never') return false
   const kind = String(tool?.kind ?? '')
-  if (lv === 'auto') return kind === 'gen'
+  const name = String(tool?.name ?? '')
+  // 半自动：出片（花钱）和跑命令（shell/run_command，任意代码执行）都要停。
+  if (lv === 'auto') return kind === 'gen' || SHELL_TOOLS.has(name)
   return kind !== 'read'
 }
 
@@ -77,6 +88,16 @@ export function approvalPromptLine(level) {
 export function describeLevel(level) {
   const lv = normalizeLevel(level)
   if (lv === 'never') return '全自动：不再问，一路做到底'
-  if (lv === 'auto') return '半自动：只有出片（花钱）才停'
+  if (lv === 'auto') return '半自动：出片（花钱）和跑命令才停'
   return '逐步：除了只读，每步都停'
+}
+
+/**
+ * 子任务内部待确认动作是否默认自动放行（2026-12-19，用户要求「子任务默认自动放行」）。
+ * 设置键：config.agent.subagentAutoApprove；缺省（老配置没有这个键）按开处理。
+ * 关掉（false）就回到老规矩：子任务遇到待确认动作停下来交回主对话，由人点头。
+ * 注意：这只管子任务内部的动作；「派活」这个动作本身还受上面的审批档位管。
+ */
+export function subagentAutoApproveEnabled(cfg) {
+  return cfg?.agent?.subagentAutoApprove !== false
 }

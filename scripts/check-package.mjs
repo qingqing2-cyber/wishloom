@@ -37,7 +37,13 @@ const FORBIDDEN = [
   { re: /providers\.json\.bad-/, why: '坏配置留档' },
 ]
 /** 允许保留的少量 docs（白名单）。 */
-const DOCS_ALLOW = new Set(['使用手册-角色一致性与任务中心.md', '开发手册.md', '插件开发指南.md', '记忆与压缩与配乐.md', '账号服务部署.md'])
+const DOCS_ALLOW = new Set([
+  '使用手册-角色一致性与任务中心.md', '开发手册.md', '插件开发指南.md', '记忆与压缩与配乐.md', '账号服务部署.md',
+  // 2026-12-19：这几篇随 v1.0.8 一起进的 docs/，之前没进白名单导致打包闸门必失败。
+  'HyperFrames路线.md', 'HyperFrames阶段AB.md', 'HyperFrames阶段CD.md', '功能断点修复.md',
+  // 2026-12-20：手机连接（M1–M3）部署与安全说明。
+  '手机连接与云中继.md',
+])
 
 /** 近似 electron-builder 的 files 语义：按顶层条目决定「收什么」，再套排除规则。 */
 function walk(dir, out = [], depth = 0) {

@@ -19,14 +19,21 @@ import { mountBoard } from './board.js'
 import { createMarketView } from './market-ui.js'
 import { HOTKEY_DEFAULTS, resolveBindings } from './hotkeys.js'
 import { renderRich } from './rich.js'
+import { attachUserActions, attachAssistantActions } from './msg-actions.js'
 import { sanitizeAssistantText } from './safe-text.js'
 import { bindMemoryCat } from './memory-ui.js'
 import { bindBillionCat } from './billion-ui.js'
 import { bindCapabilityCat } from './capability-ui.js'
 import { mountCapSide } from './cap-side.js'
 import { installSubagents } from './subagent-ui.js'
+import { installExpertTeam } from './expert-team-ui.js'
 import { renderSkillPanes } from './skill-panes.js'
 import { initModelPicker, mountModelPickers, syncModelPickers, openModelManager, pickedOf } from './model-picker.js'
+import { bindAboutStorage } from './about-storage.js'
+import { bindExpertsCat } from './experts-ui.js'
+import { bindRemoteCat } from './remote-ui.js'
+import { agentImagePayload, createAgentImageComposer, releaseAgentImages, renderAgentImages } from './agent-image-input.js'
+import { editRouteOf, normalizeEditRoute } from '../core/edit-route.js'
 
 /** 分组标记的显示名：★ 是「本地」组，'#' 是认不出首字母的杂项。 */
 const groupLabel = (init) => (init === '★' ? '本机' : init === '#' ? '其他' : init)
@@ -54,6 +61,11 @@ const state = {
    * 预设只换人格不换循环，所以这里不存任何执行逻辑，纯名单。
    */
   presets: { active: '', runners: [], items: [] },
+  /**
+   * 专家包（2026-12-19）：短剧模式自己那一份 —— { active, items }（主进程 expert:list('drama')）。
+   * active 非空 = 现在用的是专家包（优先于 presets.active）；空串 = 没用专家包，走预设。
+   */
+  experts: { active: '', items: [] },
   /** 剪辑师的状态单独拉一份存着（project.editor 不在 project 顶层常驻，省得每次重读） */
   editorState: null,
   /** 当前在看哪一章。一张卡一集，七个标签都跟着它过滤。 */
@@ -343,6 +355,7 @@ async function boot() {
     bindEvents()
     // 子智能体入口要在 bindEvents 之后挂：它自己绑自己的按钮
     mountSubAgentBtn()
+    expertTeam() // 专家团成员界面（默认隐藏，从「专家团队」卡点成员时打开）
     initTheme()
     // 配置里的 ui.* 才是用户真正的偏好（themeMode / themeColor / fontScale / radius），
     // 上面 initTheme() 只是按 localStorage 先把首帧压住，这里再把偏好覆盖上去。
@@ -1746,7 +1759,6 @@ function archiveTrace() {
   const who = isEditor() ? 'editor' : 'maker'
   AGENT_TRACE_DONE[who] = AGENT_TRACE.slice()
   AGENT_TRACE.length = 0
-  paintTraceBar()
 }
 
 /** 同一步的标签就地换掉（thinking 会连着来好几次，不能一行行堆上去）。 */
@@ -1755,9 +1767,6 @@ function pushTrace(entry) {
   if (at >= 0) AGENT_TRACE[at] = { ...AGENT_TRACE[at], ...entry }
   else AGENT_TRACE.push(entry)
   while (AGENT_TRACE.length > TRACE_LIMIT) AGENT_TRACE.shift()
-  // 过程条是常驻的，得跟着每次事件走 —— 只靠 repaintTrace 的话，
-  // 那些不重画对话流的步骤（比如连续两次思考）在条上就不动了。
-  paintTraceBar()
 }
 
 /** 工具跑完了：把它那行标成完成态（变灰），有结果就带上结果。 */
@@ -1769,7 +1778,6 @@ function finishTrace(summary, ok) {
       // 摘要跟标签一字不差就别挂第二遍：读 skill 时主进程回的摘要就是 skill 名，
       // 而标签已经写着「加载 skill：<名>」，窄栏里会排成两行同一个名字。
       if (s && !String(AGENT_TRACE[i].text || '').includes(s)) AGENT_TRACE[i].summary = s
-      paintTraceBar()
       return
     }
   }
@@ -1788,12 +1796,12 @@ function settleTrace(reason) {
     t.state = 'done'
     if (why && !t.summary) t.summary = why
   }
-  paintTraceBar()
 }
 
 function traceLine(t) {
   const row = el('div', `atrace ${t.state || 'done'}${t.kind === 'skill' ? ' skill' : ''}`)
-  row.appendChild(el('i', 'atrace-dot'))
+  // 2026-12-19（用户）：「正在思考」左边那个转动的圈不要了 —— 思考行不画圆点，只留文字渐亮。
+  if (t.kind !== 'think') row.appendChild(el('i', 'atrace-dot'))
   row.appendChild(el('span', 'atrace-text', t.text))
   if (t.summary) row.appendChild(el('span', 'atrace-sum', t.summary))
   return row
@@ -1838,170 +1846,9 @@ function lastReply(box) {
 function repaintTrace(box, anchor) {
   if (!box) return
   mountTrace(box, anchor ?? null)
-  paintTraceBar()
   if (!anchor) box.scrollTop = box.scrollHeight
 }
 
-/* ---------------------------------------------------------------- 常驻过程条
- *
- * 上面那盒 .atrace-box 挂在 #messages 里，renderMessages() 一句
- * box.innerHTML='' 就把它连根拔了 —— 一轮跑完、换一章、从别的页签切回来，
- * 刚看到的「正在思考 / 加载 skill：X」全没了。作者眼里就是「什么都没发生」。
- *
- * 所以再画一条，放在 #messages 与 .composer 之间（#agent-tracebar），
- * 谁重画都碰不到它。它只回答两个问题：现在在干什么、还活着吗。
- * 干完 4 秒自动收起，把地方还给对话 —— 常驻不等于一直占着。
- *
- * 和 novel-mode.js 里那份是同名的两套：那边是单本小说的对话流，这边是
- * 制作 Agent / 剪辑师两个 who 共用一块对话，各读各的 AGENT_TRACE。
- */
-const TRACE_BAR_IDLE_MS = 4000
-// 多久没有任何新事件就算「没动静」。非流式一轮两三分钟很正常，门槛给宽；
-// 超过它还不吭声，多半是请求挂了 / 网断了 / 主进程没回。
-const TRACE_BAR_STALL_MS = 90000
-let traceBarStart = 0 // 这一轮开始干活的时刻，用来走秒
-let traceBarIdleAt = 0 // 收工的时刻，到点自动收起
-let traceBarTimer = 0
-let traceBarShown = '' // 上一次画出来的主标签，用来判断要不要重置秒数
-let traceBarLastAt = 0 // 最后一次收到事件（或开始干活）的时刻，用来判断有没有卡死
-
-/** 当前这位 Agent 的标签数组。剪辑师和制作 Agent 绝不串。 */
-function traceList() {
-  return AGENT_TRACE
-}
-
-function traceBarNode() {
-  return $('#agent-tracebar')
-}
-
-function traceBarTick() {
-  const bar = traceBarNode()
-  if (!bar) return
-  const n = bar.querySelector('.tracebar-time')
-  if (!n) return
-  if (!traceBarStart) {
-    n.hidden = true
-    return
-  }
-  const s = Math.max(0, Math.round((Date.now() - traceBarStart) / 1000))
-  n.hidden = false
-  n.textContent = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
-
-  // 静默太久：条还在转圈，但得说清楚「是我在等它，不是它没动」。
-  // 模型是非流式调用，一轮两三分钟很正常，所以门槛给得宽；
-  // 超过它还不吭声，多半是请求挂了 / 网断了 / 主进程没回。
-  const stall = bar.querySelector('.tracebar-stall')
-  if (!stall) return
-  const quiet = traceBarLastAt ? Date.now() - traceBarLastAt : 0
-  if (bar.classList.contains('is-live') && !bar.classList.contains('is-warn') && quiet >= TRACE_BAR_STALL_MS) {
-    const q = Math.round(quiet / 1000)
-    // 「1 分钟」和「1 分 34 秒」差别很大：前者像刚等一会儿，后者才是真卡住了
-    const how = q < 60 ? `${q} 秒` : `${Math.floor(q / 60)} 分 ${String(q % 60).padStart(2, '0')} 秒`
-    stall.hidden = false
-    stall.textContent = `已经 ${how}没有新动静了，还在等模型回话`
-  } else {
-    stall.hidden = true
-    stall.textContent = ''
-  }
-}
-
-function traceBarStopTimer() {
-  if (traceBarTimer) {
-    clearInterval(traceBarTimer)
-    traceBarTimer = 0
-  }
-}
-
-function paintTraceBar() {
-  const bar = traceBarNode()
-  if (!bar) return
-  const main = bar.querySelector('.tracebar-main')
-  const time = bar.querySelector('.tracebar-time')
-  const sum = bar.querySelector('.tracebar-sum')
-  if (!main) return
-
-  const list = traceList()
-  const doing = list.filter((t) => t.state === 'doing')
-  const cur = doing.length ? doing[doing.length - 1] : null
-  const waiting = list.some((t) => t.state === 'wait')
-  const busy = Boolean(agentBusy) || Boolean(cur) || waiting
-
-  let text = ''
-  let tone = '' // '' | 'live' | 'skill' | 'warn' | 'bad' | 'idle'
-  if (cur) {
-    text = String(cur.text || '正在干活')
-    tone = cur.kind === 'skill' ? 'skill' : 'live'
-  } else if (waiting) {
-    text = '等你点头：它停在这儿了'
-    tone = 'warn'
-  } else if (agentBusy) {
-    // 刚发出去、事件还没到的那一两秒：不能空着，否则点完发送像没反应
-    const last = list[list.length - 1]
-    text = last ? String(last.text || '正在干活') : '正在读你的话…'
-    tone = 'live'
-  } else {
-    text = '待命'
-    tone = 'idle'
-  }
-
-  // 换了一件事做 → 秒数重算，不然「加载 skill」会接着「思考」的时间往下走
-  if (text !== traceBarShown) {
-    traceBarShown = text
-    traceBarStart = busy ? Date.now() : 0
-    // 换了标签就是有新动静，卡死计时从头算
-    if (busy) traceBarLastAt = Date.now()
-  }
-  if (busy && !traceBarStart) traceBarStart = Date.now()
-  if (busy && !traceBarLastAt) traceBarLastAt = Date.now()
-  if (!busy) traceBarLastAt = 0
-
-  main.textContent = text
-  bar.className = `tracebar${tone ? ` is-${tone}` : ''}${busy ? ' is-live' : ''}`
-  if (tone === 'idle') bar.classList.add('is-idle')
-
-  // 摘要：最近一条带 summary 的步骤。跟主标签一字不差就不挂（skill 名重复的老毛病）
-  let s = ''
-  for (let i = list.length - 1; i >= 0; i--) {
-    if (list[i].summary) {
-      s = String(list[i].summary)
-      break
-    }
-  }
-  if (s && s !== text && !text.includes(s)) {
-    sum.hidden = false
-    sum.textContent = s
-    bar.classList.add('has-sum')
-  } else {
-    sum.hidden = true
-    sum.textContent = ''
-    bar.classList.remove('has-sum')
-  }
-
-  if (busy) {
-    traceBarIdleAt = 0
-    bar.hidden = false
-    if (!traceBarTimer) traceBarTimer = setInterval(traceBarTick, 500)
-    traceBarTick()
-  } else {
-    traceBarStart = 0
-    if (time) time.hidden = true
-    traceBarStopTimer()
-    // 干完了先留 4 秒让最后一步能被看见，再收起
-    if (!traceBarIdleAt) traceBarIdleAt = Date.now()
-    if (Date.now() - traceBarIdleAt >= TRACE_BAR_IDLE_MS) bar.hidden = true
-    else {
-      bar.hidden = false
-      setTimeout(() => {
-        if (!agentBusy && !AGENT_TRACE.some((t) => t.state === 'doing')) {
-          const b = traceBarNode()
-          if (b && traceBarIdleAt) b.hidden = true
-        }
-      }, TRACE_BAR_IDLE_MS + 50)
-    }
-  }
-}
-
-/** 把「3/12」这种进度挂到正在动的那一行上。 */
 function traceSummary(text) {
   const s = String(text || '').trim()
   if (!s) return
@@ -2078,7 +1925,7 @@ function queueRender() {
       }, 0)
       continue
     }
-    row.appendChild(el('span', null, q.text))
+    row.appendChild(el('span', null, `${q.text}${q.images?.length ? ` · 📷 ${q.images.length} 张` : ''}`))
     const acts = el('div', 'queue-acts')
     const now = el('button', 'queue-act', '立即发送')
     now.title = '打断当前这一轮，马上发这条'
@@ -2098,6 +1945,7 @@ function queueRender() {
       e.stopPropagation()
       const at = AGENT_QUEUE.indexOf(q)
       if (at >= 0) AGENT_QUEUE.splice(at, 1)
+      releaseAgentImages(q.images)
       queueRender()
     }
     acts.append(now, edit, del)
@@ -2132,15 +1980,16 @@ function agentBusyOf(r) {
  * 用户气泡是不是已经在屏幕上了。
  * abort / refreshAfterRun 重画可能把乐观气泡擦掉，发之前补一次，避免重复。
  */
-function userEchoExists(text) {
+function userEchoExists(text, images = []) {
   const box = $('#messages')
   if (!box) return false
   const last = [...box.querySelectorAll('.bubble.user')].pop()
-  return Boolean(last && last.textContent.trim() === String(text || '').trim())
+  const count = Array.isArray(images) ? images.length : 0
+  return Boolean(last && last.textContent.trim() === String(text || '').trim() && last.querySelectorAll('.bubble-images img').length >= count)
 }
 
-function ensureUserEcho(text) {
-  if (!userEchoExists(text)) appendMessage('user', text)
+function ensureUserEcho(text, images = []) {
+  if (!userEchoExists(text, images)) appendMessage('user', text, '', null, images)
 }
 
 /**
@@ -2155,12 +2004,12 @@ async function queueSendNow(q) {
   q.editing = false
   delete q.draft
   q.sending = true
-  appendMessage('user', q.text)
+  appendMessage('user', q.text, '', null, q.images || [])
   queueRender()
   let busy = agentBusy
   if (!busy) {
     try {
-      busy = agentBusyOf(await (isEditor() ? api.editorBusy() : api.agentBusy()))
+      busy = agentBusyOf(await (isEditor() ? api.editorBusy() : api.agentBusy(state.project?.id)))
     } catch { /* 问不到就按本地状态 */ }
   }
   if (busy) {
@@ -2175,7 +2024,7 @@ async function queueSendNow(q) {
     for (let i = 0; i < 50; i += 1) {
       let b = false
       try {
-        b = agentBusyOf(await (isEditor() ? api.editorBusy() : api.agentBusy()))
+        b = agentBusyOf(await (isEditor() ? api.editorBusy() : api.agentBusy(state.project?.id)))
       } catch { /* 问不到就继续等本地 pump */ }
       if (!b) break
       await new Promise((r) => setTimeout(r, 100))
@@ -2186,8 +2035,9 @@ async function queueSendNow(q) {
     for (let i = 0; i < 80 && queuePumping; i += 1) await new Promise((r) => setTimeout(r, 100))
   }
   // abort / 重画可能把刚才那条乐观气泡擦掉；发之前补一次。
-  ensureUserEcho(q.text)
-  const ok = await sendNow(q.text, false)
+  ensureUserEcho(q.text, q.images || [])
+  const ok = await sendNow(q.text, false, q.images || [])
+  if (ok) releaseAgentImages(q.images)
   if (!ok) {
     q.sending = false
     const first = AGENT_QUEUE.findIndex((x) => x.who === q.who)
@@ -2197,10 +2047,10 @@ async function queueSendNow(q) {
 }
 
 /** 排一条。Agent 忙的时候调用；不忙就直接发，不走这儿。 */
-function queuePush(text) {
+function queuePush(text, images = []) {
   const t = String(text || '').trim()
-  if (!t) return
-  AGENT_QUEUE.push({ who: state.who, text: t })
+  if (!t && !images.length) return
+  AGENT_QUEUE.push({ who: state.who, text: t, images })
   queueRender()
 }
 
@@ -2227,7 +2077,8 @@ async function queuePump() {
       if (!item) break
       item.sending = true
       queueRender()
-      const ok = await sendNow(item.text)
+      const ok = await sendNow(item.text, true, item.images || [])
+      if (ok) releaseAgentImages(item.images)
       if (!ok) {
         // 发失败就放回原位，别悄悄吞掉用户的话
         item.sending = false
@@ -2420,7 +2271,7 @@ function renderMessages() {
   // 还没跟 Agent 说过话：旧聊天记录照样显示，一条都没有才给欢迎页
   if (!hist.length) {
     if (chat.length) {
-      for (const m of chat) box.appendChild(bubble(m.role, m.text ?? m.content ?? ''))
+      for (const m of chat) box.appendChild(bubble(m.role, m.text ?? m.content ?? '', '', null, false, [], { at: m.at || 0 }))
       mountTrace(box, null)
       box.scrollTop = box.scrollHeight
       return
@@ -2479,6 +2330,7 @@ function renderMessages() {
     box.appendChild(older)
   }
   const seq = []
+  let lastUserRef = ''
   for (let hi = 0; hi < hist.length; hi++) {
     const h = hist[hi]
     // 压缩摘要 + 紧随其后的「被压掉原文」（wireSkip）：合成一张可展开的卡。
@@ -2492,20 +2344,26 @@ function renderMessages() {
     }
     const isTool = h.role === 'tool'
     const last = seq[seq.length - 1]
-    if (isTool && last && last.group && last.items.length < 40) last.items.push(h)
+    if (isTool && last && last.group) last.items.push(h)
     else if (isTool) seq.push({ group: true, items: [h] })
-    else seq.push(h)
+    else {
+      if (h.role === 'user') lastUserRef = h.ref || ''
+      seq.push(h.role === 'assistant' ? { ...h, _prevUserRef: lastUserRef } : h)
+    }
   }
+  const modelTag = currentModelTag()
   for (let i = 0; i < seq.length; i++) {
     const it = seq[i]
     if (it.group && it.items.length >= 2) box.appendChild(groupCard(it))
     else if (it.group) box.appendChild(stepCard(it.items[0]))
     else if (it.role === 'compact') box.appendChild(compactCard(it))
-    else if (it.role === 'user') box.appendChild(bubble('user', it.text || ''))
+    else if (it.role === 'user') box.appendChild(bubble('user', it.text || '', '', null, false, it.images || [], { at: it.at, ref: it.ref || '' }))
     else
       box.appendChild(
         // 后面已经有人说过话 → 这条回复的选项早就选过了，画成禁用态
-        bubble('assistant', it.text || '', it.thought, it.options, optionsUsed(seq, i)),
+        bubble('assistant', it.text || '', it.thought, it.options, optionsUsed(seq, i), [], {
+          at: it.at, ref: it.ref || '', prevUserRef: it._prevUserRef || '', modelLabel: modelTag,
+        }),
       )
   }
   if (ag?.pending) box.appendChild(pendingCard(ag.pending))
@@ -2586,20 +2444,41 @@ function syncWhoSwitch() {
     return p.runner === 'novel' ? 'novel' : p.runner === 'editor' ? 'editor' : 'maker'
   }
   const items = (state.presets?.items || []).filter((p) => scopeOf(p) !== 'novel')
+  const expertItems = state.experts?.items || []
+  const exCur = expertItems.find((x) => x.id === state.experts?.active)
   const cur = items.find((p) => p.id === state.presets?.active)
-  if (box) box.textContent = cur?.name || (isEditor() ? '剪辑师' : '制作 Agent')
+  // 专家包选中时，当前身份显示专家名（专家优先于预设；不选专家就还是预设）。
+  if (box) box.textContent = exCur?.name || cur?.name || (isEditor() ? '剪辑师' : '制作 Agent')
+  const presetActiveId = exCur ? '' : state.presets?.active
 
   const menu = $('#who-menu')
   if (menu) {
     menu.replaceChildren()
+    // 专家包（短剧模式专属，2026-12-19）
+    if (expertItems.length) {
+      menu.appendChild(el('div', 'who-menu-empty', '专家包（短剧）· 选哪个用哪个'))
+      for (const x of expertItems) {
+        const on = x.id === state.experts?.active
+        const b = el('button', `who-item who-expert${on ? ' active' : ''}`)
+        b.type = 'button'
+        b.setAttribute('role', 'option')
+        b.setAttribute('aria-selected', on ? 'true' : 'false')
+        b.appendChild(el('span', 'who-item-name', `${x.name} · ${x.expertType === 'team' ? `专家团 ${x.memberCount} 人` : '专家'}`))
+        const desc = x.profession || x.description || ''
+        if (desc) b.appendChild(el('span', 'who-item-desc', desc))
+        b.onclick = () => { closeWhoMenu(); pickExpert(x.id) }
+        menu.appendChild(b)
+      }
+    }
     if (!items.length) {
       menu.appendChild(el('div', 'who-menu-empty', '预设还没读出来'))
     } else {
       for (const p of items) {
-        const b = el('button', `who-item${p.id === state.presets?.active ? ' active' : ''}`)
+        const on = p.id === presetActiveId
+        const b = el('button', `who-item${on ? ' active' : ''}`)
         b.type = 'button'
         b.setAttribute('role', 'option')
-        b.setAttribute('aria-selected', p.id === state.presets?.active ? 'true' : 'false')
+        b.setAttribute('aria-selected', on ? 'true' : 'false')
         b.appendChild(el('span', 'who-item-name', p.name + (p.builtin ? '' : ' ·自建')))
         if (p.description) b.appendChild(el('span', 'who-item-desc', p.description))
         b.onclick = () => { closeWhoMenu(); selectPreset(p.id) }
@@ -2611,6 +2490,7 @@ function syncWhoSwitch() {
     foot.onclick = () => { closeWhoMenu(); openSettingsAt('presets') }
     menu.appendChild(foot)
   }
+  paintQuickChips()
 
   const input = $('#input')
   if (input) {
@@ -2659,6 +2539,11 @@ async function selectPreset(id) {
     toast(`换不了这个人：${e?.message || e}`, 'err')
     return
   }
+  // 选了预设 = 不再用专家包（「选哪个用哪个，不选就是不用」；2026-12-19）。
+  if (state.experts?.active) {
+    try { await api.expertSetActive('drama', '') } catch { /* 清不掉也不挡换预设 */ }
+    await loadExperts()
+  }
   const p = (state.presets.items || []).find((x) => x.id === id)
   const scopeOf = (q) => {
     const s = String(q?.scope || '')
@@ -2695,6 +2580,7 @@ async function selectPreset(id) {
 /** 拉一次预设名单（启动、进设置页改完、右上角打开下拉前都可以调）。 */
 async function loadPresets() {
   const empty = { active: '', byRunner: {}, runners: [], items: [] }
+  await loadExperts()
   try {
     const r = await api.presetList()
     // call() 统一包成 {ok, data}，名单在 data 里 —— 直接拿 r 当名单会让 items 永远是 undefined，
@@ -2712,10 +2598,57 @@ async function loadPresets() {
   // 只有选中了「剪辑师」才切到剪辑循环。通用预设（scope:'any'，runner 为空）
   // 借用当前项目自己那套循环，绝不能把 state.who 写成空字符串 ——
   // 那会让后面每个 isEditor() 判断都落空，界面卡在半截。
-  if (cur && (cur.runner === 'editor' || cur.runner === 'maker') && cur.runner !== state.who) {
+  // 专家包激活时统一走制作循环（专家只挂在 maker/novel 两套循环上）。
+  if (!state.experts?.active && cur && (cur.runner === 'editor' || cur.runner === 'maker') && cur.runner !== state.who) {
     state.who = cur.runner
   }
   return state.presets
+}
+
+/** 拉一次短剧模式的专家包名单（主进程 expert:list('drama')）。没装过就是空名单。 */
+async function loadExperts() {
+  const empty = { active: '', items: [] }
+  try {
+    const r = await api.expertList('drama')
+    state.experts = r?.ok && r.data ? { active: r.data.active || '', items: r.data.items || [] } : empty
+  } catch {
+    state.experts = state.experts || empty
+  }
+  paintQuickChips()
+  return state.experts
+}
+
+/** 右栏输入框上方那三条快捷话术：专家包激活时换成它的 quickPrompts，取消后还原默认。 */
+const QUICK_CHIP_DEFAULTS = []
+function paintQuickChips() {
+  const chips = [...document.querySelectorAll('.quick-chip')]
+  if (!chips.length) return
+  if (!QUICK_CHIP_DEFAULTS.length) {
+    for (const b of chips) QUICK_CHIP_DEFAULTS.push({ text: b.textContent, fill: b.dataset.fill || '' })
+  }
+  const ex = (state.experts?.items || []).find((x) => x.id === state.experts?.active)
+  const qp = (ex?.quickPrompts || []).slice(0, chips.length)
+  chips.forEach((b, i) => {
+    const d = QUICK_CHIP_DEFAULTS[i] || { text: '', fill: '' }
+    if (qp[i]) { b.textContent = qp[i]; b.dataset.fill = qp[i] }
+    else { b.textContent = d.text; b.dataset.fill = d.fill }
+  })
+}
+
+/** 选一个专家包（短剧模式）：主进程记下 active，再把右栏切到制作循环并重画。 */
+async function pickExpert(id) {
+  try {
+    const r = await api.expertSetActive('drama', id)
+    if (!r?.ok) throw new Error(r?.error || '选不上')
+  } catch (e) {
+    toast(`切不了专家包：${e?.message || e}`, 'err')
+    return
+  }
+  await loadExperts()
+  if (state.who !== 'maker') await switchWho('maker')
+  syncWhoSwitch()
+  const ex = (state.experts.items || []).find((x) => x.id === id)
+  toast(`已切换到专家包「${ex?.name || id}」，下一轮对话生效`)
 }
 
 /** 换人：只切界面和状态，不动任何数据。 */
@@ -2790,7 +2723,7 @@ function optionsUsed(messages, index) {
   return false
 }
 
-function bubble(role, text, thought, options, used = false) {
+function bubble(role, text, thought, options, used = false, images = [], meta = {}) {
   const b = el('div', `bubble ${role}`)
   const body = el('div', 'bubble-text')
   // 助手说的是 Markdown（**重点**、- 并列、### 小标题），排一下才读得下去；
@@ -2799,6 +2732,8 @@ function bubble(role, text, thought, options, used = false) {
   if (role === 'assistant') body.appendChild(renderRich(shown))
   else body.textContent = shown
   b.appendChild(body)
+  const imageStrip = renderAgentImages(images, api.mediaUrl)
+  if (imageStrip) b.appendChild(imageStrip)
   const t = role === 'assistant' ? sanitizeAssistantText(thought).trim() : String(thought || '').trim()
   if (role === 'assistant' && t && t !== shown.trim()) {
     const line = el('div', 'bubble-thought')
@@ -2810,7 +2745,97 @@ function bubble(role, text, thought, options, used = false) {
   if (role === 'assistant' && opts.length) {
     b.appendChild(optionsRow(opts, (o) => pickOption(o, b), used))
   }
+  // 气泡操作条（2026-12-19，仿 WorkBuddy）：用户——时间/复制/回退/编辑；
+  // 助手——复制/赞/踩/朗读/转发/重新生成/更多 + 模型标签 + 时间。
+  // meta.ref 是这条消息在 history 里的稳定标号（m00012）；没有它（乐观气泡）就只能复制。
+  const at = Number(meta.at) || Date.now()
+  if (role === 'user') {
+    attachUserActions(b, {
+      text: shown,
+      at,
+      toast,
+      onRewind: meta.ref && !isEditor() ? () => rewindToMessage(meta.ref, false) : null,
+      onEdit: meta.ref && !isEditor() ? () => rewindToMessage(meta.ref, true) : null,
+    })
+  } else {
+    attachAssistantActions(b, {
+      text: shown,
+      at,
+      modelLabel: meta.modelLabel || currentModelTag(),
+      fbKey: `${state.project?.id || ''}:${meta.ref || at}`,
+      toast,
+      onRegenerate: meta.prevUserRef && !isEditor() ? () => regenerateFromUser(meta.prevUserRef) : null,
+      onDelete: meta.ref && !isEditor() ? () => deleteFromMessage(meta.ref) : null,
+    })
+  }
   return b
+}
+
+/** 当前模型显示名（助手气泡底部的模型标签；跟着设置里选的模型走）。 */
+function currentModelTag() {
+  try {
+    const c = state.config?.llm
+    if (!c) return ''
+    const p = c.providers?.[c.active] || {}
+    const id = p.model || c.model || ''
+    if (!id) return p.label || ''
+    const lab = modelLabelOf(c.active, id)
+    if (lab && lab !== id) return lab
+    if (String(id).startsWith('group/')) return `${String(id).slice(6)} · 路由组`
+    const tail = String(id).split('/').filter(Boolean).pop() || id
+    return tail.replace(/#[0-9a-f]{4,}$/i, '')
+  } catch {
+    return ''
+  }
+}
+
+/** 截断对话到 ref 之前（回退 / 编辑重发 / 重新生成 / 删回复共用）。只动对话，不碰分镜/正文。 */
+async function truncateHistoryAt(ref) {
+  if (!state.project?.id || !ref || isEditor()) return false
+  try {
+    const r = await api.agentTruncate(state.project.id, ref)
+    if (r && r.ok === false) throw new Error(r.error || '回退失败')
+  } catch (e) {
+    toast(e?.message || '回退失败', 'error')
+    return false
+  }
+  AGENT_TRACE.length = 0
+  AGENT_TRACE_DONE[isEditor() ? 'editor' : 'maker'].length = 0
+  try { await refreshProject() } catch { /* 读不到就靠 renderMessages 用本地数据 */ }
+  renderMessages()
+  return true
+}
+
+function historyTextByRef(ref) {
+  const hist = currentAgent()?.history || []
+  const m = hist.find((x) => x?.ref === ref)
+  return m ? String(m.text || '') : ''
+}
+
+async function rewindToMessage(ref, edit = false) {
+  if (agentBusy) { toast('它还在跑，等这一步停了再回退', 'warn'); return }
+  const text = historyTextByRef(ref)
+  if (!(await truncateHistoryAt(ref))) return
+  if (edit) {
+    const box = $('#input')
+    if (box) { box.value = text; try { box.focus() } catch { /* 输入框可能已重画 */ } }
+    toast('已回退到这条，改完再发')
+  } else {
+    toast('已回退到这条之前')
+  }
+}
+
+async function deleteFromMessage(ref) {
+  if (agentBusy) { toast('它还在跑，等这一步停了再删', 'warn'); return }
+  if (await truncateHistoryAt(ref)) toast('已删除这条回复及之后')
+}
+
+async function regenerateFromUser(userRef) {
+  if (agentBusy) { toast('它还在跑，等这一步停了再试', 'warn'); return }
+  const text = historyTextByRef(userRef).trim()
+  if (!text) { toast('找不到这一轮的用户消息了', 'error'); return }
+  if (!(await truncateHistoryAt(userRef))) return
+  await sendNow(text, false)
 }
 
 /**
@@ -2843,12 +2868,14 @@ async function pickOption(o, bubbleNode) {
   if (queueOf().length) void queuePump()
 }
 
-function appendMessage(role, text, thought, options) {
+function appendMessage(role, text, thought, options, images = [], meta = {}) {
   const box = $('#messages')
   const w = box.querySelector('.welcome')
   if (w) w.remove()
-  box.appendChild(bubble(role, text, thought, options))
+  const b = bubble(role, text, thought, options, false, images, meta)
+  box.appendChild(b)
   box.scrollTop = box.scrollHeight
+  return b
 }
 
 /** 工具名 → 中文标签。第一次用到时从主进程拉一次，之后常驻。 */
@@ -2896,9 +2923,13 @@ async function loadAgentTools() {
 
 /** Agent 每一步都从主进程推回来：界面上当场多一张卡，状态栏跟着走。 */
 let agentUnsub = null
+let agentImageComposer = null
 function bindAgentEvents() {
   if (agentUnsub || !api.onAgentEvent) return
   agentUnsub = api.onAgentEvent(async (e) => {
+    // 小说 Agent 和短剧 Agent 共用同一条通道：事件带 projectId，
+    // 不是当前这部短剧的就别画（以前小说 Agent 在跑时，短剧页会把它当成自己的步骤）。
+    if (e.projectId && state.project?.id && String(e.projectId) !== String(state.project.id)) return
     // 事件带着 who：不是当前这位在干活，就只更状态不往屏幕上画
     // （两个 Agent 共用一条 IPC 通道，不分开的话切过去会看到别人的步骤混进来）
     const fromEditor = e.who === 'editor'
@@ -2909,11 +2940,30 @@ function bindAgentEvents() {
     const box = $('#messages')
     if (!box) return
     box.querySelector('.welcome')?.remove()
+    // 专家团成员车道的进度（stage==='member'）只当进度看：不能落进 reply / aborted / idle
+    // 分支（那会把 agentBusy 清成 false → 排队失效、下一条消息被主进程「正在做上一步」挡回。
+    // 2026-12-20 用户报障）。
+    if (e.stage === 'member') {
+      const msg = String(e.text || e.message || '').trim()
+      if (msg) {
+        setAgentStatus(msg, true)
+        traceSummary(msg)
+        repaintTrace(box)
+      }
+      return
+    }
+    // 另一块屏（手机 / 另一个窗口）发了消息：重读项目把历史画出来，
+    // 不然只看到「正在思考」、看不到人说的那句（2026-12-20 报障）。
+    if (e.type === 'user-message') {
+      await refreshProject()
+      return
+    }
     if (e.type === 'thinking') {
       // 模型是非流式调用，没有思考正文可显示；这里只报「在想第几步」，
       // 选完工具后那次返回的 thought 会挂在工具卡里（现成能力）。
-      setAgentStatus(thinkLabel(e), true)
-      pushTrace({ key: 'think-live', state: 'doing', kind: 'think', text: thinkLabel(e) })
+      const label = e.routeRetry ? String(e.text || '正在切换路由组候选') : thinkLabel(e)
+      setAgentStatus(label, true)
+      pushTrace({ key: 'think-live', state: 'doing', kind: 'think', text: label })
       repaintTrace(box)
       return
     }
@@ -3657,6 +3707,10 @@ function renderToolbar() {
     }
     // 默认路线：导剪映草稿。不渲染、不烧字幕，几秒写完，
     // 转场/关键帧/调色/花字/贴纸都留给剪映里继续改，最后在剪映导出。
+    if (editRouteOf(p, currentChapter()) === 'hyperframes') {
+      all('HyperFrames 出片', 'primary', () => runHyperframes(), false)
+      box.appendChild(el('span', 'hint', '本机直接渲染 MP4：字幕/花字/卡片/转场由 HTML 合成，无需打开剪映'))
+    } else {
     all('导剪映草稿（推荐）', 'primary', () => exportJianyingDraft(), false, {
       title: '导出一个剪映草稿？',
       desc: '把这一章已出好的镜头排成剪映时间线，写成剪映能直接打开的草稿。'
@@ -3664,6 +3718,32 @@ function renderToolbar() {
         + '\n\n转场、关键帧、调色、花字、贴纸都在剪映里改，改完在剪映导出。',
       okText: '开始导',
     })
+    }
+    // ---- HyperFrames 出片：stage 进度 / 失败原因 + 「切回剪映草稿」
+    if (editRouteOf(p, currentChapter()) === 'hyperframes' || state.hyperframesJob?.error) {
+      const job = state.hyperframesJob
+      if (job?.running) {
+        const line = el('div', 'hf-progress')
+        line.style.cssText = 'display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);margin:4px 0'
+        line.appendChild(el('span', 'hint', `HyperFrames 进行中：${job.stage || '生成工程'}${job.message ? ' — ' + job.message : ''}`))
+        box.appendChild(line)
+      }
+      if (job?.error) {
+        const err = el('div', 'hf-error')
+        err.style.cssText = 'margin:6px 0;padding:8px 10px;border:1px solid var(--err,#d9534f);border-radius:8px;font-size:12px;line-height:1.5;white-space:pre-wrap'
+        err.appendChild(el('div', null, 'HyperFrames 出片失败：' + job.error))
+        const acts = el('div')
+        acts.style.cssText = 'display:flex;gap:8px;margin-top:6px'
+        const back = el('button', 'btn ghost mini', '切回剪映草稿')
+        back.onclick = () => { state.hyperframesJob = null; setEditRoute('jianying') }
+        acts.appendChild(back)
+        const retry = el('button', 'btn mini', '重试 HyperFrames 出片')
+        retry.onclick = () => { const q = job.quality || 'draft'; state.hyperframesJob = null; runHyperframes(q, true) }
+        acts.appendChild(retry)
+        err.appendChild(acts)
+        box.appendChild(err)
+      }
+    }
     // 2026-12-05 用户明确：ffmpeg 那条直出 mp4 的路他自己不要了，全部砍掉，
     // 剪辑统一只走剪映草稿。这里原来有两个按钮（一键成片 / 直接出 mp4），
     // 连同 renderFilm / runFilmAuto / showFilmCheck 一起删了，别再加回来。
@@ -3679,7 +3759,9 @@ function renderToolbar() {
       title: '逐镜测一遍配音，把镜头尾巴收掉？',
       desc: '一镜 5 秒、配音 3 秒就说完，后面那 2 秒画面在空转。这一步把空转收掉。'
         + '\n\n不联网、不花额度；逐镜跑 ffmpeg 测静音，几十镜十几秒。'
-        + '\n\n只出「剪辑决定书」，一个文件都不动；确认后再点「导剪映草稿」才生效。',
+        + (editRouteOf(p, currentChapter()) === 'hyperframes'
+          ? '\n\n只出「剪辑决定书」，一个文件都不动；确认后再点「HyperFrames 出片」才生效。'
+          : '\n\n只出「剪辑决定书」，一个文件都不动；确认后再点「导剪映草稿」才生效。'),
       okText: '开始测',
     })
     if (autoOn) {
@@ -4065,7 +4147,9 @@ function renderCards() {
       // 空态不再自带按钮：工具栏那排就在正上方，同一个动作出现两次
       // 只会让人犹豫该点哪个。空态只负责说清楚这里会发生什么。
       box.appendChild(emptyHint('还没有成片', {
-        sub: '点上面那排「导剪映草稿（推荐）」：把这一章排成剪映时间线，在剪映里改转场、调色、花字，改完在剪映导出。',
+        sub: editRouteOf(p, ch) === 'hyperframes'
+          ? '本机直接渲染 MP4：字幕/花字/卡片/转场由 HTML 合成，无需打开剪映'
+          : '点上面那排「导剪映草稿（推荐）」：把这一章排成剪映时间线，在剪映里改转场、调色、花字，改完在剪映导出。',
       }))
       return
     }
@@ -8089,7 +8173,7 @@ async function askJianyingExtras() {
 function editFlowBar(p, ch, shots) {
   const bar = el('div', 'edit-flow-bar')
   // 独占一整行（工具栏是 flex，用 order + flex-basis 把它顶到最上面）
-  bar.style.cssText = 'flex:1 1 100%;order:-1;display:flex;flex-wrap:wrap;align-items:center;'
+  bar.style.cssText = 'flex:1 1 100%;min-width:0;order:-1;display:flex;flex-wrap:nowrap;align-items:center;'
     + 'gap:8px;padding:6px 2px 8px;border-bottom:1px solid var(--line);margin-bottom:6px;font-size:11.5px'
 
   // ---- 状态灯
@@ -8097,7 +8181,10 @@ function editFlowBar(p, ch, shots) {
   const lamp = el('span', null, running ? '● 运行中' : '● 空闲')
   lamp.style.cssText = `font-weight:600;color:${running ? 'var(--accent)' : 'var(--muted)'}`
   if (running && state.task?.title) lamp.title = state.task.title
-  bar.appendChild(lamp)
+  const flow = el('div', 'edit-flow-content')
+  flow.style.cssText = 'display:flex;align-items:center;gap:8px;min-width:0;flex:1;overflow-x:auto;white-space:nowrap;scrollbar-width:thin'
+  bar.appendChild(flow)
+  flow.appendChild(lamp)
 
   // ---- 这一章：几镜有视频 / 生成次数
   const totalShots = (p.shots ?? []).filter((s) => (s.chapterId || ch?.id) === ch?.id).length
@@ -8114,7 +8201,7 @@ function editFlowBar(p, ch, shots) {
     + ` · 生成：图 ${imgN} / 视频 ${vidN} / 配音 ${audN}`)
   info.title = '生成次数 = 每张卡的历史版本条数之和（能进成片的只有当前版本）。'
     + '\n项目里没有金额字段，所以这里不报钱 —— 不编数字。'
-  bar.appendChild(info)
+  flow.appendChild(info)
 
   // ---- 四个阶段
   const plans = (p.editPlans ?? []).filter((x) => x.chapterId === ch?.id)
@@ -8128,7 +8215,7 @@ function editFlowBar(p, ch, shots) {
     { key: 'export', label: '导草稿', done: drafts.length > 0, text: drafts.length ? `${drafts.length} 份` : '未导' },
   ]
   const sep = el('span', 'hint', '·')
-  bar.appendChild(sep)
+  flow.appendChild(sep)
   for (const [i, st] of stages.entries()) {
     const dot = el('button', 'edit-flow-dot')
     dot.style.cssText = 'display:inline-flex;align-items:center;gap:5px;background:none;border:0;'
@@ -8144,10 +8231,47 @@ function editFlowBar(p, ch, shots) {
     dot.appendChild(el('span', null, st.label))
     dot.appendChild(el('span', 'hint', st.text))
     dot.onclick = () => openStageDrawer(st.key, p, ch, shots)
-    bar.appendChild(dot)
-    if (i < stages.length - 1) bar.appendChild(el('span', 'hint', '→'))
+    flow.appendChild(dot)
+    if (i < stages.length - 1) flow.appendChild(el('span', 'hint', '→'))
   }
+  for (const item of flow.children) item.style.flexShrink = '0'
+  const route = el('select', 'mini-select edit-route-select')
+  route.title = '选择本剧集的剪辑路线'
+  route.setAttribute('aria-label', '剪辑路线')
+  route.style.cssText = 'flex:0 0 126px;width:126px;margin-left:auto'
+  for (const [value, label] of [['jianying', '剪映草稿'], ['hyperframes', 'HyperFrames']]) {
+    const option = el('option', null, label)
+    option.value = value
+    route.appendChild(option)
+  }
+  route.value = editRouteOf(p, ch)
+  route.disabled = !ch || Boolean(state.hyperframesJob?.running)
+  route.onchange = () => setEditRoute(route.value)
+  bar.appendChild(route)
   return bar
+}
+
+async function setEditRoute(value) {
+  const p = state.project
+  const ch = currentChapter()
+  if (!p || !ch) return
+  const before = editRouteOf(p, ch)
+  ch.editRoute = normalizeEditRoute(value)
+  renderToolbar()
+  renderCards()
+  try {
+    const r = await api.editSetRoute(p.id, ch.id, ch.editRoute)
+    if (!r?.ok) throw new Error(r?.error || '路线没有保存')
+    if (state.project?.id === p.id) {
+      await loadAgentTools()
+      toast(ch.editRoute === 'hyperframes' ? '本剧集已切到 HyperFrames' : '本剧集已切到剪映草稿')
+    }
+  } catch (error) {
+    ch.editRoute = before
+    renderToolbar()
+    renderCards()
+    toast(error?.message || String(error), 'error')
+  }
 }
 
 /**
@@ -8459,6 +8583,90 @@ async function autoTrimByVoice() {
     toast(`记下了：导草稿时按这份收镜（${summary}${tail}）`)
   }
   renderToolbar()
+}
+
+/**
+ * HyperFrames 出片：生成工程 → check → render，进度 stage 走 task bar + 剪辑页。
+ * 失败不静默：错误留在 state.hyperframesJob.error，剪辑页给出「切回剪映草稿」。
+ */
+async function runHyperframes(quality, reuseChoice = false) {
+  if (!state.project) return
+  const ch = currentChapter()
+  if (!ch) return toast('先选一章', 'warn')
+  if (editRouteOf(state.project, ch) !== 'hyperframes') return toast('先切到 HyperFrames 路线', 'warn')
+  if (!quality && !reuseChoice) {
+    const pick = await askThreeWay({
+      title: 'HyperFrames 出片',
+      desc: '本机直接渲染 MP4：字幕/花字/卡片/转场由 HTML 合成，无需打开剪映。\n\n快速草稿（draft）十几秒出片，适合预览；交付成片（delivery）画质更高、耗时更长。',
+      aText: '交付成片（delivery）',
+      bText: '快速草稿（draft）',
+    })
+    if (!pick) return
+    quality = pick === 'a' ? 'delivery' : 'draft'
+  }
+  quality = quality === 'delivery' ? 'delivery' : 'draft'
+  const release = acquireTask('hyperframes')
+  if (!release) return
+  const stages = ['生成工程', '校验', '捕获', '编码']
+  beginTask('hyperframes', { total: stages.length, title: `HyperFrames 出片 · ${ch.name}` })
+  state.hyperframesJob = { running: true, stage: '生成工程', message: '', quality, projectId: state.project.id, chapterId: ch.id, error: '', code: '' }
+  renderToolbar()
+  renderCards()
+  await api.resetCancel?.(state.project.id).catch(() => {})
+  updateTask({ message: '生成工程：解析剪辑单并生成 HyperFrames 工程…', index: 0, total: stages.length })
+  let lastStage = ''
+  const off = api.onProgress((d) => {
+    if (!d || d.phase !== 'hyperframes' || d.projectId !== state.project?.id) return
+    const idx = Math.max(0, stages.indexOf(d.stage))
+    const msg = (d.stage ? d.stage + '：' : '') + (d.message || '')
+    updateTask({ message: msg, index: idx, total: stages.length })
+    if (state.hyperframesJob && state.hyperframesJob.running) {
+      state.hyperframesJob.stage = d.stage || state.hyperframesJob.stage
+      state.hyperframesJob.message = d.message || ''
+      if (d.stage !== lastStage) { lastStage = d.stage; renderToolbar() }
+    }
+  })
+  let keepFail = false
+  try {
+    const r = await api.hyperframesRender(state.project.id, ch.id, { quality })
+    if (state.task?.canceled) {
+      state.hyperframesJob = null
+      toast('已取消 HyperFrames 出片', 'info')
+      return
+    }
+    const d = r?.ok ? r.data : { ok: false, error: r?.error || 'HyperFrames 出片失败', code: r?.code || '' }
+    if (!d?.ok) {
+      if (d?.canceled) {
+        state.hyperframesJob = null
+        toast('已取消 HyperFrames 出片', 'info')
+        return
+      }
+      const err = d?.error || 'HyperFrames 出片失败'
+      state.hyperframesJob = { running: false, stage: d?.stage || state.hyperframesJob?.stage || '', quality, projectId: state.project.id, chapterId: ch.id, error: err, firstError: d?.firstError || err, code: d?.code || '', unavailable: Boolean(d?.unavailable) }
+      failTask(err, 'hyperframes')
+      keepFail = true
+      return
+    }
+    state.hyperframesJob = null
+    await refreshProject()
+    toast(`HyperFrames ${quality === 'delivery' ? '交付成片' : '草稿'}好了：${d.relative || d.out}`)
+  } catch (e) {
+    if (state.task?.canceled) {
+      state.hyperframesJob = null
+      toast('已取消 HyperFrames 出片', 'info')
+      return
+    }
+    const err = friendly(e) || String(e)
+    state.hyperframesJob = { running: false, stage: '', quality, projectId: state.project.id, chapterId: ch.id, error: err, firstError: err, code: '' }
+    failTask(err, 'hyperframes')
+    keepFail = true
+  } finally {
+    off()
+    release()
+    if (!keepFail) endTask()
+    renderToolbar()
+    renderCards()
+  }
 }
 
 async function exportJianyingDraft() {
@@ -10549,6 +10757,44 @@ function modalBody(tab, p, shot) {
     }
     const v = curVer(shot.video)
     if (v?.srt) box.appendChild(field('字幕文件', 'f-srt', v.srt, 'text', true))
+
+    const lastFrameRel = String(shot.lastFrame || '').trim()
+    box.appendChild(el('h5', 'lines-seg-h', 'Tela H3 FL2VA 收尾帧'))
+    box.appendChild(el('p', 'hint', '选择后会复制进当前项目；启用「Tela · H3 视频 · 首尾帧（FL2VA）」时，镜头图作为首帧、此图作为收尾帧。'))
+    if (lastFrameRel) {
+      const lastFrame = el('img', 'modal-thumb')
+      lastFrame.src = api.mediaUrl(absOf(lastFrameRel))
+      lastFrame.alt = 'FL2VA 收尾帧'
+      box.appendChild(lastFrame)
+      box.appendChild(el('div', 'meta-line', `已设置：${lastFrameRel}`))
+    } else {
+      box.appendChild(el('p', 'muted', '尚未设置收尾帧'))
+    }
+    const frameActions = el('div', 'lines-seg-acts')
+    const pickLast = el('button', 'mini', lastFrameRel ? '更换收尾帧' : '选择收尾帧')
+    pickLast.onclick = async () => {
+      const picked = await api.pickImage().catch((e) => ({ ok: false, error: e.message }))
+      if (!picked?.ok) return toast(picked?.error || '选择图片失败', 'error')
+      if (picked.data?.canceled || !picked.data?.filePath) return
+      const saved = await api.setShotLastFrame(state.project.id, shot.id, picked.data.filePath).catch((e) => ({ ok: false, error: e.message }))
+      if (!saved?.ok) return toast(saved?.error || '保存收尾帧失败', 'error')
+      await refreshProject()
+      openCardModal('video', shot.id)
+      toast('收尾帧已复制到项目')
+    }
+    frameActions.appendChild(pickLast)
+    if (lastFrameRel) {
+      const clearLast = el('button', 'mini', '清除收尾帧')
+      clearLast.onclick = async () => {
+        const saved = await api.setShotLastFrame(state.project.id, shot.id, '').catch((e) => ({ ok: false, error: e.message }))
+        if (!saved?.ok) return toast(saved?.error || '清除收尾帧失败', 'error')
+        await refreshProject()
+        openCardModal('video', shot.id)
+        toast('已清除收尾帧')
+      }
+      frameActions.appendChild(clearLast)
+    }
+    box.appendChild(frameActions)
     return box
   }
 
@@ -11065,6 +11311,7 @@ function cancelTask() {
   updateTask({ message: '正在取消…' })
   // 通知主进程置位；万一 IPC 挂了也把前端标记留着，至少不会重复点
   api.abortTask?.(state.project?.id || '').catch(() => {})
+  api.hyperframesCancel?.(state.project?.id || '').catch(() => {})
 }
 
 /**
@@ -11237,6 +11484,7 @@ const TASK_LABEL = {
   novel: '读小说',
   film: '成片',
   'edit-plan': 'AI 排剪',
+  hyperframes: 'HyperFrames 出片',
   transcribe: '语音转录',
   subtitle: '字幕卡',
   vision: '看画面',
@@ -12396,6 +12644,13 @@ $('#modal-provider').onclick = (e) => { if (e.target && e.target.id === 'modal-p
       }
     }
   }
+  agentImageComposer ||= createAgentImageComposer({
+    input: $('#input'),
+    button: $('#agent-image-pick'),
+    fileInput: $('#agent-image-files'),
+    preview: $('#agent-image-preview'),
+    onError: (message) => toast(message, 'warn'),
+  })
   $('#input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() }
   })
@@ -12667,7 +12922,7 @@ $('#modal-provider').onclick = (e) => { if (e.target && e.target.id === 'modal-p
       const r = await api.getPaths().catch(() => null)
       const d = r?.ok ? r.data : null
       pre.textContent = d
-        ? `数据目录：${d.dataRoot}\n项目目录：${d.projectsRoot}\n配置文件：${d.configFile}`
+        ? `数据目录：${d.dataRoot}\n项目目录：${d.projectsRoot}\n配置文件：${d.configFile}\n备份目录：${d.backupDir || '—'}`
         : '读不到路径'
       pre.hidden = false
     }
@@ -12717,15 +12972,19 @@ $('#modal-provider').onclick = (e) => { if (e.target && e.target.id === 'modal-p
 
 async function send() {
   const input = $('#input')
-  const text = input.value.trim()
-  if (!text) return
+  const images = agentImageComposer?.take() || []
+  const typed = input.value.trim()
+  if (!typed && !images.length) return
+  const text = typed || '请查看我附上的图片，并根据图片内容回应。'
   input.value = ''
-  // Agent 正忙：这句话排进队列，等这一轮跑完自动发出去（不打断它）
+  // Agent 正忙：文字和图片一起排队，等这一轮跑完自动发出去（不打断它）
   if (agentBusy) {
-    queuePush(text)
+    queuePush(text, images)
     return
   }
-  await sendNow(text)
+  const sent = await sendNow(text, true, images)
+  if (sent) releaseAgentImages(images)
+  else agentImageComposer?.restore(images)
 }
 
 /**
@@ -12734,10 +12993,10 @@ async function send() {
  * 拆出来的原因：排队消息要能复用它（queuePump），而且返回 true/false
  * 让队列知道这条发出去了没有 —— 发失败了就留在队列里，不能悄悄吞掉。
  */
-async function sendNow(text, echo = true) {
+async function sendNow(text, echo = true, images = []) {
   // 队列里发出来的话也要有用户气泡；直接 submit 的那条已经在外面画过了，
   // 传 echo=false 避免出现两条一模一样的消息。
-  if (echo) appendMessage('user', text)
+  if (echo) appendMessage('user', text, '', null, images)
   // 新一句话就是新的一步活：上一段已经做完的清单先收走，
   // 别让旧任务的 ☑ 一直挂在侧栏上。
   if (state.project?.id) {
@@ -12750,7 +13009,7 @@ async function sendNow(text, echo = true) {
 
   // 总梗概刚出来、章节卡还没出：这时候说话就是在对梗概提意见，直接改梗概。
   const cur = state.project
-  if (cur && cur.novelSummary && !(cur.chapters || []).some((c) => chapterHasText(c))) {
+  if (!images.length && cur && cur.novelSummary && !(cur.chapters || []).some((c) => chapterHasText(c))) {
     await runNovelSummary(text)
     // 这条也走完了，排着的接着发（不然排队的话会卡在「改梗概」这一步后面不动）
     if (queueOf().length) void queuePump()
@@ -12781,7 +13040,7 @@ async function sendNow(text, echo = true) {
   // 不在 try 里直接 return：那样 finally 后面的刷新和重画就整段跳过了
   let sent = true
   try {
-    const r = await a.send(state.project.id, text)
+    const r = await a.send(state.project.id, text, agentImagePayload(images))
     if (!r.ok) {
       toast(r.error, 'error')
       sent = false
@@ -12861,12 +13120,16 @@ function bindSettingsAdvanced() {
   if (fsEl) {
     fsEl.oninput = () => {
       const pct = Number(fsEl.value)
-      fsEl.style.setProperty('--fill', `${((pct - 85) / 40) * 100}%`)
+      fsEl.style.setProperty('--fill', `${((pct - 80) / 60) * 100}%`)
       const v = $('#font-scale-val')
       if (v) v.textContent = `${pct}%`
       document.documentElement.style.zoom = Math.abs(pct - 100) < 1 ? '' : String(pct / 100)
     }
-    fsEl.onchange = () => applyUi({ fontScale: Number(fsEl.value) / 100 }, '字体大小')
+    fsEl.onchange = () => {
+      const pct = Number(fsEl.value)
+      // zoom 与 fontScale 是同一个量：两个键一起写，小说页和这里读哪边都一致
+      applyUi({ fontScale: pct / 100, zoom: pct }, '字体大小')
+    }
   }
   const rdEl = $('#ui-radius')
   if (rdEl) {
@@ -13133,9 +13396,6 @@ function bindSettingsAdvanced() {
       if (!r?.ok) toast(`打不开 DevTools：${r?.error || '未知原因'}`, 'error')
     }
   }
-  const devPlat = $('#cfg-dev-platform')
-  if (devPlat) devPlat.onchange = () => patchCfg({ dev: { platform: devPlat.value } }, '模拟平台')
-
   const wizBtn = $('#btn-reset-wizard')
   if (wizBtn) {
     wizBtn.onclick = async () => {
@@ -13151,81 +13411,23 @@ function bindSettingsAdvanced() {
     }
   }
 
-  const chBtn = $('#btn-show-changelog')
-  if (chBtn) {
-    chBtn.onclick = async () => {
-      const r = await api.getChangelog().catch(() => null)
-      if (!r?.ok) return toast(`读不到更新说明：${r?.error || ''}`, 'error')
-      const d = r.data
-      const text = typeof d === 'string' ? d : (d?.text || '')
-      await askText({ title: '更新说明', desc: d?.source ? `来源：${d.source}` : '', value: text.slice(0, 12000) })
+  // DSH 网页地址：主进程 dsh:openWeb 读 config.dev.dshWebUrl（留空用默认端口）
+  const dshSave = $('#btn-save-dsh-web-url')
+  if (dshSave) {
+    dshSave.onclick = () => {
+      const v = ($('#cfg-dsh-web-url')?.value || '').trim()
+      if (v && !/^https?:\/\//i.test(v)) return toast('要填 http(s) 地址，留空表示用默认地址', 'warn')
+      patchCfg({ dev: { dshWebUrl: v } }, 'DSH 地址')
     }
   }
-
-  const provBtn = $('#btn-dev-provider')
-  if (provBtn) provBtn.onclick = () => openProviderModal('llm')
-
-  const apBtn = $('#btn-dev-agent-prompt')
-  if (apBtn) {
-    apBtn.onclick = async () => {
-      const r = await api.getAgentPrompt().catch(() => null)
-      if (!r?.ok) return toast(`读不到提示词：${r?.error || ''}`, 'error')
-      const text = await askText({
-        title: 'Agent 系统提示词',
-        desc: '这是制作 Agent 的默认系统提示（prompts/agent.md）。改完下一次对话生效。',
-        value: String(r.data?.text ?? r.data ?? '').slice(0, 40000),
-      })
-      if (text === null) return
-      const s = await api.saveAgentPrompt(text).catch(() => null)
-      if (s?.ok) toast('提示词已保存到用户层，下一次对话生效')
-      else toast(`保存失败：${s?.error || ''}`, 'error')
+  // 「打开 DSH」：走 main.js 的 dsh:openWeb（读上面这个地址；留空用默认端口）
+  const dshOpen = $('#btn-open-dsh-web')
+  if (dshOpen) {
+    dshOpen.onclick = async () => {
+      const r = await api.dshOpenWeb().catch((e) => ({ ok: false, error: e?.message || String(e) }))
+      if (!r?.ok) toast(`打不开 DSH：${r?.error || '未知原因'}`, 'error')
     }
   }
-
-  const upSave = $('#btn-save-update-source')
-  if (upSave) {
-    upSave.onclick = () => {
-      const v = ($('#cfg-update-source')?.value || '').trim()
-      if (v && !/^https?:\/\//i.test(v)) return toast('要填 http(s) 地址，留空表示用内置源', 'warn')
-      patchCfg({ dev: { updateSource: v } }, '更新源')
-    }
-  }
-
-  const nodePick = $('#btn-pick-node-file')
-  if (nodePick) {
-    nodePick.onclick = async () => {
-      const st = $('#node-install-status')
-      const target = $('#cfg-node-target')?.value || 'board'
-      if (st) st.textContent = '选文件…'
-      const r = await api.nodeInstallFile(target).catch((e) => ({ ok: false, error: friendly(e) }))
-      if (!r?.ok) { if (st) st.textContent = `失败：${r?.error || ''}`; return }
-      if (r.data?.canceled) { if (st) st.textContent = '取消了'; return }
-      if (st) st.textContent = `已装到 ${r.data.path}`
-      toast('插件已落地，重启后生效', 'info')
-    }
-  }
-  const nodeUrl = $('#btn-install-node-url')
-  if (nodeUrl) {
-    nodeUrl.onclick = async () => {
-      const st = $('#node-install-status')
-      const url = ($('#cfg-node-url')?.value || '').trim()
-      if (!/^https?:\/\//i.test(url)) return toast('要填 http(s) 地址', 'warn')
-      const target = $('#cfg-node-target')?.value || 'board'
-      const force = Boolean($('#cfg-force-install')?.checked)
-      nodeUrl.disabled = true
-      if (st) st.textContent = '下载中…'
-      try {
-        const r = await api.nodeInstallUrl(url, target, { force }).catch((e) => ({ ok: false, error: friendly(e) }))
-        if (!r?.ok) { if (st) st.textContent = `失败：${r?.error || ''}`; return }
-        if (st) st.textContent = `已装：${r.data.name}（${Math.round((r.data.bytes || 0) / 1024)} KB）`
-        toast('插件已落地，重启后生效', 'info')
-      } finally {
-        nodeUrl.disabled = false
-      }
-    }
-  }
-  const forceBox = $('#cfg-force-install')
-  if (forceBox) forceBox.onchange = () => patchCfg({ dev: { forceInstall: forceBox.checked } }, '强制安装')
 
   // ---- 浏览器持久缓存：导入 / 导出 / 刷新
   const lsImport = $('#btn-ls-import')
@@ -13406,6 +13608,12 @@ function bindSettingsAdvanced() {
   }
 
   // ---- 关于页
+  bindAboutStorage({
+    api,
+    toast,
+    confirmPath: ({ title, body, okText }) => askConfirm({ title, desc: body, okText }),
+    onPathsUpdated: (paths) => { state.paths = paths },
+  })
   const aboutCopy = $('#btn-about-copy')
   if (aboutCopy) {
     aboutCopy.onclick = async () => {
@@ -13788,6 +13996,8 @@ function bindSettings() {
 
   // 本地服务总控：全部启停 + 刷新 + 「启动时自动关闭」开关
   $('#btn-local-refresh').onclick = () => renderLocalServices()
+  const restoreLocalCardsBtn = $('#btn-local-restore-hidden')
+  if (restoreLocalCardsBtn) restoreLocalCardsBtn.onclick = () => restoreLocalServiceCards()
   $('#btn-local-stop-all').onclick = async () => {
     const btn = $('#btn-local-stop-all')
     btn.disabled = true
@@ -13954,6 +14164,18 @@ function bindSettings() {
     const action = flowPicked?.action || 'describe'
     await runFlowAction(action)
   }
+  const importFile = $('#flow-import-file')
+  if (importFile) importFile.onchange = async () => {
+    const file = importFile.files?.[0]
+    if (!file) return
+    try {
+      const text = await file.text()
+      JSON.parse(text)
+      $('#flow-payload').value = JSON.stringify({ text }, null, 2)
+      flowSetStatus('已读入 ' + file.name + '，点运行合并到当前项目')
+    } catch (error) { flowSetStatus('文件不是合法 JSON：' + friendly(error)) }
+    importFile.value = ''
+  }
   $('#btn-flow-server-info').onclick = async () => { await runFlowAction('mcpServerInfo', {}) }
 
   // 恢复默认配置：会清掉所有 API Key，必须二次确认（原来用 window.confirm，
@@ -13986,7 +14208,8 @@ function bindSettings() {
     // 换到本机网关（或从它换走）时，路由组清单要现读一次 —— 不吃缓存
     refreshMagpieLive(true).catch(() => {})
   }
-  for (const [sel, field] of [['#cfg-llm-key', 'apiKey'], ['#cfg-llm-base', 'baseUrl'], ['#cfg-llm-model-select', 'model']]) {
+  // API Key 由 key-list 控件（setKeyList 的 onCommit）自己落盘，这里只管普通输入框。
+  for (const [sel, field] of [['#cfg-llm-base', 'baseUrl'], ['#cfg-llm-model-select', 'model']]) {
     $(sel).onchange = async (e) => {
       const active = state.config.llm.active
       await patchCfg({ llm: { providers: { [active]: { [field]: e.target.value.trim() } } } }, '文本模型')
@@ -14025,7 +14248,7 @@ function bindSettings() {
       renderSettings()
     }
   }
-  for (const [sel, field] of [['#cfg-image-key', 'apiKey'], ['#cfg-image-base', 'baseUrl'], ['#cfg-image-model', 'model'], ['#cfg-image-launch', 'launchPath']]) {
+  for (const [sel, field] of [['#cfg-image-base', 'baseUrl'], ['#cfg-image-model', 'model'], ['#cfg-image-launch', 'launchPath']]) {
     $(sel).onchange = async (e) => {
       const active = state.config.image.active
       await patchCfg({ image: { providers: { [active]: { [field]: e.target.value.trim() } } } }, '生图通道')
@@ -14045,7 +14268,7 @@ function bindSettings() {
       void paintRefCapLine(kind, state.config?.[kind]?.active, e.target.value.trim())
     })
   }
-  for (const [sel, field] of [['#cfg-tts-key', 'apiKey'], ['#cfg-tts-base', 'baseUrl'], ['#cfg-tts-model', 'model'], ['#cfg-tts-appid', 'appId']]) {
+  for (const [sel, field] of [['#cfg-tts-base', 'baseUrl'], ['#cfg-tts-model', 'model'], ['#cfg-tts-appid', 'appId']]) {
     $(sel).onchange = async (e) => {
       const active = state.config.tts.active
       await patchCfg({ tts: { providers: { [active]: { [field]: e.target.value.trim() } } } }, '配音通道')
@@ -14056,7 +14279,7 @@ function bindSettings() {
     await patchCfg({ tts: { rate: e.target.value.trim() } }, '语速')
   }
   // 手打类输入框（不是下拉）改动时先把状态标成「输入中」，离开焦点才落盘。
-  for (const sel of ['#cfg-llm-key', '#cfg-llm-base', '#cfg-image-key', '#cfg-image-base', '#cfg-image-launch', '#cfg-tts-key', '#cfg-tts-base', '#cfg-tts-appid', '#cfg-rate']) {
+  for (const sel of ['#cfg-llm-base', '#cfg-image-base', '#cfg-image-launch', '#cfg-tts-base', '#cfg-tts-appid', '#cfg-rate']) {
     const node = $(sel)
     if (!node) continue
     node.addEventListener('input', () => markSaveDirty())
@@ -14209,6 +14432,8 @@ function pickAbility(a) {
   }
   const run = $('#btn-flow-run')
   if (run) run.disabled = false
+  const importControl = $('#flow-import-control')
+  if (importControl) importControl.hidden = !/^import(Library|GenLog)$/.test(item.action)
 }
 
 /** 参数 JSON：留空就是空对象；写错只提示，不把半个请求发出去。 */
@@ -14228,9 +14453,23 @@ function flowPayload() {
  * 真要核对细节时再展开「原始返回」。
  */
 function plainFlowResult(action, data) {
-  const d = data && typeof data === 'object' ? data : {}
+  const raw = data && typeof data === 'object' ? data : {}
+  const d = {
+    ...raw,
+    ...(raw.library?.assets ? { assets: Object.values(raw.library.assets).flat() } : {}),
+    ...(raw.log ? { entries: raw.log.entries } : {}),
+    ...(raw.installed ? { skills: raw.installed } : {}),
+    ...(raw.rows ? { items: raw.rows } : {}),
+    conflicts: Array.isArray(raw.conflicts) ? raw.conflicts : raw.conflicts?.conflicts,
+  }
   const lines = []
   const say = (t) => { if (t) lines.push(t) }
+
+  if (action === 'candidatePlan') return d.plans?.length ? '已读取 ' + d.plans.length + ' 个镜头，计划 ' + (d.summary?.allowedCandidates || 0) + ' 张候选；计划本身不启动生成。' : '当前范围没有镜头，先生成分镜剧本。'
+  if (action === 'pickBest' && Array.isArray(d.picks)) return '检查了 ' + d.picks.length + ' 个镜头，' + (d.written ? '已切换 ' + d.changed + ' 个镜头的图片版本' : '已预览选择结果，未切换图片') + '；' + d.unselected + ' 个镜头没有达到标准的候选。'
+  if (action === 'emotionTrack') return d.summary?.cues ? '已读取 ' + d.summary.cues + ' 句台词，' + (d.written ? '已把 ' + d.appliedLines + ' 句情绪参数套用到项目，去配音页生成声音。' : '当前为参数预览。') : '当前范围没有可配音的台词。'
+  if (action === 'importLibrary' || action === 'importGenLog') return d.written ? '已合并到当前项目：' + d.imported + ' 条。导入的媒体路径不包含文件本身。' : '格式检查通过，当前为导入预览。'
+  if (action === 'applyStyle' && d.written) return '风格已套用，接下来的角色图和分镜图会使用这些参数。'
 
   if (action === 'describe' && Array.isArray(d.actions)) {
     say(`一共 ${d.actions.length} 个本地能力，${(d.stages ?? []).length} 个制作阶段。`)
@@ -14263,8 +14502,8 @@ function plainFlowResult(action, data) {
     say('已完成的阶段那边会自动跳过，不会重复花额度。')
     return lines.join('\n')
   }
-  if ((action === 'reviewShots' || action === 'lintShots') && (Array.isArray(d.remaining) || Array.isArray(d.shots))) {
-    const left = d.remaining ?? d.problems ?? []
+  if (['reviewShots', 'lintShots', 'lintScript'].includes(action)) {
+    const left = d.issues ?? d.remaining ?? d.problems ?? []
     say(left.length ? `查出 ${left.length} 个问题：` : '这一批镜头没查出问题，可以出图。')
     for (const it of left.slice(0, 12)) {
       say(`· ${it.shotId ? `${it.shotId}：` : ''}${it.message || it.field || JSON.stringify(it)}`)
@@ -14311,7 +14550,9 @@ async function runFlowAction(action, extra = {}) {
   const out = $('#flow-result')
   let payload
   try {
-    payload = { projectId: state.project?.id ?? '', ...flowPayload(), ...extra }
+    const entered = flowPayload()
+    payload = { ...entered, ...extra, projectId: state.project?.id ?? '' }
+    if (/^import(Library|GenLog)$/.test(action) && payload.text == null && (entered.assets || entered.entries)) payload.text = JSON.stringify(entered)
   } catch (e) {
     const msg = friendly(e)
     flowSetStatus(msg)
@@ -14348,6 +14589,7 @@ async function runFlowAction(action, extra = {}) {
       det.append(sum, pre)
       out.append(head, det)
     }
+    if (r.data?.written) await refreshProject()
     flowSetStatus(`${action} 完成`)
     // 本地写动作跑完顺手刷一次，断点 / 进度立刻可见
     if (/^(beginRun|completeStage|failStage|resumeRun|skipStage|cancelRun|clearFinished|deleteRun)$/.test(action)) {
@@ -14514,6 +14756,7 @@ function bindModals() {
       if ($('#cfg-agent-max-tool-calls')) $('#cfg-agent-max-tool-calls').value = String(al.maxToolCalls)
       if ($('#cfg-agent-auto-continue')) $('#cfg-agent-auto-continue').value = al.autoContinue ? 'true' : 'false'
       if ($('#cfg-agent-continue-rounds')) $('#cfg-agent-continue-rounds').value = String(al.autoContinueRounds)
+      if ($('#cfg-agent-subagent-auto-approve')) $('#cfg-agent-subagent-auto-approve').value = al.subagentAutoApprove !== false ? 'true' : 'false'
       renderAgentProgress(state.agentProgress || null)
       open('#modal-agent-limits')
     }
@@ -14532,6 +14775,7 @@ function bindModals() {
         maxToolCalls: rawTools > 0 ? Math.floor(rawTools) : 0,
         autoContinue: $('#cfg-agent-auto-continue')?.value === 'true',
         autoContinueRounds: Math.max(0, Math.min(10, Number($('#cfg-agent-continue-rounds')?.value) || 0)),
+        subagentAutoApprove: $('#cfg-agent-subagent-auto-approve')?.value !== 'false',
       }
       const r = await api.patchConfig({ agent: patch })
       if (!r.ok) return toast(`保存失败：${friendly(r.error)}`, 'error')
@@ -14888,6 +15132,8 @@ function agentLimitsOfConfig() {
     maxToolCalls: Number.isFinite(t) && t > 0 ? t : 0,
     autoContinue: a.autoContinue !== false,
     autoContinueRounds: Number(a.autoContinueRounds ?? 2),
+    // 2026-12-19：子任务内部待确认动作默认自动放行（缺省开）；false = 停下交回主对话。
+    subagentAutoApprove: a.subagentAutoApprove !== false,
   }
 }
 
@@ -14949,7 +15195,14 @@ async function openWorkspaceWindow(kind) {
 /** 设置里所有输入框的当前值，攒成一个 patch。 */
 function collectSettingsPatch() {
   const c = state.config
-  const val = (sel) => ($(sel) ? $(sel).value.trim() : '')
+  // .key-list 控件（一键一框）没有 .value，用 keyListValue 把各行用 \n 拼回去；
+  // 其余普通输入框照旧取 .value.trim()。
+  const val = (sel) => {
+    const node = $(sel)
+    if (!node) return ''
+    if (node.classList?.contains('key-list')) return keyListValue(node)
+    return node.value.trim()
+  }
   const patch = {
     llm: { active: c.llm.active, providers: { [c.llm.active]: { apiKey: val('#cfg-llm-key'), baseUrl: val('#cfg-llm-base'), model: val('#cfg-llm-model-select') } } },
     image: { active: c.image.active, providers: { [c.image.active]: { apiKey: val('#cfg-image-key'), baseUrl: val('#cfg-image-base'), model: val('#cfg-image-model'), launchPath: val('#cfg-image-launch') } } },
@@ -17807,9 +18060,54 @@ function osThreadsLabel() {
  * 状态一律来自后端按端口真探（不是读缓存），所以这个面板实际上是一张
  * 「netstat 的翻译」——看到的绿点就是那个端口真的有人监听。
  */
+function hiddenLocalServiceCardIds() {
+  const ids = state.config?.ui?.hiddenLocalServiceCards
+  return new Set(Array.isArray(ids) ? ids.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()) : [])
+}
+
+async function removeLocalServiceCard(id, label) {
+  const hidden = hiddenLocalServiceCardIds()
+  if (hidden.has(id)) return
+  const ok = await askConfirm({
+    title: `移除「${label || id}」卡片？`,
+    desc: '只从本地服务面板隐藏这张卡片。服务配置、模型文件和路径都保留；可用“恢复已移除卡片”找回。',
+    okText: '移除卡片',
+  })
+  if (!ok) return
+  hidden.add(id)
+  const saved = await patchCfg({ ui: { hiddenLocalServiceCards: [...hidden] } }, '本地服务卡片')
+  if (!saved) return
+  toast(`已移除「${label || id}」卡片`, 'info')
+  await refreshPathPanels()
+}
+
+async function restoreLocalServiceCards() {
+  const hidden = hiddenLocalServiceCardIds()
+  if (!hidden.size) return
+  const ok = await askConfirm({
+    title: '恢复已移除的本地服务卡片？',
+    desc: `会恢复 ${hidden.size} 张卡片。不会启动服务，也不会更改路径或模型文件。`,
+    okText: '全部恢复',
+  })
+  if (!ok) return
+  const saved = await patchCfg({ ui: { hiddenLocalServiceCards: [] } }, '本地服务卡片')
+  if (!saved) return
+  toast(`已恢复 ${hidden.size} 张卡片`, 'info')
+  await refreshPathPanels()
+}
+
+function syncLocalServiceRestoreButton() {
+  const button = $('#btn-local-restore-hidden')
+  if (!button) return
+  const count = hiddenLocalServiceCardIds().size
+  button.hidden = count === 0
+  button.textContent = count ? `恢复已移除卡片（${count}）` : '恢复已移除卡片'
+}
+
 async function renderLocalServices() {
   const list = $('#local-services-list')
   if (!list) return
+  syncLocalServiceRestoreButton()
   let r
   try { r = await api.localServices() } catch (e) { r = { ok: false, error: friendly(e) } }
   if (!r.ok) {
@@ -17820,13 +18118,18 @@ async function renderLocalServices() {
     return
   }
   const services = r.data || []
-  // 存一份给「启动」按钮做互斥检查用（不用每次都再问后端）
+  // 保存完整服务清单，隐藏卡片不影响互斥、状态监控和「全部关闭」。
   state.localServices = services
+  syncLocalServiceRestoreButton()
   list.innerHTML = ''
-  let deploying = 0
-  for (const s of services) {
-    list.appendChild(localServiceCard(s))
-    if (s.deploying) deploying += 1
+  const hidden = hiddenLocalServiceCardIds()
+  const visibleServices = services.filter((s) => !hidden.has(s.id))
+  const deploying = services.filter((s) => s.deploying).length
+  for (const s of visibleServices) list.appendChild(localServiceCard(s))
+  if (!visibleServices.length) {
+    list.appendChild(el('div', 'ls-empty', services.length
+      ? '所有服务卡片都已移除，可点上方“恢复已移除卡片”找回。'
+      : '没有可显示的本地服务卡片。'))
   }
   if (deploying) pollDeploy()
 
@@ -17885,6 +18188,15 @@ function addModelRow(box) {
   box.appendChild(row)
 }
 
+function localCardDeleteButton(id, label) {
+  const button = el('button', 'btn ghost ls-mini ls-card-delete', '×')
+  button.type = 'button'
+  button.title = `移除「${label || id}」卡片`
+  button.setAttribute('aria-label', button.title)
+  button.onclick = () => removeLocalServiceCard(id, label)
+  return button
+}
+
 function localServiceCard(s) {
   const card = el('div', 'ls-card' + (s.online ? ' on' : '') + (s.custom ? ' custom' : ''))
   card.dataset.id = s.id
@@ -17937,6 +18249,7 @@ function localServiceCard(s) {
     acts.appendChild(start)
     acts.appendChild(stop)
   }
+  acts.appendChild(localCardDeleteButton(s.id, s.label))
   head.appendChild(acts)
   card.appendChild(head)
 
@@ -17954,17 +18267,6 @@ function localServiceCard(s) {
   add.title = '给它再加一条模型路径（例如多一套 LoRA / 多一个音色库）'
   add.onclick = () => openModelForm(card, s)
   foot.appendChild(add)
-  if (s.custom) {
-    const del = el('button', 'btn ghost ls-mini', '删除这个服务')
-    del.type = 'button'
-    del.onclick = async () => {
-      const rr = await api.localServiceRemove(s.id)
-      if (!rr.ok) return toast(rr.error, 'error')
-      toast(`已删掉「${s.label}」`, 'info')
-      await refreshPathPanels()
-    }
-    foot.appendChild(del)
-  }
   card.appendChild(foot)
 
   if (s.detail) card.title = s.detail
@@ -18157,6 +18459,7 @@ function localExtraCard(item) {
   const head = el('div', 'ls-card-head')
   head.appendChild(el('span', 'ls-name', item.label || item.id))
   head.appendChild(el('span', 'ls-port', '不占端口'))
+  head.appendChild(localCardDeleteButton(item.id, item.label || item.id))
   card.appendChild(head)
   if (item.hint) card.appendChild(el('div', 'ls-what', item.hint))
   const chips = pathChips({ id: item.id, label: item.label || item.id, paths: item.slots || [] })
@@ -18171,11 +18474,16 @@ async function renderLocalExtraPaths() {
   try { r = await api.localPathsExtras() } catch { r = null }
   box.innerHTML = ''
   const items = r?.ok ? r.data || [] : []
-  if (!items.length) {
-    box.appendChild(el('div', 'ls-empty', r?.ok ? '没有额外要配的路径。' : `读不到额外路径：${r?.error || '未知错误'}`))
+  const hidden = hiddenLocalServiceCardIds()
+  const visibleItems = items.filter((it) => !hidden.has(it.id))
+  if (!visibleItems.length) {
+    const allHidden = items.length > 0
+    box.appendChild(el('div', 'ls-empty', r?.ok
+      ? (allHidden ? '这些路径卡片都已移除，可点上方“恢复已移除卡片”找回。' : '没有额外要配的路径。')
+      : `读不到额外路径：${r?.error || '未知错误'}`))
     return
   }
-  for (const it of items) box.appendChild(localExtraCard(it))
+  for (const it of visibleItems) box.appendChild(localExtraCard(it))
 }
 
 /** 路径改完要同时刷两处：服务卡片 + 额外路径卡片。 */
@@ -18275,7 +18583,7 @@ function renderSettings() {
  * 分类不存在的小节（比如某天新加一节忘了打标记）永远显示，
  * 宁可多露一节，也不要让用户找不到自己刚配的东西。
  */
-const SETTINGS_CATS = ['general', 'text', 'media', 'styles', 'skill', 'presets', 'plugins', 'capability', 'usage', 'market', 'mcp', 'memory', 'billion', 'personal', 'network', 'dev', 'about']
+const SETTINGS_CATS = ['general', 'text', 'media', 'styles', 'skill', 'presets', 'experts', 'remote', 'plugins', 'capability', 'usage', 'market', 'mcp', 'memory', 'billion', 'personal', 'network', 'dev', 'about']
 
 let settingsCat = 'general'
 
@@ -18313,6 +18621,8 @@ function setSettingsCat(cat, opts = {}) {
   if (want === 'usage') renderUsagePage().catch(() => {})
   if (want === 'market') renderMarketCat().catch(() => {})
   if (want === 'presets') renderPresetCat().catch(() => {})
+  if (want === 'experts') expertsCat().open().catch(() => {})
+  if (want === 'remote') remoteCat().open().catch(() => {})
   // 总览与账号型渠道现在挂在「文本模型」页里，切进来时重画一次
   if (want === 'text') {
     renderOverview().catch(() => {})
@@ -18771,6 +19081,44 @@ function capabilityCat() {
 }
 
 /**
+ * 设置 → 专家包（短剧模式，2026-12-19）。实现与小说设置页共用 renderer/experts-ui.js；
+ * 这里只传短剧这一侧的 mode 与挂载点。改动后统一由 experts-ui 派发 manju:experts-changed，
+ * 监听器（文件底部注册一次）负责刷新右栏「谁在干活」与快捷话术。
+ */
+let expertsCatRef = null
+function expertsCat() {
+  if (!expertsCatRef) {
+    expertsCatRef = bindExpertsCat({
+      api,
+      el,
+      toast,
+      friendly,
+      mode: 'drama',
+      mount: () => $('#experts-panel-drama'),
+    })
+  }
+  return expertsCatRef
+}
+
+/**
+ * 设置 → 手机连接（短剧模式，2026-12-20）。实现与小说设置页共用 renderer/remote-ui.js；
+ * 这里只传短剧这一侧的挂载点。后端是 core/main-remote.js 的 remote:* IPC。
+ */
+let remoteCatRef = null
+function remoteCat() {
+  if (!remoteCatRef) {
+    remoteCatRef = bindRemoteCat({
+      api,
+      el,
+      toast,
+      friendly,
+      mount: () => $('#remote-panel-drama'),
+    })
+  }
+  return remoteCatRef
+}
+
+/**
  * 侧栏能力卡（目标 / 换人重跑 / 子任务树 / 清单 / 下一步建议 / 用量）。
  * 实现全在 renderer/cap-side.js，小说模式用同一份。
  *
@@ -18788,9 +19136,23 @@ function capSide() {
       project: () => state.project,
       projectId: () => state.project?.id || '',
       askText: (o) => askText(o),
+      // 专家团队卡里点某位成员 → 盖在右栏上的成员界面（看他在干什么）
+      openExpertMember: (memberId) => expertTeam()?.open(memberId),
     })
   }
   return capSideRef
+}
+
+/** 专家团成员界面（2026-12-19）：右栏「专家团队」卡里点某个专家时用的覆盖面板。 */
+let expertTeamRef = null
+function expertTeam() {
+  if (expertTeamRef) return expertTeamRef
+  expertTeamRef = installExpertTeam({
+    api,
+    aside: document.querySelector('#chat-pane'),
+    getProjectId: () => state.project?.id || '',
+  })
+  return expertTeamRef
 }
 
 /**
@@ -18984,9 +19346,10 @@ function applyAppearance(ui = {}) {
   st.setProperty('--radius-sm', `${Math.max(2, Math.round(r * 0.72))}px`)
   st.setProperty('--radius-lg', `${Math.round(r * 1.3)}px`)
 
-  // 字号：全站都是 px，改 root font-size 没用；zoom 能把界面连同文字一起等比放大，
-  // 85%–125% 这个区间不会把布局挤坏，且随时可回到 100%。
-  const fs = Number(ui.fontScale) || 1
+  // 字号：全站都是 px，改 root font-size 没用；zoom 能把界面连同文字一起等比放大。
+  // 80%–140% 两个模式统一；优先读 zoom，老配置只有 fontScale 也能接上。
+  const fsPct = Number(ui.zoom) || Math.round((Number(ui.fontScale) || 1) * 100) || 100
+  const fs = fsPct / 100
   root.style.zoom = Math.abs(fs - 1) < 0.001 ? '' : String(fs)
 }
 
@@ -19059,7 +19422,7 @@ function renderGeneralCat() {
 
   // 两个滑杆：值 + 进度色（CSS 里 --fill 决定轨道左侧那段）
   const fsEl = $('#font-scale')
-  const pct = Math.round((Number(ui.fontScale) || 1) * 100)
+  const pct = Number(ui.zoom) || Math.round((Number(ui.fontScale) || 1) * 100) || 100
   if (fsEl) {
     fsEl.value = String(pct)
     fsEl.style.setProperty('--fill', `${((pct - 85) / (125 - 85)) * 100}%`)
@@ -19774,6 +20137,9 @@ async function renderPresetCat() {
   const data = await loadPresets()
   const items = data.items || []
   const byRunner = data.byRunner || {}
+  // 短剧模式当前选中的专家包（loadPresets 里刚拉过 state.experts）。
+  const exDrama = (state.experts?.items || []).find((x) => x.id === state.experts?.active) || null
+  const effByRunner = exDrama ? { ...byRunner, maker: '', editor: '' } : byRunner
 
   const dramaBox = $('#preset-cards-drama')
   const novelBox = $('#preset-cards-novel')
@@ -19795,10 +20161,14 @@ async function renderPresetCat() {
 
   if (st) {
     const nameOf = (id) => (items.find((p) => p.id === id) || {}).name || '（没选）'
-    st.textContent = `${items.length} 个预设 · 短剧用「${nameOf(byRunner.maker)}」· 小说用「${nameOf(byRunner.novel)}」`
+    // 专家包激活时短剧预设不生效（专家优先）：状态行说清楚谁在干活。
+    st.textContent = exDrama
+      ? `${items.length} 个预设 · 短剧当前用专家包「${exDrama.name}」（预设暂不生效）· 小说用「${nameOf(byRunner.novel)}」`
+      : `${items.length} 个预设 · 短剧用「${nameOf(byRunner.maker)}」· 小说用「${nameOf(byRunner.novel)}」`
   }
 
-  paintPresetBlock(dramaBox, drama, byRunner, '短剧这一侧还没读到预设。点右上角「刷新」再试一次。')
+  // 专家包激活时，短剧这一侧的预设卡片别再标「在用」（点了「用这个」会自动清掉专家包）。
+  paintPresetBlock(dramaBox, drama, effByRunner, '短剧这一侧还没读到预设。点右上角「刷新」再试一次。')
   paintPresetBlock(novelBox, novel, byRunner, '小说这一侧还没读到预设。点右上角「刷新」再试一次。')
   paintPresetBlock(anyBox, any, byRunner, '还没有通用预设。点右上角「＋ 加一个」，或者刷新看看。')
 }
@@ -19825,6 +20195,8 @@ function paintPresetBlock(box, items, byRunner, emptyText) {
     const loopLabel =
       p.flavor === 'maintain'
         ? '维护'
+        : p.flavor === 'tomato-publish'
+          ? '番茄发布'
         : sc === 'any'
           ? '通用'
           : p.runner === 'editor'
@@ -19956,12 +20328,8 @@ function bindPresetCat() {
 function renderDevCat() {
   const c = state.config || {}
   const d = c.dev || {}
-  const plat = $('#cfg-dev-platform')
-  if (plat) plat.value = d.platform || 'actual'
-  const src = $('#cfg-update-source')
-  if (src) src.value = d.updateSource || ''
-  const force = $('#cfg-force-install')
-  if (force) force.checked = Boolean(d.forceInstall)
+  const dsh = $('#cfg-dsh-web-url')
+  if (dsh) dsh.value = d.dshWebUrl || ''
   renderLocalStorageList()
 }
 
@@ -20021,6 +20389,7 @@ function renderAboutCat() {
     set('#about-dataroot', d.dataRoot)
     set('#about-projroot', d.projectsRoot)
     set('#about-cfgfile', d.configFile)
+    set('#about-backupdir', d.backupDir)
     // 2026-12-05：版本号原来写死在 HTML 里（0.1.0），改了 package.json 这里不跟着变。
     // 主进程 config:paths 带了 app.getVersion()，直接用它。
     set('#about-ver', d.version ? `v${d.version}` : '—')
@@ -20497,6 +20866,7 @@ function providerSelect(selSel, dotsSel, providers, active, onPick) {
 /** 本地通道（不需要 key）的 kind，别处也要用同一份判断。 */
 const LOCAL_KINDS = [
   'comfyui', 'comfyui-video', 'framepack',   // 视频/生图本地服务
+  'tela-h3-image', 'tela-h3-ref2va', 'tela-h3-fl2va', // Tela 本地 MiniMax H3
   'edge', 'gpt-sovits',                       // 本地配音
   'doubao-desktop', 'doubao-desktop-image',   // 豆包桌面版（两个不同的 kind）
   'doubao-canvas-image',                      // 豆包工作区画布（纯 HTTP）
@@ -20556,7 +20926,7 @@ async function openProviderModal(channel) {
     ? '加完会同时出现在「文本模型」里 —— 本来就是同一家，剪辑要求模型能看图。'
     : '填好这一家的地址和 Key，保存后就能在通道下拉里选到。'
   $('#pp-channel').value = spec.label
-  for (const id of ['#pp-label', '#pp-base', '#pp-key', '#pp-models', '#pp-submit', '#pp-status', '#pp-url', '#pp-durations']) {
+  for (const id of ['#pp-label', '#pp-base', '#pp-key', '#pp-models', '#pp-submit', '#pp-status', '#pp-url', '#pp-durations', '#pp-proxy']) {
     const inp = $(id)
     if (inp) inp.value = ''
   }
@@ -20625,6 +20995,7 @@ async function saveProvider() {
         statusPath: $('#pp-status').value.trim(),
         urlPath: $('#pp-url').value.trim(),
         durations: $('#pp-durations').value.trim(),
+        proxy: $('#pp-proxy').value.trim(),
       },
     })
     if (!r || !r.ok) throw new Error((r && r.error) || '保存失败')
@@ -20729,8 +21100,8 @@ function providerNote(noteSel, p) {
 
 /** 本地模型 / 账号型免费通道不填 Key —— 整行藏掉，别留一个填不进去的框。 */
 const LOCAL_NO_KEY_KINDS = {
-  image: ['comfyui', 'doubao-desktop-image', 'doubao-canvas-image', 'kling-image', 'dreamina-image', 'loomy-image', 'magpie-image'],
-  video: ['comfyui-video', 'comfyui-video-cloud', 'doubao-desktop', 'kling-video', 'framepack', 'magpie-video'],
+  image: ['comfyui', 'tela-h3-image', 'doubao-desktop-image', 'doubao-canvas-image', 'kling-image', 'dreamina-image', 'loomy-image', 'magpie-image'],
+  video: ['comfyui-video', 'comfyui-video-cloud', 'tela-h3-ref2va', 'tela-h3-fl2va', 'doubao-desktop', 'kling-video', 'framepack', 'magpie-video'],
   tts: ['edge', 'gpt-sovits', 'local-tts', 'moss-voicegen', 'voxcpm2'],
 }
 
@@ -20748,13 +21119,155 @@ function applyKeyRow(rowSel, hidden) {
   if (row) row.style.display = hidden ? 'none' : ''
 }
 
+/* ---------------------------------------------------------------- API Key：一键一框
+ * 2026-12-18：设置页 5 处 API Key 原来是多行 textarea，用户要「一个 key 一个框」：
+ *   · 初始 1 个单行密码框（.key-mask 圆点遮罩），下面「＋ 添加 Key」追加并聚焦新框；
+ *   · 多于 1 个时每行有 ✕ 删除；只剩 1 个时 ✕ 隐藏（不让删空，清空内容即可）；
+ *   · 读配置按 core/multi-key.js keysOf 的规则拆分（换行/英文逗号/中文逗号、trim、去重）；
+ *   · 写配置把非空框用 "\n" 拼回字符串，后端 keysOf 原样能吃。
+ * 控件根元素仍是原来的 id（#cfg-video-key 等），只是从 textarea 换成 div.key-list。
+ */
+function splitApiKeyInput(raw) {
+  if (raw == null || raw === '') return []
+  const arr = Array.isArray(raw) ? raw : String(raw).split(/[\n,，]/)
+  const out = []
+  for (const k of arr) {
+    const t = String(k ?? '').trim()
+    if (t && !out.includes(t)) out.push(t)
+  }
+  return out
+}
+
+/** 每个 key-list 的当前配置：{ disabled, placeholder, hidden, onCommit } */
+const keyListState = new Map()
+/** 哪些 key-list 当前切到了「显示明文」 */
+const keyListShown = new Set()
+
+function keyListValue(idOrRoot) {
+  const root = typeof idOrRoot === 'string' ? document.getElementById(idOrRoot) : idOrRoot
+  if (!root) return ''
+  const out = []
+  for (const inp of root.querySelectorAll('.key-list-row input.key-mask')) {
+    for (const k of splitApiKeyInput(inp.value)) {
+      if (k && !out.includes(k)) out.push(k)
+    }
+  }
+  return out.join('\n')
+}
+
+function syncKeyList(root) {
+  const st = keyListState.get(root.id) || {}
+  const rows = [...root.querySelectorAll('.key-list-row')]
+  const multi = rows.length > 1
+  const shown = keyListShown.has(root.id)
+  for (const row of rows) {
+    const del = row.querySelector('.key-list-del')
+    if (del) {
+      del.style.display = multi ? '' : 'none'
+      del.disabled = Boolean(st.disabled)
+    }
+  }
+  for (const inp of root.querySelectorAll('.key-list-row input.key-mask')) {
+    inp.classList.toggle('key-shown', shown)
+    inp.disabled = Boolean(st.disabled)
+    if (st.placeholder != null) inp.placeholder = st.placeholder
+  }
+  const add = root.querySelector('.key-list-add')
+  if (add) add.disabled = Boolean(st.disabled)
+  const eye = root.querySelector('.key-list-eye')
+  if (eye) {
+    eye.textContent = shown ? '隐藏' : '显示'
+    eye.disabled = Boolean(st.disabled)
+  }
+}
+
+function appendKeyListRow(root, value = '', focus = false) {
+  const row = el('div', 'key-list-row')
+  const inp = document.createElement('input')
+  inp.type = 'text'
+  inp.className = 'key-mask'
+  inp.autocomplete = 'off'
+  inp.spellcheck = false
+  inp.value = value
+  inp.addEventListener('input', () => markSaveDirty())
+  inp.addEventListener('change', () => {
+    const st = keyListState.get(root.id)
+    st?.onCommit?.(keyListValue(root))
+  })
+  const del = el('button', 'key-list-del', '✕')
+  del.type = 'button'
+  del.title = '删除这个 Key'
+  // 点 ✕ 时别先触发输入框的 blur/change（否则会拿「删除前」的值多写一次配置）
+  del.addEventListener('mousedown', (e) => e.preventDefault())
+  del.addEventListener('click', (e) => {
+    e.preventDefault()
+    const rows = root.querySelectorAll('.key-list-row')
+    if (rows.length <= 1) return
+    if (row.parentNode) row.parentNode.removeChild(row)
+    syncKeyList(root)
+    const st = keyListState.get(root.id)
+    st?.onCommit?.(keyListValue(root))
+  })
+  row.appendChild(inp)
+  row.appendChild(del)
+  root.querySelector('.key-list-rows').appendChild(row)
+  syncKeyList(root)
+  if (focus) inp.focus()
+  return inp
+}
+
+function ensureKeyList(root) {
+  if (!root || root.dataset.keyListReady) return root
+  root.dataset.keyListReady = '1'
+  root.innerHTML = ''
+  const rows = el('div', 'key-list-rows')
+  const actions = el('div', 'key-list-actions')
+  const add = el('button', 'key-list-add', '＋ 添加 Key')
+  add.type = 'button'
+  add.title = '再加一把 Key（额度用完自动换下一把）'
+  add.addEventListener('click', (e) => {
+    e.preventDefault()
+    const inp = appendKeyListRow(root, '', true)
+    inp?.focus?.()
+  })
+  const eye = el('button', 'key-list-eye key-eye', '显示')
+  eye.type = 'button'
+  eye.title = '显示 / 隐藏'
+  eye.addEventListener('click', (e) => {
+    e.preventDefault()
+    if (keyListShown.has(root.id)) keyListShown.delete(root.id)
+    else keyListShown.add(root.id)
+    syncKeyList(root)
+  })
+  actions.appendChild(add)
+  actions.appendChild(eye)
+  root.appendChild(rows)
+  root.appendChild(actions)
+  return root
+}
+
+function setKeyList(id, rawValue, opts = {}) {
+  const root = ensureKeyList(document.getElementById(id))
+  if (!root) return
+  const prev = keyListState.get(id) || {}
+  const st = { ...prev, ...opts }
+  keyListState.set(id, st)
+  const keys = splitApiKeyInput(rawValue)
+  if (!keys.length) keys.push('')
+  const rows = root.querySelector('.key-list-rows')
+  rows.innerHTML = ''
+  for (const k of keys) appendKeyListRow(root, k)
+  root.hidden = Boolean(st.hidden)
+  syncKeyList(root)
+}
+
 /**
  * 密钥框默认打成圆点，点「显示」才看得见。
  *
  * 2026-12-06 审计：设置页 5 处 API Key 原来是普通 textarea，一打开设置页
  * 整串 key 就明晃晃摊在屏幕上 —— 截图、录屏、旁边有人看都会泄露。
- * 这里给每个 .key-mask 配一个 .key-eye 按钮，点一下切换。
- * 注意：遮的是**显示**，textarea.value 本身不变，读写配置的地方一行都不用改。
+ * 2026-12-18：设置页这 5 处已换成 key-list 控件（一键一框，遮罩/显示由控件自己管），
+ * 这里剩下的逻辑负责向导里的单行 input.key-mask（#wz-*）和遗留的 .key-eye/textarea。
  */
 function bindKeyMasks() {
   // 2026-12-07：把每处 key 的 textarea 和「显示」按钮包进一个 .key-field，
@@ -20783,6 +21296,7 @@ function bindKeyMasks() {
   }
   // input（不是 textarea）的那些：type=password 是浏览器原生遮罩，同样给个切换
   for (const box of document.querySelectorAll('input.key-mask')) {
+    if (box.closest('.key-list')) continue // key-list 的框自己用 .key-shown 切换遮罩
     if (box.dataset.maskBound) continue
     box.dataset.maskBound = '1'
     box.type = 'password'
@@ -20804,13 +21318,19 @@ function renderLlmSection(c) {
   sel.value = c.llm.active
   const p = c.llm.providers[c.llm.active]
   if (!p) return
-  $('#cfg-llm-key').value = p.apiKey ?? ''
   // 账号型通道（TRAE / MiniMax / Loomy / Raccoon）不填 key
   const isAcct = p.kind === 'account' || p.keyMode === 'account'
-  $('#cfg-llm-key').placeholder = isAcct
-    ? '账号登录通道，不用填 Key'
-    : p.needsKey === false ? '本地模型不需要填' : 'sk-...'
-  $('#cfg-llm-key').disabled = p.needsKey === false || isAcct
+  setKeyList('cfg-llm-key', p.apiKey ?? '', {
+    disabled: p.needsKey === false || isAcct,
+    placeholder: isAcct
+      ? '账号登录通道，不用填 Key'
+      : p.needsKey === false ? '本地模型不需要填' : 'sk-...',
+    onCommit: async (value) => {
+      // 不整页 renderSettings：否则会按旧配置把刚点「＋ 添加 Key」新增的空框重画掉
+      const active = state.config.llm.active
+      await patchCfg({ llm: { providers: { [active]: { apiKey: value } } } }, '文本模型')
+    },
+  })
   applyKeyRow('#cfg-llm-key-row', keyRowHidden('llm', p, isAcct))
   $('#cfg-llm-base').value = p.baseUrl ?? ''
   // 上下文窗口：0 / 空 = 没填过，显示空串让人看到 placeholder。
@@ -20876,8 +21396,6 @@ function renderImageSection(c) {
   const box = $('#image-provider-fields')
   if (!p) { box.style.display = 'none'; return }
   box.style.display = ''
-  const key = $('#cfg-image-key')
-  key.value = p.apiKey ?? ''
   const accRefresh = $('#acc-picker-refresh')
   if (accRefresh && !accRefresh.dataset.bound) {
     accRefresh.dataset.bound = '1'
@@ -20890,12 +21408,18 @@ function renderImageSection(c) {
   // 账号型通道（Loomy 生图）的凭据是本机的登录态，**不该让人填 key**
   const isAccount = p.keyFrom === 'Our Free Model' || p.kind === 'loomy-image'
   const isMagpie = p.kind === 'magpie-image'
-  key.disabled = p.kind === 'comfyui' || isAccount || isMagpie
+  setKeyList('cfg-image-key', p.apiKey ?? '', {
+    disabled: p.kind === 'comfyui' || isAccount || isMagpie,
+    placeholder: p.kind === 'comfyui'
+      ? '本地通道不需要 Key'
+      : isMagpie ? '本机 magpie 网关不需要 Key（127.0.0.1:3425）'
+        : isAccount ? '账号登录通道，不用填 Key' : 'sk-...',
+    onCommit: async (value) => {
+      const active = state.config.image.active
+      await patchCfg({ image: { providers: { [active]: { apiKey: value } } } }, '生图通道')
+    },
+  })
   applyKeyRow('#cfg-image-key-row', keyRowHidden('image', p, isAccount))
-  key.placeholder = p.kind === 'comfyui'
-    ? '本地通道不需要 Key'
-    : isMagpie ? '本机 magpie 网关不需要 Key（127.0.0.1:3425）'
-      : isAccount ? '账号登录通道，不用填 Key' : 'sk-...'
   $('#cfg-image-base').value = p.baseUrl ?? ''
   // 账号型通道（Loomy 生图）：把每个号的余额列出来，并允许手选「就用这个号」。
   // 这一段是 2026-11-12 加的 —— 用户明明有两个号、其中一个有额度，界面上却
@@ -21115,13 +21639,18 @@ function renderVideoSection(c) {
   box.style.display = ''
   const isLocalComfy = p.kind === 'comfyui-video'
   const isMagpieVid = p.kind === 'magpie-video'
-  $('#cfg-video-key').value = p.apiKey ?? ''
   // 本地 ComfyUI / 本机 magpie 网关都不要 key —— 别让人对着一个填不进去的框发呆
-  $('#cfg-video-key').disabled = isLocalComfy || isMagpieVid
+  setKeyList('cfg-video-key', p.apiKey ?? '', {
+    disabled: isLocalComfy || isMagpieVid,
+    placeholder: isLocalComfy
+      ? '本地通道不需要 Key'
+      : isMagpieVid ? '本机 magpie 网关不需要 Key（127.0.0.1:3425）' : 'sk-...',
+    onCommit: async (value) => {
+      const active = state.config.video.active
+      await patchCfg({ video: { providers: { [active]: { apiKey: value } } } }, '视频通道')
+    },
+  })
   applyKeyRow('#cfg-video-key-row', keyRowHidden('video', p))
-  $('#cfg-video-key').placeholder = isLocalComfy
-    ? '本地通道不需要 Key'
-    : isMagpieVid ? '本机 magpie 网关不需要 Key（127.0.0.1:3425）' : 'sk-...'
   $('#cfg-video-base').value = p.baseUrl ?? ''
   // 模型文件名是 ComfyUI 那边的事实，让用户手改容易打错；这里只读展示，要换算力去改配置
   const modelSel = $('#cfg-video-model')
@@ -21161,7 +21690,7 @@ function renderVideoSection(c) {
   $('#fold-sum-video').textContent = isLocalComfy
     ? `本机 ComfyUI · ${p.unet || p.model}`
     : (p.model ? `${p.label || c.video.active} · ${p.model}` : '未选模型')
-  for (const [sel, field] of [['#cfg-video-key', 'apiKey'], ['#cfg-video-base', 'baseUrl'], ['#cfg-video-model', 'model']]) {
+  for (const [sel, field] of [['#cfg-video-base', 'baseUrl'], ['#cfg-video-model', 'model']]) {
     $(sel).onchange = async (e) => {
       const active = state.config.video.active
       await patchCfg({ video: { providers: { [active]: { [field]: e.target.value.trim() } } } }, '视频通道')
@@ -21204,12 +21733,11 @@ function renderEditSection(c) {
   // （用户 m31661 截图里就是这样一个空盒子）。换成一行小提示，把「去哪填」说清。
   const keyInp = $('#cfg-edit-key')
   if (keyInp) {
-    keyInp.disabled = true
-    keyInp.value = ''
-    keyInp.placeholder = '不用填：Key 在「文本模型」里，同一家共用'
-    keyInp.hidden = true
-    const eye = document.querySelector('.key-eye[data-key-for="cfg-edit-key"]')
-    if (eye) eye.hidden = true
+    setKeyList('cfg-edit-key', '', {
+      disabled: true,
+      hidden: true,
+      placeholder: '不用填：Key 在「文本模型」里，同一家共用',
+    })
     const row = $('#cfg-edit-key-row')
     if (row) {
       // 标签原来写着「可填多个，一行一个」—— 这一栏既然共用 key，那句就是假的，改掉
@@ -21299,13 +21827,17 @@ function renderTtsSection(c) {
   const box = $('#tts-provider-fields')
   if (!p) { box.style.display = 'none'; return }
   box.style.display = ''
-  const key = $('#cfg-tts-key')
-  key.value = p.apiKey ?? ''
   // 本地通道：edge（本地 python）/ gpt-sovits（本地克隆）都不填 key
   const isLocalTts = p.kind === 'edge' || p.kind === 'gpt-sovits' || p.kind === 'moss-voicegen'
-  key.disabled = isLocalTts
+  setKeyList('cfg-tts-key', p.apiKey ?? '', {
+    disabled: isLocalTts,
+    placeholder: isLocalTts ? '本地通道不需要 Key' : 'sk-...',
+    onCommit: async (value) => {
+      const active = state.config.tts.active
+      await patchCfg({ tts: { providers: { [active]: { apiKey: value } } } }, '配音通道')
+    },
+  })
   applyKeyRow('#cfg-tts-key-row', keyRowHidden('tts', p))
-  key.placeholder = isLocalTts ? '本地通道不需要 Key' : 'sk-...'
   // GPT-SoVITS 有独立的一组启停按钮
   const gsvRow = $('#gsv-row')
   const isGsv = p.kind === 'gpt-sovits'
@@ -21807,3 +22339,9 @@ start()
     () => window.__markBooted?.(),
     () => window.__markBooted?.(),
   )
+
+// 设置 → 专家包 里装/删/选用之后（2026-12-19）：右栏「谁在干活」下拉与快捷话术跟着刷新。
+window.addEventListener('manju:experts-changed', (e) => {
+  if (e?.detail?.mode && e.detail.mode !== 'drama') return
+  loadExperts().then(() => { if (state.presets) syncWhoSwitch() }).catch(() => {})
+})

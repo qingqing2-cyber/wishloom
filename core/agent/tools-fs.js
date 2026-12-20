@@ -69,12 +69,25 @@ function projectDir(ctx) {
  * 相对路径先按项目目录算，不存在再按 userdata 算 —— 模型写 `导出/x.txt`
  * 时想的是项目里，写 `mcp/node_modules` 时想的是 userdata，两种都得认。
  */
-function resolvePath(p, ctx) {
+function resolvePath(p, ctx, opts = {}) {
   const raw = String(p ?? '').trim()
   if (!raw) return ''
+  // MCP 只读口子（ctx.mcp）：相对路径钉死在项目目录里，绝对路径与 ../ 越界一律拒绝。
+  // 2026-12-19 审计：反向 MCP 之前直接放行绝对路径，配合本机端口可读任意本机文件。
+  if (ctx?.mcp) {
+    if (path.isAbsolute(raw) || /^[a-zA-Z]:/.test(raw)) return ''
+    const root = path.resolve(projectDir(ctx))
+    const abs = path.resolve(root, raw)
+    if (abs !== root && !abs.startsWith(root + path.sep)) return ''
+    return abs
+  }
   if (path.isAbsolute(raw)) return path.normalize(raw)
-  const a = path.resolve(projectDir(ctx), raw)
-  if (fs.existsSync(a)) return a
+  const inProj = path.resolve(projectDir(ctx), raw)
+  if (fs.existsSync(inProj)) return inProj
+  // 2026-12-19：写类工具（新建文件）的相对路径就是相对项目目录。以前新文件不存在会落到
+  // dataRoot 根目录（write_file('note.txt') 写到数据根而不是项目里，项目里找不到）。
+  // 读/列目录保持老行为：相对路径可能指数据根下的路径（比如 mcp/node_modules）。
+  if (opts.forWrite && String(ctx?.projectId ?? '').trim()) return inProj
   return path.resolve(dataRoot(), raw)
 }
 
@@ -299,7 +312,7 @@ export const FS_TOOLS = [
     desc: '把文本写到文件里（父目录不存在会自动建）。append 填 true 就是追加。**写之前先 read_file 看一眼**，整份覆盖会把原有内容冲掉。路径不许落在盘符根 / userdata 根 / 系统目录上。',
     params: { path: '文件路径', text: '要写的内容（也认 content）', append: 'true 就是追加，默认覆盖' },
     run: async (ctx, a) => {
-      const file = resolvePath(a?.path, ctx)
+      const file = resolvePath(a?.path, ctx, { forWrite: true })
       if (!file) return bad('要给 path')
       // 模型有时写 content 而不是 text（跟别的工具混了）—— 两个都认，别让它白写一次。
       const text = String(a?.text ?? a?.content ?? '')
@@ -314,6 +327,52 @@ export const FS_TOOLS = [
         return ok(`${a?.append === true ? '追加' : '写入'} ${text.length} 字到 ${file}（现在 ${st.size} 字节）`, { file, bytes: st.size })
       } catch (e) {
         return bad(`写不了：${e?.message || e}`)
+      }
+    },
+  },
+  {
+    name: 'edit_file',
+    kind: 'write',
+    label: '局部改文件',
+    // 2026-12-19：WorkBuddy 专家原文里的 Edit 工具在许愿台没有对应物（只有整份覆盖的 write_file）。
+    // 补一个真正的「按 old_string 精确替换」——也是维护者/专家都能安全改片段的手。
+    desc: '把文件里的一段文本换成另一段：按 old_string 精确匹配（必须和文件里一字不差）。默认只换一处，匹配到多处会报错；replace_all 填 true 才全部替换。找不到原文本也会报错，不会瞎改。',
+    params: {
+      path: '文件路径',
+      old_string: '要被替换的原文本（必须与文件里一字不差）',
+      new_string: '替换成的新文本',
+      replace_all: 'true = 替换所有匹配；默认 false（必须唯一匹配，否则报错）',
+    },
+    run: async (ctx, a) => {
+      const file = resolvePath(a?.path, ctx, { forWrite: true })
+      if (!file) return bad('要给 path')
+      const oldS = a?.old_string
+      const newS = a?.new_string
+      if (typeof oldS !== 'string' || oldS === '') return bad('要给 old_string（要被替换的原文本，不能为空）')
+      if (typeof newS !== 'string') return bad('要给 new_string（替换成的新文本，可以为空串）')
+      if (oldS === newS) return bad('old_string 和 new_string 一模一样，不用改')
+      const g = guarded(file)
+      if (g) return bad(`${file} 落在受保护的位置（${g}），不能直接改。换一个具体一点的路径。`)
+      let text
+      try {
+        text = await fsp.readFile(file, 'utf8')
+      } catch (e) {
+        return bad(`读不了：${e?.code === 'ENOENT' ? `${file} 不存在` : e?.message || e}`)
+      }
+      // 统计出现次数（按字面量切，不走正则，避免用户文本里的 . * 被当语法）
+      const parts = text.split(oldS)
+      const count = parts.length - 1
+      if (count <= 0) return bad('文件里找不到 old_string 原文（要一字不差，包括缩进和换行）。先用 read_file 看一眼。')
+      if (count > 1 && a?.replace_all !== true) {
+        return bad(`old_string 在文件里出现了 ${count} 处，不唯一。多写几行上下文让它唯一，或填 replace_all:true 全部替换。`)
+      }
+      const changed = a?.replace_all === true ? count : 1
+      const next = a?.replace_all === true ? parts.join(newS) : parts[0] + newS + parts.slice(1).join(oldS)
+      try {
+        await fsp.writeFile(file, next, 'utf8')
+        return ok(`改了 ${changed} 处（${file}）`, { file, changed })
+      } catch (e) {
+        return bad(`改不了：${e?.message || e}`)
       }
     },
   },

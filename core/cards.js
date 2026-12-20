@@ -84,6 +84,7 @@ export function normalizeShot(shot, index = 0) {
   s.visualZh = s.visualZh || ''
   s.visualEn = s.visualEn || ''
   s.videoPromptZh = s.videoPromptZh || ''
+  s.lastFrame = typeof s.lastFrame === 'string' ? s.lastFrame : ''
   s.subtitle = s.subtitle || ''
   // 分镜卡上手填的心里话 / 手动台词（一行一句）。AI 认不出内心独白，用户自己填，
   // 点「生成台词卡」才落成 lines；在此之前不进 lines，免得台词页/配音/字幕提前认到它。
@@ -143,7 +144,8 @@ export function normalizeLine(l) {
   const who = String(raw ?? '').trim()
   const text = String(o.text ?? o.line ?? o.content ?? o.dialog ?? o.words ?? '').trim()
   const emotion = String(o.emotion ?? o.delivery ?? o.tone ?? '').trim()
-  return { who, text, voice: String(o.voice ?? '').trim(), emotion }
+  const voiceParams = o.voiceParams && typeof o.voiceParams === 'object' && !Array.isArray(o.voiceParams) ? { ...o.voiceParams } : null
+  return { who, text, voice: String(o.voice ?? '').trim(), emotion, ...(voiceParams ? { voiceParams } : {}) }
 }
 
 function legacyLines(s) {

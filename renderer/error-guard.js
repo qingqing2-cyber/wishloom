@@ -310,4 +310,18 @@
   }
   if (document.readyState === 'complete') armWatchdog()
   else window.addEventListener('load', armWatchdog, { once: true })
+
+  // 拖放防导航（2026-12-19 审计）：把网址或 .html 文件拖进窗口，Chromium 默认会让
+  // 整页导航过去 —— 页面被换掉、preload 还挂在窗口上。非输入框区域的 dragover/drop
+  // 在捕获阶段直接 preventDefault，浏览器就不会执行「拖放导航」这个默认动作；
+  // 输入框自己的图片拖入/文本拖入处理不受影响。主进程侧另有 will-navigate 兜底。
+  function isEditable(t) {
+    try {
+      return !!(t && t.closest && t.closest('input, textarea, [contenteditable="true"], [contenteditable=""]'))
+    } catch {
+      return false
+    }
+  }
+  window.addEventListener('dragover', function (e) { if (!isEditable(e.target)) e.preventDefault() }, true)
+  window.addEventListener('drop', function (e) { if (!isEditable(e.target)) e.preventDefault() }, true)
 })()

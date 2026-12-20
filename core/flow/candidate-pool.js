@@ -30,12 +30,12 @@ export function makeCandidatePlan(shots, policy = {}) {
   const P = { ...DEFAULT_POOL_POLICY, ...obj(policy) }
   return arr(shots).map((raw, i) => {
     const o = obj(raw)
-    const chars = arr(o.characters ?? o.角色)
+    const chars = arr(o.characters ?? o.refCharacters ?? o.people ?? o.角色)
     const id = s(o.id ?? o.shotId ?? `S${String(i + 1).padStart(2, '0')}`)
     const reasons = []
     let max = P.maxCandidates
     if (chars.length >= 2) { max = Math.min(6, max + 2); reasons.push(`${chars.length} 个角色同镜，多给候选位防一致性漂移`) }
-    if (!s(o.visual ?? o.visualEn ?? o.frameEn).trim()) { max = 0; reasons.push('没画面描述，先过 review-repair 再出图') }
+    if (!s(o.visual ?? o.visualEn ?? o.visualZh ?? o.frameEn).trim()) { max = 0; reasons.push('没画面描述，先过 review-repair 再出图') }
     return { shotId: id, maxCandidates: max, minScore: P.minScore, reasons }
   })
 }
@@ -59,7 +59,7 @@ export function scoreCandidate(candidate, shot = {}) {
 
   // prompt 覆盖：候选自带的 prompt 与镜头描述的重合度（粗粒度字符 3-gram）
   const a = s(c.prompt ?? c.meta?.prompt ?? '').toLowerCase().replace(/\s+/g, '')
-  const b = s(sh.visual ?? sh.visualEn ?? sh.frameEn ?? sh.prompt ?? '').toLowerCase().replace(/\s+/g, '')
+  const b = s(sh.visual ?? sh.visualEn ?? sh.visualZh ?? sh.frameEn ?? sh.prompt ?? '').toLowerCase().replace(/\s+/g, '')
   if (!a || !b) parts.coverage = 5
   else {
     const grams = (t) => new Set(Array.from({ length: Math.max(0, t.length - 2) }, (_, i) => t.slice(i, i + 3)))
@@ -71,7 +71,7 @@ export function scoreCandidate(candidate, shot = {}) {
 
   // 身份/参考一致性
   const refs = arr(c.refs ?? c.referenceImages ?? c.meta?.refs)
-  const need = arr(sh.characters ?? sh.角色).length
+  const need = arr(sh.characters ?? sh.refCharacters ?? sh.people ?? sh.角色).length
   parts.identity = need >= 2
     ? (refs.length >= need ? 20 : refs.length ? 8 : 0)
     : 15

@@ -78,9 +78,9 @@ registerBundle({
         '把一件要分好几步做的事摊成清单，之后每完成一步回来改状态。' +
         '任务超过三步、或者你发现自己开始重复做同一件事时用它。' +
         'action 三选一：set（整份替换）、add（加一条）、update（改一条的状态或文字）。' +
-        '不传 action 只读当前清单。',
+        '不传 action 或 action=read 读当前清单。',
       params: {
-        action: 'set | add | update，不传就是读',
+        action: 'read | set | add | update，不传就是读',
         items: 'set 用。字符串数组，整份替换',
         text: 'add 用。这一条要做什么',
         id: 'update 用。改哪一条，如 t3',
@@ -93,7 +93,7 @@ registerBundle({
         if (list === null) return bad(`读不到项目 ${pid}`)
         const action = String(a?.action ?? '').trim()
 
-        if (!action) {
+        if (!action || action === 'read') {
           return ok(`清单 ${list.filter((x) => x.state === 'done').length}/${list.length} 完成`, {
             todo: list,
             text: render(list),
@@ -142,7 +142,7 @@ registerBundle({
           return ok(`${id} 已更新，${done}/${next.length} 完成`, { todo: next, text: render(next) })
         }
 
-        return bad(`不认识的 action：${action}。只有 set / add / update，或者不传 action 读清单`)
+        return bad(`不认识的 action：${action}。只有 read / set / add / update，或者不传 action 读清单`)
       },
     },
   ],

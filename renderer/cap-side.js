@@ -52,6 +52,8 @@ export function mountCapSide(ctx) {
   let dead = false
   /** token 卡的明细是否展开（点一下切换）。 */
   let tokOpen = false
+  /** 专家团队卡是否展开（点标题切换；默认收起）。 */
+  let teamOpen = false
   /** 清单卡「已完成」是否摊开（默认收起，点一下展开）。 */
   let doneOpen = false
   /** 上一次画清单时的内容指纹：清单变了就自动收起「已完成」，别让旧任务摊在那里。 */
@@ -358,6 +360,49 @@ export function mountCapSide(ctx) {
     return card
   }
 
+  const TEAM_TAG = { idle: '待命', running: '在干活', done: '做完', blocked: '卡住了', stale: '已中断' }
+
+  /**
+   * 专家团队（2026-12-19）：选中的是「专家团」时，在用量卡下面画一张可折叠的卡。
+   * 点标题展开/合上成员名单；点某位成员 → ctx.openExpertMember(id) 进他的界面（看他在干什么）。
+   * 单人专家包 / 没选专家包 → 不画（team.active 为空）。
+   */
+  function teamCard(team) {
+    if (!team || !team.active || !Array.isArray(team.members) || !team.members.length) return null
+    const card = el('div', 'cap-side-card cap-side-team')
+    const head = el('div', 'cap-side-head cap-side-team-head')
+    head.setAttribute('role', 'button')
+    head.setAttribute('aria-expanded', teamOpen ? 'true' : 'false')
+    head.title = teamOpen ? '点一下收起专家名单' : '点一下展开专家名单'
+    head.appendChild(el('span', 'cap-side-caret', teamOpen ? '▾' : '▸'))
+    head.appendChild(el('span', 'cap-side-k', '专家团队'))
+    head.appendChild(el('span', 'cap-side-team-name', String(team.active.name || team.active.id || '')))
+    const busyN = team.members.filter((m) => m.status === 'running').length
+    head.appendChild(el('span', 'cap-side-meta', busyN ? `${busyN} 人在干活` : `${team.members.length} 人`))
+    head.onclick = () => { teamOpen = !teamOpen; refresh() }
+    card.appendChild(head)
+    if (!teamOpen) return card
+    const ul = el('div', 'cap-side-list cap-side-team-list')
+    for (const m of team.members) {
+      const st = String(m.status || 'idle')
+      const row = el('button', `cap-side-teamrow ${st}`)
+      row.type = 'button'
+      row.appendChild(el('span', `cap-side-dot ${st}`, '●'))
+      row.appendChild(el('span', 'cap-side-team-who', String(m.name || m.id || '')))
+      if (m.profession) row.appendChild(el('span', 'cap-side-team-prof', String(m.profession)))
+      row.appendChild(el('span', `cap-side-meta team-${st}`, TEAM_TAG[st] || st))
+      const tip = [m.task, m.lastActivity, m.summary].filter(Boolean).join('\n')
+      row.title = tip || (m.profession || m.id)
+      row.onclick = (e) => {
+        e.stopPropagation()
+        if (typeof ctx.openExpertMember === 'function') ctx.openExpertMember(String(m.id))
+      }
+      ul.appendChild(row)
+    }
+    card.appendChild(ul)
+    return card
+  }
+
   // ────────────────────────────────────────────────── 组装
   /**
    * refreshProject 一次会连着调很多次（改一个字、出完一张图都会走一遍），
@@ -396,7 +441,7 @@ export function mountCapSide(ctx) {
     }
 
     const cur = pid()
-    let [g, rl, sub, td, rec, badge] = await Promise.all([
+    let [g, rl, sub, td, rec, badge, teamRaw] = await Promise.all([
       call('goal', 'current')
         .then(async (v) => {
           if (v && v.objective && cur && !String(v.projectId || '')) {
@@ -412,7 +457,14 @@ export function mountCapSide(ctx) {
       pobj() ? call('recommendations', 'analyse', pobj()).catch(() => null) : null,
       // 用量只算这一本：不传 id 就是全库总量，新项目会显示别的书花掉的数
       call('token-meter', 'badge', cur).catch(() => null),
+      // 专家团状态不走能力包：选中的是专家团就查（不属于「能力开关」管的东西）
+      cur && typeof api.expertTeam === 'function'
+        ? Promise.resolve(api.expertTeam(cur)).catch(() => null)
+        : Promise.resolve(null),
     ])
+    const team = teamRaw && typeof teamRaw === 'object' && 'ok' in teamRaw && 'data' in teamRaw
+      ? (teamRaw.ok ? teamRaw.data : null)
+      : teamRaw
 
     // 全部做完了就把清单收走：旧任务不会一直挂在侧栏上，换任务时也不会
     // 留一串「☑」占地方。只清 done，不动还没做的。
@@ -458,6 +510,8 @@ export function mountCapSide(ctx) {
     if (badge && badge !== '未用量' && tokOpen) snap = await call('token-meter', 'snapshot').catch(() => null)
     const tkc = tokCard(badge, snap)
     if (tkc) nodes.push(tkc)
+    const etc = teamCard(team)
+    if (etc) nodes.push(etc)
 
     if (dead) return
     box.innerHTML = ''

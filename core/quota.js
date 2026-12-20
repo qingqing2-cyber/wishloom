@@ -21,6 +21,7 @@
  */
 
 import { loadConfig } from './store.js'
+import { firstKey } from './multi-key.js'
 
 /** 每个供应商的额度查询配置。id 与 llm-providers / image.providers 里的 id 对齐。 */
 const QUOTA_SOURCES = {
@@ -102,6 +103,8 @@ async function quotaOpencode() {
 async function quotaFor(id, apiKey) {
   const src = QUOTA_SOURCES[id]
   if (!src) return { id, ok: false, reason: '没有这家的额度来源' }
+  // 多行/逗号/数组形态的 apiKey 先归一成单把，不能把含换行的原文拼进 header
+  apiKey = firstKey({ apiKey })
   const base = { id, label: src.label, tier: src.tier, consoleUrl: src.consoleUrl, note: src.note }
 
   try {
@@ -130,7 +133,7 @@ export async function listQuotas() {
   const out = []
 
   const keys = {
-    openrouter: cfg?.llm?.providers?.openrouter?.apiKey ?? '',
+    openrouter: firstKey(cfg?.llm?.providers?.openrouter || {}),
     opencode: '',
   }
 
@@ -147,7 +150,7 @@ export async function listQuotas() {
 export async function quotaOf(id) {
   const cfg = loadConfig()
   const llm = cfg?.llm?.providers ?? {}
-  const key = llm[id]?.apiKey ?? ''
+  const key = firstKey(llm[id] || {})
   return quotaFor(id, key)
 }
 

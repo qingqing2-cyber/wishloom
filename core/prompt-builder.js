@@ -10,7 +10,7 @@
  * 6. 残留 {{...}} 告警并把数组放进返回值。
  */
 
-import { LANGS, builtinTemplate } from './prompt-templates.js'
+import { LANGS, builtinTemplate, immutableContract } from './prompt-templates.js'
 
 const GUIDANCE_TITLE = {
   'zh-CN': '【用户自定义创作指导】',
@@ -97,17 +97,35 @@ export class PromptBuilder {
     return this.with('memoryText', v)
   }
 
+  /**
+   * systemRole 也走变量替换（.md 覆盖 / 用户手改的 SYSTEM 段里常写 {{toolCatalog}} 等），
+   * 并强制带上不可变系统合同：用户覆盖 systemRole 时删掉合同也不生效（B3/B7）。
+   */
   getSystemRole() {
-    return this.template.systemRole || ''
+    const raw = this.template.systemRole || ''
+    let text = this.fill(raw)
+    const contract = immutableContract(this.lang)
+    const marker = this.lang === 'en-US' ? '[Immutable system contract]' : '【不可变系统合同】'
+    if (contract && !text.includes(marker)) {
+      text = text ? `${text}\n\n${contract}` : contract
+    }
+    return text
   }
 
-  /** 全字符串替换；未提供的值按空串处理，交给空块清理收尾。 */
+  /**
+   * 单遍全字符串替换 {{key}}（支持 {{ key }} 与 {{key|默认值}}）。
+   * 未提供的 key 原样保留（由 build() 末尾告警），不会把变量值里的字面 {{…}} 二次替换。
+   */
   fill(text) {
-    let out = String(text ?? '')
-    for (const [key, value] of Object.entries(this.variables)) {
-      out = out.split(`{{${key}}}`).join(value || '')
-    }
-    return out
+    return String(text ?? '').replace(
+      /\{\{\s*([A-Za-z0-9_.\-]+)\s*(?:\|\s*([^}]*))?\}\}/g,
+      (whole, key, dflt) => {
+        if (Object.prototype.hasOwnProperty.call(this.variables, key)) {
+          return this.variables[key] == null ? (dflt !== undefined ? dflt : '') : this.variables[key]
+        }
+        return dflt !== undefined ? dflt : whole
+      },
+    )
   }
 
   /** 自定义模板漏引必需变量时，把已有权威值补回末尾。 */

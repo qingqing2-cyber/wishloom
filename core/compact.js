@@ -350,14 +350,16 @@ function looksDegenerate(text) {
  *
  * 只修 role==='compact' 且正文退化的那些；block 找不到就跳过（宁可留着也不编）。
  */
-function repairDigests(projectId, list) {
+function repairDigests(projectId, list, lane = '') {
   let changed = 0
   const all = blocks(projectId)
   const byId = new Map(all.map((b) => [b.id, b]))
+  // 兜底找「最近一块」时只看同车道的块，别把主对话的摘要塞进子任务（A4）。
+  const sameLane = all.filter((b) => String(b?.lane || '') === String(lane || ''))
   for (const m of list) {
     if (!m || m.role !== 'compact') continue
     if (!looksDegenerate(m.text)) continue
-    const b = byId.get(m.blockId) || all[all.length - 1]
+    const b = byId.get(m.blockId) || sameLane[sameLane.length - 1]
     if (!b || !Array.isArray(b.original) || !b.original.length) continue
     const fixed = digestOf(b.original)
     m.text = `（前面 ${b.items || b.original.length} 条历史已压缩成摘要，原文可用 context_expand({id:"${b.id}"}) 调回来）\n${fixed}`
@@ -377,15 +379,15 @@ function repairDigests(projectId, list) {
   return changed
 }
 
-export async function maybeCompact(projectId, history, { budget = DEFAULT_BUDGET, growth = 0, llm, signal, chat } = {}) {
+export async function maybeCompact(projectId, history, { budget = DEFAULT_BUDGET, growth = 0, llm, signal, chat, lane = '' } = {}) {
   const list = Array.isArray(history) ? history : []
+  const laneKey = String(lane || '')
   // 先修历史里已经坏掉的摘要 —— 不依赖这次要不要新压。
   try {
-    repairDigests(projectId, list)
+    repairDigests(projectId, list, laneKey)
   } catch (e) {
     console.error('[compact] 修摘要失败（继续）：', e?.message || e)
   }
-  const total = list.reduce((n, m) => n + String(m?.feed || m?.text || '').length, 0)
   // 只把「真实对话」当压缩素材：上一次的摘要（role==='compact'）和被标了 wireSkip 的原文
   // 都不能再喂进去，否则摘要会变成「摘要的摘要」。2026-12-08 用户那本小说就是这么坏的：
   // 40 个块压下来，正文只剩一句「做完了：系统 ——（前面 125 条历史已压缩成摘要…）」，
@@ -398,7 +400,7 @@ export async function maybeCompact(projectId, history, { budget = DEFAULT_BUDGET
   //   压力层 total > budget —— 快到窗口了，立刻压；
   //   增长层 距上次压缩涨了 growth 字符 —— 没到窗口也压一次，摊薄成本。
   // growth 为 0 时退回老行为（只看 budget），测试和不传 llm 的路径都走这条。
-  const prev = blocks(projectId)
+  const prev = blocks(projectId).filter((b) => String(b?.lane || '') === laneKey)
   const last = prev[prev.length - 1]
   // 增量必须按**真实可压内容**算，不能按 total。
   //
@@ -413,8 +415,19 @@ export async function maybeCompact(projectId, history, { budget = DEFAULT_BUDGET
 
   // 压掉前面这部分，留下的条数不超过 KEEP_RECENT。
   const keep = Math.min(KEEP_RECENT, Math.max(4, Math.floor(real.length / 3)))
-  const oldItems = real.slice(0, real.length - keep)
-  const recent = real.slice(real.length - keep)
+  const cutAt = real.length - keep
+  // 最新一条用户消息（尤其是新指令）绝不折进摘要：折进去只剩二手转述，
+  // 压缩后模型容易沿着摘要里的旧任务继续跑（item 31）。把它钉在最近区开头，原样发给模型。
+  let pinned = null
+  for (let i = cutAt - 1; i >= 0; i -= 1) {
+    const m = real[i]
+    if (m && m.role === 'user' && (String(m.text || '').trim() || (Array.isArray(m.images) && m.images.length))) {
+      pinned = m
+      break
+    }
+  }
+  const oldItems = pinned ? real.slice(0, cutAt).filter((m) => m !== pinned) : real.slice(0, cutAt)
+  const recent = pinned ? [pinned, ...real.slice(cutAt)] : real.slice(cutAt)
   if (oldItems.length < 2) return { history: list, block: null }
 
   // 上一份摘要必须**带过去**。
@@ -435,17 +448,23 @@ export async function maybeCompact(projectId, history, { budget = DEFAULT_BUDGET
   // 最多 8 行、每行 120 字，装进【之前定下的】一节。
   const carry = carryFacts(list)
 
-  const byModelRaw = await modelDigest(oldItems, { llm, signal, chat })
+  // 钉住的最新用户指令虽然不折进原文块，但摘要里必须站得住（它是当前任务），
+  // 否则压完只剩旧任务的二手转述 —— 模型又会被拽回旧任务。
+  const digestItems = pinned ? [pinned, ...oldItems] : oldItems
+  const byModelRaw = await modelDigest(digestItems, { llm, signal, chat })
   // 退化响应（工具标记泄漏、空正文）不能当摘要用：退回确定性摘要。
   const byModel = byModelRaw && !looksDegenerate(byModelRaw) ? byModelRaw : ''
   if (byModelRaw && !byModel) console.error('[compact] 模型摘要像退化响应，改用规则摘要')
-  const fresh = byModel || digestOf(oldItems)
+  const fresh = byModel || digestOf(digestItems)
   const summary = [carry ? `【之前定下的】${carry}` : '', fresh].filter(Boolean).join('\n')
   const block = {
     id: `c${Date.now().toString(36)}`,
     at: Date.now(),
     items: oldItems.length,
-    chars: total,
+    // 只统计真正压掉的真实对话（不含 wireSkip 旧原文 / 旧摘要），否则 savedChars 越滚越虚高（A9）。
+    chars: realChars,
+    // 车道标识：主对话为空串，子任务车道是它的 lane 名（A4）。老数据没有这个字段 = 主对话。
+    lane: laneKey,
     by: byModel ? 'model' : 'rule',
     summary,
     original: oldItems,
@@ -457,6 +476,7 @@ export async function maybeCompact(projectId, history, { budget = DEFAULT_BUDGET
   const head = {
     role: 'compact',
     blockId: block.id,
+    lane: laneKey,
     foldFrom,
     foldTo,
     folded: `${oldItems.length} 条`,
@@ -523,6 +543,7 @@ export function status(projectId) {
       id: b.id,
       at: b.at,
       items: b.items,
+      lane: b.lane || '',
       by: b.by,
       chars: b.chars,
       summary: cut(b.summary, 120),

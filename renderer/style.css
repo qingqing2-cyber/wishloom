@@ -785,93 +785,12 @@ input, textarea, select, button, optgroup, option {
 .atrace.skill.done { color: color-mix(in srgb, var(--skill) 55%, var(--fg-3)); font-weight: 400; }
 .atrace.skill.done .atrace-dot { background: var(--skill); opacity: .5; }
 .atrace-text { flex: none; }
-/* 正在跑的那一行：行首那颗点直接变成转圈。模型是非流式的，两轮之间可能静默一两分钟，
- * 这个圈是唯一能证明「它没死」的动静，所以它一直在转；放在行首而不是行尾，
- * 一行只有一颗圆，不会出现「点 + 环」两颗并排、看着像没选中的单选按钮。 */
-.atrace.doing .atrace-dot,
-.atrace.skill.doing .atrace-dot {
-  width: 10px; height: 10px;
-  background: transparent;
-  border: 1.5px solid color-mix(in srgb, var(--fg-3) 34%, transparent);
-  border-top-color: var(--accent);
-  animation: atrace-spin .8s linear infinite;
-  box-shadow: none;
-}
-@keyframes atrace-spin { to { transform: rotate(360deg); } }
+/* 2026-12-19（用户）：行首那个转圈的环不要了。正在跑的「用工具…」行保留上面那颗会呼吸的小圆点；
+   「正在思考」那一行（kind=think）由 JS 直接不渲染圆点，只留文字自己渐亮。 */
 .atrace-sum {
   flex: 1; min-width: 0; color: var(--fg-3);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-
-/* ---------------------------------------------------------------- 常驻过程条
- *
- * 对话流末尾那盒 .atrace-box 有个致命毛病：它挂在 #messages 里面，
- * 而 renderMessages() 一开头就 box.innerHTML='' 整块重画 —— 一轮跑完、
- * 或换一章、或从别的页签切回来，刚看到的「正在思考 / 加载 skill：X」
- * 就跟着一起没了，作者眼里等于「什么都没发生」。
- *
- * 所以这一条放在 #messages 与 .composer 之间，谁重画都碰不到它。
- * 三层信息：转圈点 → 主标签（此刻在干什么）→ 走秒（证明没死）。
- * 摘要另起一行，因为窄栏里工具名 flex:none 会把它挤成零宽。
- */
-.tracebar {
-  flex: none; display: flex; align-items: center; gap: 8px;
-  padding: 7px 20px; font-size: 12px; line-height: 1.6;
-  border-top: 1px solid var(--line-2);
-  background: color-mix(in srgb, var(--bg-3) 70%, transparent);
-  color: var(--fg-2);
-  animation: tracebar-in .18s ease-out both;
-}
-@keyframes tracebar-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
-
-/* 主标签：在干活时是正文色 + 600，跟灰掉的「待命」一眼分得开 */
-.tracebar-main {
-  flex: 1; min-width: 0;
-  color: var(--fg); font-weight: 600;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.tracebar.is-idle .tracebar-main { color: var(--fg-3); font-weight: 400; }
-.tracebar.is-skill .tracebar-main { color: var(--skill); }
-.tracebar.is-warn .tracebar-main { color: var(--warn); }
-.tracebar.is-bad .tracebar-main { color: var(--err); }
-
-/* 走秒：只在真在跑的时候显示。它是「还活着」的唯一证据 ——
-   模型非流式，两轮之间静默一两分钟是常态，光一个静态标签会被当成卡死。 */
-.tracebar-time {
-  flex: none; color: var(--fg-3); font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
-}
-
-/* 摘要：最近一步做成了什么。窄栏必须允许折行，否则整条只剩省略号 */
-.tracebar-sum {
-  flex: 1 0 100%; min-width: 0; padding-left: 18px;
-  color: var(--fg-3); font-weight: 400; font-size: 11.5px;
-  white-space: normal; overflow-wrap: anywhere;
-}
-.tracebar.has-sum { flex-wrap: wrap; row-gap: 1px; }
-
-/* 卡死提示：条还在转，但它已经很久没吭声了。用警示色，别和灰摘要混在一起 */
-.tracebar-stall {
-  flex: 1 0 100%; min-width: 0; padding-left: 18px;
-  color: var(--warn); font-weight: 400; font-size: 11.5px;
-  white-space: normal; overflow-wrap: anywhere;
-}
-
-/* 转圈点：6px 灰点 → 10px 转环，和 .atrace.doing 那套同一个观感 */
-.tracebar-dot {
-  flex: none; width: 6px; height: 6px; border-radius: 50%;
-  background: var(--line-2); transition: width .15s ease, height .15s ease;
-}
-.tracebar.is-live .tracebar-dot {
-  width: 10px; height: 10px; background: transparent;
-  border: 1.5px solid color-mix(in srgb, var(--fg-3) 34%, transparent);
-  border-top-color: var(--accent);
-  animation: atrace-spin .8s linear infinite;
-}
-.tracebar.is-skill.is-live .tracebar-dot { border-top-color: var(--skill); }
-.tracebar.is-warn .tracebar-dot { width: 10px; height: 10px; background: var(--warn); animation: none; }
-.tracebar.is-bad .tracebar-dot { width: 10px; height: 10px; background: var(--err); animation: none; }
-.tracebar.is-idle .tracebar-dot { width: 6px; height: 6px; background: var(--line-2); }
 
 /* 工具卡里的 skill 步骤：卡头名和角标用紫蓝，跟「出片 / 改字」区分开 */
 .astep.skill .astep-name { color: var(--skill); }
@@ -1052,6 +971,38 @@ input, textarea, select, button, optgroup, option {
 .composer textarea:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.composer textarea.image-drop-active {
+  outline: 2px dashed var(--accent);
+  outline-offset: 2px;
+}
+.composer-image-tools {
+  display: flex; align-items: center; gap: 10px;
+  margin-top: 7px; color: var(--fg-3); font-size: 11px;
+}
+.composer-image-preview, .bubble-images {
+  display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px;
+}
+.composer-image-preview[hidden] { display: none; }
+.composer-image-preview { margin: 0 0 8px; }
+.composer-image-chip {
+  position: relative; width: 58px; height: 58px;
+  border: 1px solid var(--line-2); border-radius: 8px; overflow: hidden;
+  background: var(--bg-3);
+}
+.composer-image-chip img {
+  display: block; width: 100%; height: 100%; object-fit: cover;
+}
+.composer-image-remove {
+  position: absolute; top: 2px; right: 2px; width: 18px; height: 18px;
+  padding: 0; border: 0; border-radius: 50%; color: #fff;
+  background: rgba(0, 0, 0, .72); font: 14px/18px sans-serif; cursor: pointer;
+}
+.bubble-images { margin-top: 8px; }
+.bubble-images img {
+  display: block; max-width: min(220px, 42vw); max-height: 220px;
+  object-fit: contain; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--bg-3);
 }
 
 .composer-actions {
@@ -4046,6 +3997,8 @@ input, textarea, select, button, optgroup, option {
 .ls-state { flex: none; margin-left: auto; font-size: 11px; color: var(--fg-3); }
 .ls-card.on .ls-state { color: var(--ok); }
 .ls-card-acts { flex: none; display: flex; gap: 6px; }
+.ls-card-delete { flex: none; margin-left: auto; min-width: 24px; padding: 1px 6px; color: var(--err); line-height: 1.2; }
+.ls-card-delete:hover { color: var(--err); border-color: var(--err); }
 .ls-what, .ls-note { font-size: 12px; color: var(--fg-3); line-height: 1.6; }
 .ls-note { color: var(--warn); }
 .ls-paths { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -5795,6 +5748,13 @@ input, textarea, select, button, optgroup, option {
   font-size: 11.5px; font-weight: 500; color: var(--fg-2);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.ag-item > .btn { align-self: flex-start; margin-top: 4px; }
+.about-storage-status {
+  min-height: 18px; margin-top: 10px; font-size: 11.5px; line-height: 1.65;
+  color: var(--fg-3); white-space: pre-wrap; word-break: break-all;
+}
+.about-storage-status[data-kind="error"] { color: var(--bad, #b4574f); }
+.about-storage-status[data-kind="warn"] { color: var(--warning, #ad773b); }
 
 /* ── 关于页：自动更新 + 配置读坏提示（2026-12-05） ──────────────
    两个模式各有一份关于页，结构相同，所以样式写在一起两页共用。
@@ -7298,6 +7258,44 @@ select.mp-native {
    textarea 用 -webkit-text-security 遮，input 用 type=password 由浏览器遮。 */
 textarea.key-mask { -webkit-text-security: disc; letter-spacing: 1px; }
 textarea.key-mask.key-shown { -webkit-text-security: none; letter-spacing: normal; }
+/* API Key 一键一框（2026-12-18）：设置页 5 处共用 div.key-list。
+   每把 Key 一个单行密码框，遮罩沿用 -webkit-text-security；
+   下面一行「＋ 添加 Key」+「显示/隐藏」，多于 1 个时每行出现 ✕。 */
+input.key-mask { -webkit-text-security: disc; letter-spacing: 1px; }
+input.key-mask.key-shown { -webkit-text-security: none; letter-spacing: normal; }
+.key-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.key-list[hidden] { display: none; }
+.key-list-rows { display: flex; flex-direction: column; gap: 6px; }
+.key-list-row { display: flex; align-items: center; gap: 6px; }
+.key-list-row > input.key-mask {
+  flex: 1 1 auto; min-width: 0; height: 38px;
+  font: 12px/1.6 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  padding: 0 11px; border: 1px solid var(--line); border-radius: 9px;
+  background: var(--mat); color: var(--fg-1);
+  transition: border-color .15s, box-shadow .15s;
+}
+.key-list-row > input.key-mask:focus {
+  outline: none; border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(0, 0, 0, .06);
+}
+.key-list-row > input.key-mask::placeholder { color: var(--fg-3); letter-spacing: 0; }
+.key-list-row > input.key-mask:disabled { opacity: .6; }
+.key-list-del {
+  flex: 0 0 auto; width: 30px; height: 38px; padding: 0;
+  border: 1px solid var(--line); border-radius: 9px; cursor: pointer;
+  background: transparent; color: var(--fg-3); font-size: 12px; line-height: 1;
+}
+.key-list-del:hover:not(:disabled) { color: var(--fg-1); border-color: var(--fg-3); }
+.key-list-del:disabled { opacity: .45; cursor: default; }
+.key-list-actions { display: flex; align-items: center; gap: 6px; }
+.key-list-add {
+  padding: 3px 10px; font-size: 11.5px; line-height: 1.6;
+  border: 1px dashed var(--line); border-radius: 999px; cursor: pointer;
+  background: transparent; color: var(--fg-3);
+}
+.key-list-add:hover:not(:disabled) { color: var(--fg-1); border-color: var(--fg-3); }
+.key-list-add:disabled { opacity: .45; cursor: default; }
+.key-list-actions .key-eye { margin-top: 0; }
 
 /* API Key 输入框（设置页 5 个通道共用，2026-12-07 统一）。
    以前每处都是一个又高又空的 textarea，「显示」按钮还单独占一行（用户 m34587）。
@@ -7356,17 +7354,18 @@ label[id$="-key-row"] { display: block; }
    只动这一处，别的状态文案不受影响。 */
 /* 「正在思考」只给对话流里那一行上色（用户 m36222）：顶部状态条保持原色。
    颜色在几个色相之间慢慢循环，4.5s 一轮，别闪得太急。 */
+/* 2026-12-19（用户）：不要彩虹色相循环 —— 像 WorkBuddy 那样只做「暗 → 亮」单向渐亮，
+   颜色跟着主题走（--accent）：从和背景混过的暗调亮到纯主题色，然后从头再来。 */
+/* 2026-12-19（用户）：1.2s 单向渐亮循环太突兀 —— 亮到顶会瞬间跳回暗。
+   改成完整的「暗 → 亮 → 暗」呼吸，放慢到 3s，两头 ease-in-out，不再有跳变。 */
 .atrace.doing .atrace-text {
   font-weight: 600;
-  animation: nmThinkColor 4.5s ease-in-out infinite;
+  color: var(--accent);
+  animation: nmThinkColor 3s ease-in-out infinite;
 }
 @keyframes nmThinkColor {
-  0%   { color: var(--accent); }
-  22%  { color: #7b61ff; }
-  45%  { color: #ff8a3d; }
-  68%  { color: #17b8a6; }
-  88%  { color: #e0509b; }
-  100% { color: var(--accent); }
+  0%, 100% { color: color-mix(in srgb, var(--accent) 38%, var(--bg)); opacity: .55; }
+  50%      { color: var(--accent); opacity: 1; }
 }
 
 /* 用量趋势（用户 m36106）：照 DSH 的样子 —— 左侧纵轴刻度、虚线网格、平滑曲线 + 面积。 */
@@ -7579,3 +7578,122 @@ label[id$="-key-row"] { display: block; }
 .cap-side-todorow { cursor: pointer; border: none; background: none; text-align: left; width: 100%; padding: 0; font: inherit; }
 .cap-side-todorow:hover .cap-side-v { color: var(--fg); }
 .cap-side-todorow.done .cap-side-v { color: var(--fg-3); text-decoration: line-through; }
+
+/* ── 消息气泡操作条（2026-12-19，仿 WorkBuddy）────────────────────────────
+ * 用户气泡下：时间 · 复制 · 回退 · 编辑（靠右）；
+ * 助手气泡下：复制 · 赞 · 踩 · 朗读 · 转发 · 重新生成 · 更多 ＋ 右侧模型标签 · 时间。
+ * 两模式共用（小说模式也引 style.css）。 */
+.msg-actions {
+  display: flex; align-items: center; gap: 1px;
+  margin-top: 4px; padding: 0 2px;
+  font-size: 11.5px; color: var(--fg-3); line-height: 1; user-select: none;
+}
+.bubble.user .msg-actions { justify-content: flex-end; }
+.msg-actions .msg-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; color: var(--fg-3); cursor: pointer;
+  opacity: .82; transition: background .12s, color .12s, opacity .12s;
+}
+.msg-actions .msg-btn:hover { background: var(--bg-3); color: var(--fg); opacity: 1; }
+.msg-actions .msg-btn.on { color: var(--accent); opacity: 1; }
+.msg-actions .msg-ico { display: inline-flex; }
+.msg-actions .msg-btn svg { display: block; }
+.msg-actions .msg-model {
+  display: inline-flex; align-items: center; gap: 4px;
+  color: var(--fg-3); white-space: nowrap; opacity: .9;
+}
+.bubble.assistant .msg-actions .msg-model { margin-left: auto; padding-left: 8px; }
+.msg-actions .msg-model svg { width: 13px; height: 13px; }
+.msg-actions .msg-time { margin-left: 6px; font-variant-numeric: tabular-nums; opacity: .85; white-space: nowrap; }
+.bubble.user .msg-actions .msg-time { margin-left: 0; margin-right: 3px; }
+.msg-menu {
+  position: fixed; z-index: 9999; min-width: 156px; padding: 4px;
+  background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 9px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .28);
+}
+.msg-menu-item {
+  display: block; width: 100%; text-align: left; padding: 7px 10px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--fg); font-size: 12.5px; cursor: pointer;
+}
+.msg-menu-item:hover { background: var(--bg-3); }
+
+/* ── 专家团队卡（2026-12-19）：用量卡下面可折叠的成员名单，点成员进他的界面 ── */
+.cap-side-team { flex-direction: column; align-items: stretch; gap: 3px; }
+.cap-side-team-head { cursor: pointer; user-select: none; }
+.cap-side-team-head:hover .cap-side-k { color: var(--fg); }
+.cap-side-caret { flex: none; color: var(--fg-3); font-size: 9px; line-height: 1; width: 9px; }
+.cap-side-team-name {
+  flex: 0 1 auto; min-width: 0; color: var(--fg-2); font-size: 11px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cap-side-team-list { margin-top: 2px; }
+.cap-side-teamrow {
+  display: flex; align-items: baseline; gap: 6px; width: 100%; min-width: 0;
+  padding: 3px 5px; border: 0; border-radius: 4px; background: transparent; color: inherit;
+  text-align: left; font: inherit; font-size: 11.5px; cursor: pointer;
+}
+.cap-side-teamrow:hover { background: var(--bg-3); }
+.cap-side-team-who { flex: none; color: var(--fg); font-weight: 600; }
+.cap-side-team-prof {
+  flex: 1; min-width: 0; color: var(--fg-3); font-size: 11px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cap-side-teamrow .cap-side-dot.idle { color: var(--fg-3); opacity: .55; }
+.cap-side-meta.team-running { color: var(--accent); }
+.cap-side-meta.team-done { color: var(--ok, var(--accent)); }
+.cap-side-meta.team-blocked, .cap-side-meta.team-stale { color: var(--err); }
+
+/* ── 专家团成员界面（盖在 Agent 栏上的只读面板；仿 WorkBuddy）──────────── */
+.et-pane {
+  position: absolute; inset: 0; z-index: 9;
+  display: flex; flex-direction: column;
+  background: var(--bg); border-left: 1px solid var(--line);
+}
+.et-pane[hidden] { display: none; }
+.et-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 10px; border-bottom: 1px solid var(--line); flex: 0 0 auto;
+}
+.et-head-gap { flex: 1 1 auto; }
+.et-title { font-size: 12.5px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.et-badge {
+  flex: none; font-size: 10.5px; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--line); color: var(--fg-3);
+}
+.et-badge.running { color: var(--accent); border-color: var(--accent-line, var(--accent)); }
+.et-badge.done { color: var(--ok, var(--accent)); }
+.et-badge.blocked, .et-badge.stale { color: var(--err); }
+.et-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.et-empty { color: var(--fg-3); font-size: 12.5px; line-height: 1.7; padding: 8px 2px; }
+.et-facts { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border-radius: 9px; background: var(--mat, var(--bg-2)); }
+.et-fact { display: flex; gap: 8px; font-size: 12px; }
+.et-fact-k { color: var(--fg-3); flex: 0 0 70px; }
+.et-fact-v { color: var(--fg); word-break: break-word; min-width: 0; }
+.et-fact-meta { font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.et-sec-t { font-size: 12px; font-weight: 600; color: var(--fg-2); margin-bottom: 4px; }
+.et-sec { padding: 8px 10px; border-radius: 9px; background: var(--mat, var(--bg-2)); }
+.et-sec.bad .et-sec-t { color: var(--err); }
+.et-sec-b { font-size: 12.5px; line-height: 1.7; color: var(--fg); white-space: pre-wrap; word-break: break-word; }
+.et-msg { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; line-height: 1.7; }
+.et-msg-user {
+  align-self: flex-end; max-width: 92%;
+  background: var(--accent-soft, var(--bg-2)); border: 1px solid var(--accent-line, var(--line));
+  color: var(--fg); border-radius: 10px; padding: 7px 10px;
+}
+.et-step { font-size: 12px; line-height: 1.6; color: var(--fg-2); border-left: 2px solid var(--line); padding: 2px 0 2px 8px; }
+.et-step-a { color: var(--fg); }
+.et-step-tool { color: var(--accent); font-weight: 600; font-size: 11.5px; }
+.et-step-thought { color: var(--fg-3); font-size: 11.5px; margin-top: 1px; }
+.et-step-text { white-space: pre-wrap; word-break: break-word; margin-top: 1px; }
+.et-step-tool-done { border-left-color: var(--line); }
+.et-step-tool-done.bad { border-left-color: var(--err); }
+.et-step-toolhead { display: flex; align-items: baseline; gap: 6px; }
+.et-step-dot { font-size: 10px; color: var(--ok, var(--accent)); flex: none; }
+.et-step-tool-done.bad .et-step-dot { color: var(--err); }
+.et-step-toolname { color: var(--fg-2); font-weight: 600; }
+.et-step-time { color: var(--fg-3); font-size: 10.5px; margin-left: auto; }
+.et-step-result { color: var(--fg-3); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; margin-top: 1px; }
+.et-runrow { display: flex; align-items: baseline; gap: 6px; font-size: 11.5px; padding: 2px 0; }
+.et-runrow-task { flex: 1; min-width: 0; color: var(--fg-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.et-runrow-time { color: var(--fg-3); font-size: 10.5px; flex: none; }

@@ -71,6 +71,7 @@ export function normalizeLimits(cfg, env = process.env) {
   }
   // maxSteps：0 或负数 = 不限（原样保留，不夹到下限 8）；正数才夹 8..2000。
   // 旧行为把 0 也夹成 8，等于「想关掉上限反而变成最少步数」，这里必须分开处理。
+  const rawSteps = int(pick('maxSteps', 'MANJU_AGENT_MAX_STEPS', DEFAULT_LIMITS.maxSteps), DEFAULT_LIMITS.maxSteps)
   const rawToolCalls = int(pick('maxToolCalls', 'MANJU_AGENT_MAX_TOOL_CALLS', DEFAULT_LIMITS.maxToolCalls), DEFAULT_LIMITS.maxToolCalls)
   return {
     maxSteps: rawSteps <= 0 ? 0 : clamp(rawSteps, 8, 2000),
@@ -143,6 +144,17 @@ function normalizeOptions(raw) {
   return out
 }
 
+const NO_TOOL_INTERFACE_CLAIM = /(?:没有|未提供|未开放|未接入|缺少|无)\s*(?:(?:提供|实际|真正|任何)\s*)*(?:(?:可调用|可以调用|能调用|可用)(?:的)?\s*工具(?:接口|通道)?|工具(?:接口|通道))/i
+const CANNOT_WRITE_CLAIM = /(?:无法|不能够|不能|没法)\s*(?:(?:直接|实际|执行|完成|进行|开展)\s*)*(?:写入|保存|覆盖|机检|体检|进度登记)|(?:未|尚未|没有)\s*(?:(?:实际|真正)\s*)?(?:执行|调用|写入|保存|改稿|修改|取回|读取|核验|核对|进度登记)/i
+
+/** 只纠正与实时工具表矛盾的「没有工具接口/通道、实际没执行」声明，最多重试一次。 */
+export function unavailableWriteClaimDisposition(text, writeToolAvailable, retryCount = 0) {
+  if (writeToolAvailable !== true) return 'none'
+  const raw = String(text || '')
+  if (!NO_TOOL_INTERFACE_CLAIM.test(raw) || !CANNOT_WRITE_CLAIM.test(raw)) return 'none'
+  return Number(retryCount) > 0 ? 'stop' : 'retry'
+}
+
 /**
  * 解析模型动作。比旧 parseAction 多三件事：
  *   ① 保留 progress 字段（字符串或对象都行）
@@ -151,7 +163,7 @@ function normalizeOptions(raw) {
  */
 export function parseAgentAction(text) {
   const obj = looseJson(text)
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
+  if (agentActionIssue(text)) return null
   let tool = obj.tool ? s(obj.tool).trim() : ''
   const reply = typeof obj.reply === 'string' ? obj.reply : ''
   const thought = typeof obj.thought === 'string' ? obj.thought : ''
@@ -164,7 +176,7 @@ export function parseAgentAction(text) {
     tool = ''
   }
   // 只有选项、没有话，也算一次有效回复：界面会照着画按钮。
-  if (!tool && !reply && progress == null && !options.length) return null
+  if (!tool && !reply && !thought && !done && progress == null && !options.length) return null
   return {
     tool,
     args: obj.args && typeof obj.args === 'object' && !Array.isArray(obj.args) ? obj.args : {},
@@ -176,8 +188,104 @@ export function parseAgentAction(text) {
   }
 }
 
+export function agentActionIssue(text) {
+  const obj = looseJson(text)
+  if (obj == null) return { code: 'invalid_json', message: 'JSON 语法不完整或引号、逗号写错', hint: '下一条只输出一个完整 JSON 对象；长内容拆成多次工具调用。' }
+  if (typeof obj !== 'object' || Array.isArray(obj)) return { code: 'invalid_object', message: '动作必须是 JSON 对象', hint: '不要输出数组或字符串作为整个动作。' }
+  for (const field of ['tool', 'reply', 'thought']) {
+    if (obj[field] != null && typeof obj[field] !== 'string') return { code: 'invalid_field', message: `${field} 必须是字符串`, hint: `把 ${field} 改成字符串，并仅保留本次动作需要的字段。` }
+  }
+  if (obj.args != null && (typeof obj.args !== 'object' || Array.isArray(obj.args))) return { code: 'invalid_args', message: 'args 必须是 JSON 对象', hint: '把参数直接放在 args 对象里，不要再编码成字符串或数组。' }
+  if (obj.done != null && typeof obj.done !== 'boolean') return { code: 'invalid_done', message: 'done 必须是 true 或 false', hint: '不要把布尔值放在引号里。' }
+  if (!s(obj.tool).trim() && !s(obj.reply).trim() && !s(obj.thought).trim() && !obj.done && obj.progress == null && !normalizeOptions(obj.options).length) {
+    return { code: 'missing_action', message: 'JSON 合法，但没有工具动作、回复或进度', hint: '要执行工具就填写 tool 和 args；要回复就填写 reply。' }
+  }
+  return null
+}
+
+/* ------------------------------------------------------------------ DSML 工具调用兜底（2026-12-19）
+ *
+ * 有些模型（DeepSeek 系）不走 JSON 动作协议，而是把原生工具调用标记漏进正文：
+ *   <｜DSML｜ calls>
+ *   <｜DSML｜ invoke name="run_command">
+ *   <｜DSML｜ parameter name="args" string="false">{"command":"…"}</｜DSML｜ parameter>
+ *   <｜DSML｜ parameter name="tool" string="true">run_command</｜DSML｜ parameter>
+ *   </｜DSML｜ invoke>
+ *   </｜DSML｜ calls>
+ * 参数也可能是平铺的：<｜DSML｜ parameter name="chapter" string="true">C157</｜DSML｜ parameter>。
+ *
+ * 以前这种输出 parseAgentAction 解析不了 → 被当成「一句回复」原样存进历史 → 模型下一轮
+ * 看到自己上次这么写，照着学，越滚越歪（2026-12-19 用户项目：141 条助手历史全是 DSML，
+ * 专家团主理人一步工具都没调）。这里把它解析成和 JSON 动作协议一样的 {tool, args}。
+ */
+const DSML_INVOKE_RE = /<｜DSML｜\s*invoke\s+name\s*=\s*"([^"]+)"\s*>([\s\S]*?)<\/｜DSML｜\s*invoke>/gi
+const DSML_PARAM_RE = /<｜DSML｜\s*parameter\s+name\s*=\s*"([^"]+)"(?:\s+string\s*=\s*"(true|false)")?\s*>([\s\S]*?)<\/｜DSML｜\s*parameter>/gi
+
+/** 文本里有没有 DSML 工具调用标记（用来把「坏格式」和「正常回复」分开）。 */
+export function hasDsmlMarkup(text) {
+  return /｜DSML｜/.test(String(text ?? ''))
+}
+
+/**
+ * 把模型漏出来的 DSML 工具调用解析成标准动作数组；不是 DSML 就返回 []。
+ * @returns {Array<{tool: string, args: object}>}
+ */
+export function parseDsmlToolCalls(text) {
+  const raw = String(text ?? '')
+  if (!raw || !hasDsmlMarkup(raw)) return []
+  const out = []
+  DSML_INVOKE_RE.lastIndex = 0
+  let m
+  while ((m = DSML_INVOKE_RE.exec(raw))) {
+    const tool = String(m[1] || '').trim()
+    if (!tool) continue
+    const args = {}
+    const body = m[2] || ''
+    DSML_PARAM_RE.lastIndex = 0
+    let p
+    while ((p = DSML_PARAM_RE.exec(body))) {
+      const key = String(p[1] || '').trim()
+      const isString = String(p[2] || '').toLowerCase() !== 'false'
+      const val = String(p[3] ?? '').trim()
+      if (!key || key === 'tool') continue
+      if (key === 'args') {
+        try {
+          const parsed = JSON.parse(val)
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) Object.assign(args, parsed)
+        } catch { /* args 不是合法 JSON：按缺参交给工具自己报错 */ }
+        continue
+      }
+      if (isString) { args[key] = val; continue }
+      try { args[key] = JSON.parse(val) } catch { args[key] = val }
+    }
+    out.push({ tool, args })
+  }
+  return out
+}
+
+/** 这条用户消息是不是「接着刚才的进度」类的短指令（继续 / 接着做 / continue …）。 */
+export function isContinueMessage(text) {
+  let t = s(text).replace(/\s+/g, ' ').trim()
+  if (!t) return false
+  t = t.replace(/^[，,。.!！~～、\s]+|[，,。.!！~～?？、\s]+$/g, '')
+  if (!t) return false
+  if (/^(?:好|好的|好嘞|好滴|嗯|嗯嗯|恩|恩恩|行|行吧|行嘞|可以|对|对的|是|是的|ok|okay|yes|来吧|开始吧|开始|继续|接着|continue|go on|resume|keep going)$/i.test(t)) return true
+  const lead = '(?:好的?|嗯+|恩+|行|可以|对|ok|okay|yes)?'
+  const cue = '(?:请?继续|接着|接着写|接着做|接着干|接着来|接着往下(?:写|做|干)?|继续写|继续做|继续干|继续往下(?:写|做|干)?|继续刚才|接着刚才|往下写|往下做|go ?on|continue|resume|keep going)'
+  const tail = '(?:吧|啊|呀|哈|呗|呢|了|嘛|下去|往下|刚才(?:的|那个)?|上一步|之前(?:的)?|这个|一下|写|做|干|来)*'
+  return new RegExp(`^${lead}\\s*${cue}${tail}$`, 'i').test(t)
+}
+
 function firstUserTask(st) {
   const h = Array.isArray(st?.history) ? st.history : []
+  // 取最近一条「不是纯继续指令」的用户消息：新指令来了，进度说的就该是新任务，
+  // 不能还挂着会话开头那个旧任务的名字。只有「继续」时退回上一条真实任务。
+  for (let i = h.length - 1; i >= 0; i -= 1) {
+    const x = h[i]
+    if (!x || x.role !== 'user' || !s(x.text).trim()) continue
+    if (isContinueMessage(x.text)) continue
+    return clip(x.text, 80)
+  }
   const u = h.find((x) => x && x.role === 'user' && s(x.text).trim())
   return clip(u ? u.text : '继续这一章', 80)
 }
@@ -295,7 +403,7 @@ export function decideContinue(limits, info = {}) {
 /** 下一轮 askModel 注入的进度行。 */
 export function continuationPrompt(p) {
   const prog = p && typeof p === 'object' ? p : {}
-  return `【进度】${clip(prog.task || '继续这一章', 48)}｜${clip(prog.note || '还没记下具体做到哪一镜', 90)}｜第 ${Number(prog.round) || 1} 轮 —— 这是你上次自己记的，接着往下做，别重头再来。`
+  return `【进度】${clip(prog.task || '继续这一章', 48)}｜${clip(prog.note || '还没记下具体做到哪一镜', 90)}｜第 ${Number(prog.round) || 1} 轮 —— 这只是你上次自己记的进度：与用户最新消息一致就接着往下做，别重头再来；若不一致，以用户最新消息为准，旧进度作废。`
 }
 
 /** 状态栏单行；不换行、不刷屏。 */

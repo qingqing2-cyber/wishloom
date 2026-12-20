@@ -12,18 +12,22 @@
  *     （agent:event / flow:agentSend / .atrace / .queue-box），不另起一套。
  */
 import { renderRich } from './rich.js'
+import { attachUserActions, attachAssistantActions } from './msg-actions.js'
 import { sanitizeAssistantText } from './safe-text.js'
 import { mountCapSide } from './cap-side.js'
 import { installSubagents } from './subagent-ui.js'
+import { installExpertTeam } from './expert-team-ui.js'
 import { bindSettings, openSettings, attachToast, attachProject, applyNovelType, applyAppearance, applyNovelFonts, applyZoom, mountNovelModelPicker } from './novel-settings.js'
 import { bindWritingTools } from './novel-writing.js'
 import { bindTextLine } from './novel-line.js'
 import { chapterIdForOutline } from './chapter-identity.js'
+import { agentImagePayload, createAgentImageComposer, releaseAgentImages, renderAgentImages } from './agent-image-input.js'
 
 const api = window.manju
 // 只给离屏自测：真跑一轮要等模型；测试要验「立即发送」的出队/气泡，
 // 用一个假 send 就够，不花钱也不往 history 里写东西。
 let agentSendOverride = null
+let agentImageComposer = null
 
 // ------------------------------------------------------------------ 小工具
 
@@ -180,6 +184,58 @@ function toast(msg, kind = '') {
 }
 
 /** 字数：跟 manuscript.countChars 同一口径（去空白后逐字符），两边数字才对得上。 */
+async function copyChapterText() {
+  const text = String($('#ch-text')?.value ?? state.text ?? '')
+  if (!text.trim()) {
+    toast('本章还没有正文')
+    return false
+  }
+
+  let copied = false
+  const clipboard = globalThis.navigator?.clipboard
+  if (typeof clipboard?.writeText === 'function') {
+    try {
+      await clipboard.writeText(text)
+      copied = true
+    } catch {
+      // Clipboard API 在部分 Electron 窗口或无焦点状态下会拒绝，继续走 DOM 降级路径。
+    }
+  }
+
+  if (!copied) {
+    let temporary
+    const active = document.activeElement
+    const selectionStart = active?.selectionStart
+    const selectionEnd = active?.selectionEnd
+    try {
+      temporary = document.createElement('textarea')
+      temporary.value = text
+      temporary.setAttribute('readonly', '')
+      temporary.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0'
+      document.body.appendChild(temporary)
+      temporary.select()
+      copied = Boolean(document.execCommand('copy'))
+    } catch {
+      copied = false
+    } finally {
+      try { temporary?.remove() } catch { /* 复制已结束，清理失败不改结果 */ }
+      if (active && active !== document.body && typeof active.focus === 'function') {
+        try {
+          active.focus()
+          if (
+            Number.isInteger(selectionStart) &&
+            Number.isInteger(selectionEnd) &&
+            typeof active.setSelectionRange === 'function'
+          ) active.setSelectionRange(selectionStart, selectionEnd)
+        } catch { /* 某些控件不支持恢复选区 */ }
+      }
+    }
+  }
+
+  toast(copied ? '已复制整章正文' : '复制失败', copied ? '' : 'error')
+  return copied
+}
+
 function countChars(text) {
   return String(text || '').replace(/\s/g, '').length
 }
@@ -218,6 +274,11 @@ const state = {
   lib: null,
   libPick: '',
   libMode: 'keyword',
+  // 专家包（2026-12-19）：小说模式自己那一份 —— { active, items }（主进程 expert:list('novel')）。
+  // active 非空 = 现在用专家包（优先于 presets.active）；空串 = 没用专家包，走预设。
+  experts: { active: '', items: [] },
+  // 当前模型显示名（对话气泡底部标签用；主进程 agentState 给）
+  modelLabel: '',
 }
 
 const SAVE_DELAY = 900
@@ -388,6 +449,23 @@ function paintStat() {
   const chars = countChars(state.text)
   const paras = countParagraphs(state.text)
   n.textContent = `${chars.toLocaleString()} 字 · ${paras} 段`
+  paintSelectedStat()
+}
+
+function paintSelectedStat() {
+  const n = $('#ch-selected-stat')
+  const ta = $('#ch-text')
+  if (!n || !ta) return
+  const start = ta.selectionStart
+  const end = ta.selectionEnd
+  if (document.activeElement !== ta || end <= start) {
+    n.hidden = true
+    n.textContent = ''
+    return
+  }
+  const chars = countChars(ta.value.slice(start, end))
+  n.textContent = `已选中 ${chars.toLocaleString()} 字`
+  n.hidden = false
 }
 
 // ------------------------------------------------------------------ 存盘
@@ -645,6 +723,8 @@ async function loadBook(projectId) {
   capSide().refresh()
   // 子智能体按项目筛：换书后立刻重数，否则按钮上还挂着上一本的数字
   subAgentRef?.refresh?.()
+  // 换书时把专家成员面板关上（不然还停在上本书那位专家的界面）
+  expertTeamRef?.close?.()
 }
 
 /** 顶栏下拉：所有小说模式的作品。 */
@@ -1417,11 +1497,10 @@ function askBookName() {
 }
 
 /**
- * 「导入已有小说」的说明框。
+ * 「导入已有小说」的弹框。
  *
- * 真流程（选文件 → 识别章标题 → 按章切开 → 落盘 → 补章纲/角色/文风）还没接上，
- * 方案里排在 P3。这里不做死按钮：点下去要有一句人话，说清它将来做什么、
- * 现在该走哪条路。等 openImportWizard 写好，把这个函数整体换掉即可。
+ * 完整流程：选文件 → 识别章标题 → 按章切开 → 落盘 → 补章纲/角色/文风。
+ * 函数名沿用早期的 openImportHint（按钮绑定在这里），实现已经是真流程。
  */
 function openImportHint() {
   const box = $('#modal-import')
@@ -2683,7 +2762,7 @@ async function syncThreadsFromBlueprint() {
   try {
     const r = unwrap(await api.threadsSync(state.projectId))
     await loadThreads(true)
-    const n = r?.added?.length || 0
+    const n = Number(r?.added) || 0
     toast(n ? `从蓝图加了 ${n} 条` : '蓝图里没有新的伏笔')
   } catch (e) {
     toast(e.message, 'error')
@@ -3050,8 +3129,13 @@ function paintDetailPane() {
   for (const f of docSchemaCache?.detail || []) {
     const wrap = el('div', 'field')
     wrap.appendChild(el('label', 'field-label', f.label))
-    if (Array.isArray(f.seg) && f.seg.length) {
-      // 分段控件优先：给人两个选项比给他一个能打错的输入框好。
+    // 分段控件优先：给人两个选项比给他一个能打错的输入框好。
+    // 字段可能是 seg（显式分段）或 combo（novel-doc 的「常用项」标记，人称用它表示
+    // 只有两个互斥选项）；两种都画成分段按钮。
+    const segOpts = Array.isArray(f.seg) && f.seg.length
+      ? f.seg
+      : (f.combo && Array.isArray(f.opts) && f.opts.length ? f.opts : null)
+    if (segOpts) {
       // 存的是按钮上的中文（「第三人称」/「第一人称」），docDigest 直接拿去拼句子。
       const seg = el('div', 'nm-seg')
       const cur = String(d[f.key] || '')
@@ -3059,8 +3143,8 @@ function paintDetailPane() {
       // 不动原文（作者没点按钮之前，他写的东西一个字都不该被覆盖）。
       // 完全没填过时默认高亮第一项（中文长篇默认第三人称），但**不落盘** ——
       // 画一次界面就偷偷改用户数据，下次他会以为自己选过。
-      const guess = /第一/.test(cur) ? '第一人称' : '第三人称'
-      for (const opt of f.seg) {
+      const guess = /第一/.test(cur) ? segOpts.find((o) => /第一/.test(o)) || segOpts[0] : segOpts.find((o) => /第三/.test(o)) || segOpts[0]
+      for (const opt of segOpts) {
         const b = el('button', '')
         b.type = 'button'
         b.textContent = opt
@@ -3788,9 +3872,6 @@ function pushTrace(entry) {
   if (at >= 0) TRACE[at] = { ...TRACE[at], ...entry }
   else TRACE.push(entry)
   while (TRACE.length > TRACE_LIMIT) TRACE.shift()
-  // 过程条是常驻的，得跟着每次事件走 —— 只靠 repaintTrace 的话，
-  // 那些不重画对话流的步骤（比如连续两次思考）在条上就不动了。
-  paintTraceBar()
 }
 
 function settleTrace(reason) {
@@ -3809,12 +3890,12 @@ function archiveTrace() {
   TRACE_DONE.length = 0
   TRACE_DONE.push(...TRACE)
   TRACE.length = 0
-  paintTraceBar()
 }
 
 function traceLine(t) {
   const row = el('div', `atrace ${t.state || 'done'}${t.kind === 'skill' ? ' skill' : ''}`)
-  row.appendChild(el('i', 'atrace-dot'))
+  // 2026-12-19（用户）：「正在思考」左边那个转动的圈不要了 —— 思考行不画圆点，只留文字渐亮。
+  if (t.kind !== 'think') row.appendChild(el('i', 'atrace-dot'))
   row.appendChild(el('span', 'atrace-text', t.text))
   if (t.summary) row.appendChild(el('span', 'atrace-sum', t.summary))
   return row
@@ -3841,162 +3922,7 @@ function mountTrace(box, anchor) {
 function repaintTrace(box, anchor) {
   if (!box) return
   mountTrace(box, anchor ?? null)
-  paintTraceBar()
   if (!anchor) box.scrollTop = box.scrollHeight
-}
-
-/* ---------------------------------------------------------------- 常驻过程条
- *
- * 上面那盒 .atrace-box 挂在 #messages 里，renderMessages() 一句
- * box.innerHTML='' 就把它连根拔了 —— 一轮跑完、换一章、从别的页签切回来，
- * 刚看到的「正在思考 / 加载 skill：X」全没了。作者眼里就是「什么都没发生」。
- *
- * 所以再画一条，放在 #messages 与 .composer 之间（#nm-tracebar），
- * 谁重画都碰不到它。它只回答两个问题：现在在干什么、还活着吗。
- * 干完 4 秒自动收起，把地方还给对话 —— 常驻不等于一直占着。
- */
-const TRACE_BAR_IDLE_MS = 4000
-// 多久没有任何新事件就算「没动静」。模型是非流式调用，一轮两三分钟很正常，
-// 所以门槛给得宽；超过它还不吭声，多半是请求挂了 / 网断了 / 主进程没回。
-const TRACE_BAR_STALL_MS = 90000
-let traceBarStart = 0 // 这一轮开始干活的时刻，用来走秒
-let traceBarIdleAt = 0 // 收工的时刻，到点自动收起
-let traceBarTimer = 0
-let traceBarShown = '' // 上一次画出来的主标签，用来判断要不要重置秒数
-let traceBarLastAt = 0 // 最后一次收到事件（或开始干活）的时刻，用来判断有没有卡死
-
-function traceBarNode() {
-  return $('#nm-tracebar')
-}
-
-function traceBarTick() {
-  const bar = traceBarNode()
-  if (!bar) return
-  const n = bar.querySelector('.tracebar-time')
-  if (!n) return
-  if (!traceBarStart) {
-    n.hidden = true
-    return
-  }
-  const s = Math.max(0, Math.round((Date.now() - traceBarStart) / 1000))
-  n.hidden = false
-  n.textContent = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
-
-  // 静默太久：条还在转圈，但得说清楚「是我在等它，不是它没动」。
-  // 之前没有这段，流断在半路时条会一直转，比「什么都不显示」更吓人。
-  const stall = bar.querySelector('.tracebar-stall')
-  if (!stall) return
-  const quiet = traceBarLastAt ? Date.now() - traceBarLastAt : 0
-  if (bar.classList.contains('is-live') && !bar.classList.contains('is-warn')) {
-    if (quiet >= TRACE_BAR_STALL_MS) {
-      const q = Math.round(quiet / 1000)
-      // 「1 分钟」和「1 分 34 秒」差别很大：前者像刚等一会儿，后者才是真卡住了
-      const how = q < 60 ? `${q} 秒` : `${Math.floor(q / 60)} 分 ${String(q % 60).padStart(2, '0')} 秒`
-      stall.hidden = false
-      stall.textContent = `已经 ${how}没有新动静了，还在等模型回话`
-    } else {
-      stall.hidden = true
-      stall.textContent = ''
-    }
-  } else {
-    stall.hidden = true
-    stall.textContent = ''
-  }
-}
-
-function traceBarStopTimer() {
-  if (traceBarTimer) {
-    clearInterval(traceBarTimer)
-    traceBarTimer = 0
-  }
-}
-
-function paintTraceBar() {
-  const bar = traceBarNode()
-  if (!bar) return
-  const main = bar.querySelector('.tracebar-main')
-  const time = bar.querySelector('.tracebar-time')
-  const sum = bar.querySelector('.tracebar-sum')
-  if (!main) return
-
-  const doing = TRACE.filter((t) => t.state === 'doing')
-  const cur = doing.length ? doing[doing.length - 1] : null
-  const waiting = TRACE.some((t) => t.state === 'wait')
-  const busy = Boolean(state.agentBusy) || Boolean(cur) || waiting
-
-  let text = ''
-  let tone = '' // '' | 'live' | 'skill' | 'warn' | 'bad' | 'idle'
-  if (cur) {
-    text = String(cur.text || '正在干活')
-    tone = cur.kind === 'skill' ? 'skill' : 'live'
-  } else if (waiting) {
-    text = '等你点头：它停在这儿了'
-    tone = 'warn'
-  } else if (state.agentBusy) {
-    // 刚发出去、事件还没到的那一两秒：不能空着，否则点完发送像没反应
-    const last = TRACE[TRACE.length - 1]
-    text = last ? String(last.text || '正在干活') : '正在读你的话…'
-    tone = 'live'
-  } else {
-    text = '待命'
-    tone = 'idle'
-  }
-
-  // 换了一件事做 → 秒数重算，不然「加载 skill」会接着「思考」的时间往下走
-  if (text !== traceBarShown) {
-    traceBarShown = text
-    traceBarStart = busy ? Date.now() : 0
-    // 换了标签就是有新动静，卡死计时从头算
-    if (busy) traceBarLastAt = Date.now()
-  }
-  if (busy && !traceBarStart) traceBarStart = Date.now()
-  if (busy && !traceBarLastAt) traceBarLastAt = Date.now()
-  if (!busy) traceBarLastAt = 0
-
-  main.textContent = text
-  bar.className = `tracebar${tone ? ` is-${tone}` : ''}${busy ? ' is-live' : ''}`
-  if (tone === 'idle') bar.classList.add('is-idle')
-
-  // 摘要：最近一条带 summary 的步骤。跟主标签一字不差就不挂（skill 名重复的老毛病）
-  let s = ''
-  for (let i = TRACE.length - 1; i >= 0; i--) {
-    if (TRACE[i].summary) {
-      s = String(TRACE[i].summary)
-      break
-    }
-  }
-  if (s && s !== text && !text.includes(s)) {
-    sum.hidden = false
-    sum.textContent = s
-    bar.classList.add('has-sum')
-  } else {
-    sum.hidden = true
-    sum.textContent = ''
-    bar.classList.remove('has-sum')
-  }
-
-  if (busy) {
-    traceBarIdleAt = 0
-    bar.hidden = false
-    if (!traceBarTimer) traceBarTimer = setInterval(traceBarTick, 500)
-    traceBarTick()
-  } else {
-    traceBarStart = 0
-    if (time) time.hidden = true
-    traceBarStopTimer()
-    // 干完了先留 4 秒让最后一步能被看见，再收起
-    if (!traceBarIdleAt) traceBarIdleAt = Date.now()
-    if (Date.now() - traceBarIdleAt >= TRACE_BAR_IDLE_MS) bar.hidden = true
-    else {
-      bar.hidden = false
-      setTimeout(() => {
-        if (!state.agentBusy && !TRACE.some((t) => t.state === 'doing')) {
-          const b = traceBarNode()
-          if (b && traceBarIdleAt) b.hidden = true
-        }
-      }, TRACE_BAR_IDLE_MS + 50)
-    }
-  }
 }
 
 function traceSummary(text) {
@@ -4130,7 +4056,7 @@ function optionsUsed(messages, index) {
   return false
 }
 
-function appendMessage(role, text, thought, options, used = false) {
+function appendMessage(role, text, thought, options, used = false, images = [], meta = {}) {
   const box = $('#nm-messages')
   if (!box) return null
   box.querySelector('.welcome')?.remove()
@@ -4146,6 +4072,8 @@ function appendMessage(role, text, thought, options, used = false) {
     }
   }
   b.appendChild(t)
+  const imageStrip = renderAgentImages(images, api.mediaUrl)
+  if (imageStrip) b.appendChild(imageStrip)
   const shownThought = role === 'user' ? String(thought || '') : sanitizeAssistantText(thought)
   if (shownThought) {
     const th = el('div', 'bubble-thought')
@@ -4159,9 +4087,92 @@ function appendMessage(role, text, thought, options, used = false) {
   if (role !== 'user' && opts.length) {
     b.appendChild(optionsRow(opts, (o) => pickOption(o, b), used))
   }
+  // 气泡操作条（2026-12-19，仿 WorkBuddy）：用户——时间/复制/回退/编辑；
+  // 助手——复制/赞/踩/朗读/转发/重新生成/更多 + 模型标签 + 时间。
+  // meta.ref 是这条消息在 history 里的稳定标号（m00012）；没有它（乐观气泡）就只能复制。
+  const at = Number(meta.at) || Date.now()
+  if (role === 'user') {
+    attachUserActions(b, {
+      text: shown,
+      at,
+      toast,
+      onRewind: meta.ref ? () => rewindToMessage(meta.ref, false) : null,
+      onEdit: meta.ref ? () => rewindToMessage(meta.ref, true) : null,
+    })
+  } else {
+    attachAssistantActions(b, {
+      text: shown,
+      at,
+      modelLabel: state.modelLabel || '',
+      fbKey: `${state.projectId || ''}:${meta.ref || at}`,
+      toast,
+      onRegenerate: meta.prevUserRef ? () => regenerateFromUser(meta.prevUserRef) : null,
+      onDelete: meta.ref ? () => deleteFromMessage(meta.ref) : null,
+    })
+  }
   box.appendChild(b)
   box.scrollTop = box.scrollHeight
   return b
+}
+
+/** 截断对话到 ref 之前（回退 / 编辑重发 / 重新生成 / 删回复共用）。只动对话，不碰正文。 */
+async function truncateHistoryAt(ref) {
+  if (!state.projectId || !ref) return false
+  try {
+    unwrap(await api.agentTruncate(state.projectId, ref))
+  } catch (e) {
+    toast(e?.message || '回退失败', 'error')
+    return false
+  }
+  TRACE.length = 0
+  TRACE_DONE.length = 0
+  pendingUserEcho = ''
+  try {
+    const st = unwrap(await api.agentState(state.projectId))
+    if (Array.isArray(st?.history) && state.project) {
+      state.project.agent = { ...(state.project.agent || {}), history: st.history, pending: st.pending ?? null }
+    }
+  } catch {
+    const hist = state.project?.agent?.history || []
+    const i = hist.findIndex((m) => m?.ref === ref)
+    if (i >= 0 && state.project?.agent) {
+      state.project.agent = { ...state.project.agent, history: hist.slice(0, i), pending: null }
+    }
+  }
+  renderMessages()
+  return true
+}
+
+function historyTextByRef(ref) {
+  const hist = state.project?.agent?.history || []
+  const m = hist.find((x) => x?.ref === ref)
+  return m ? String(m.text || '') : ''
+}
+
+async function rewindToMessage(ref, edit = false) {
+  if (state.agentBusy) { toast('它还在跑，等这一步停了再回退', 'warn'); return }
+  const text = historyTextByRef(ref)
+  if (!(await truncateHistoryAt(ref))) return
+  if (edit) {
+    const box = $('#input')
+    if (box) { box.value = text; try { box.focus() } catch { /* 输入框可能已重画 */ } }
+    toast('已回退到这条，改完再发')
+  } else {
+    toast('已回退到这条之前')
+  }
+}
+
+async function deleteFromMessage(ref) {
+  if (state.agentBusy) { toast('它还在跑，等这一步停了再删', 'warn'); return }
+  if (await truncateHistoryAt(ref)) toast('已删除这条回复及之后')
+}
+
+async function regenerateFromUser(userRef) {
+  if (state.agentBusy) { toast('它还在跑，等这一步停了再试', 'warn'); return }
+  const text = historyTextByRef(userRef).trim()
+  if (!text) { toast('找不到这一轮的用户消息了', 'error'); return }
+  if (!(await truncateHistoryAt(userRef))) return
+  await sendNow(text, false)
 }
 
 /**
@@ -4576,6 +4587,7 @@ function renderMessages() {
     box.appendChild(older)
   }
   const seq = []
+  let lastUserRef = ''
   for (let hi = 0; hi < hist.length; hi++) {
     const m = hist[hi]
     // 压缩摘要 + 紧随其后的原文（wireSkip）：合成一张可展开的卡（用户 m39552）
@@ -4594,9 +4606,12 @@ function renderMessages() {
     }
     const isTool = m.role === 'tool'
     const last = seq[seq.length - 1]
-    if (isTool && last && last.group && last.items.length < 40) last.items.push(m)
+    if (isTool && last && last.group) last.items.push(m)
     else if (isTool) seq.push({ group: true, items: [m] })
-    else seq.push(m)
+    else {
+      if (m.role === 'user') lastUserRef = m.ref || ''
+      seq.push(m.role === 'assistant' ? { ...m, _prevUserRef: lastUserRef } : m)
+    }
   }
   for (let i = 0; i < seq.length; i++) {
     const it = seq[i]
@@ -4604,15 +4619,17 @@ function renderMessages() {
     else if (it.role === 'compact') box.appendChild(compactCard(it))
     else if (it.group && it.items.length >= 2) box.appendChild(groupCard(it))
     else if (it.group) box.appendChild(stepCard(it.items[0]))
-    else if (it.role === 'user') appendMessage('user', it.text || '')
+    else if (it.role === 'user') appendMessage('user', it.text || '', '', null, false, it.images || [], { at: it.at, ref: it.ref || '' })
     else
       // 后面已经有人说过话 → 这条回复的选项早就选过了，画成禁用态
-      appendMessage('assistant', it.text || '', it.thought, it.options, optionsUsed(seq, i))
+      appendMessage('assistant', it.text || '', it.thought, it.options, optionsUsed(seq, i), [], {
+        at: it.at, ref: it.ref || '', prevUserRef: it._prevUserRef || '',
+      })
   }
   // 刚发出去、还没写进 history 的那句话：主进程推 tool-done 时 refreshAfterRun
   // 会按 history 重画，乐观气泡会被擦掉。这里补一次，让它在这一轮跑完前一直看得见。
   if (pendingUserEcho && !hist.some((m) => m?.role === 'user' && String(m.text || '').trim() === pendingUserEcho)) {
-    appendMessage('user', pendingUserEcho)
+    appendMessage('user', pendingUserEcho, '', null, false, pendingUserImages)
   }
   // 历史里如果有 pending（上一轮停下等人点头，人关了软件又打开），
   // 必须把它画成可点的卡，否则这轮永远停在「等你点头」而没有任何按钮。
@@ -4693,7 +4710,7 @@ function renderQueue() {
       }, 0)
       continue
     }
-    row.appendChild(el('span', null, q.text))
+    row.appendChild(el('span', null, `${q.text}${q.images?.length ? ` · 📷 ${q.images.length} 张` : ''}`))
     const acts = el('div', 'queue-acts')
     const now = el('button', 'queue-act', '立即发送')
     now.title = '打断当前这一轮，马上发这条'
@@ -4713,6 +4730,7 @@ function renderQueue() {
       e.stopPropagation()
       const at = QUEUE.indexOf(q)
       if (at >= 0) QUEUE.splice(at, 1)
+      releaseAgentImages(q.images)
       renderQueue()
     }
     acts.append(now, edit, del)
@@ -4729,15 +4747,16 @@ function renderQueue() {
  * 还没进 history（刚 abort、刚发出），乐观气泡就被擦掉了。发之前补一次，
  * 已经在了就不重复铺。
  */
-function userEchoExists(text) {
+function userEchoExists(text, images = []) {
   const box = $('#nm-messages')
   if (!box) return false
   const last = [...box.querySelectorAll('.bubble.user')].pop()
-  return Boolean(last && last.textContent.trim() === String(text || '').trim())
+  const count = Array.isArray(images) ? images.length : 0
+  return Boolean(last && last.textContent.trim() === String(text || '').trim() && last.querySelectorAll('.bubble-images img').length >= count)
 }
 
-function ensureUserEcho(text) {
-  if (!userEchoExists(text)) appendMessage('user', text)
+function ensureUserEcho(text, images = []) {
+  if (!userEchoExists(text, images)) appendMessage('user', text, '', null, false, images)
 }
 
 function queueEditSave(q) {
@@ -4783,12 +4802,12 @@ async function queueSendNow(q) {
   delete q.draft
   q.sending = true
   // 先把话铺进对话：不要等主进程、更不要等一轮跑完。
-  appendMessage('user', q.text)
+  appendMessage('user', q.text, '', null, false, q.images || [])
   renderQueue()
   let busy = state.agentBusy
   if (!busy) {
     try {
-      busy = agentBusyOf(await api.agentBusy())
+      busy = agentBusyOf(await api.agentBusy(state.projectId))
     } catch { /* 问不到就按本地状态 */ }
   }
   if (busy) {
@@ -4802,11 +4821,13 @@ async function queueSendNow(q) {
     for (let i = 0; i < 50; i += 1) {
       let b = false
       try {
-        b = agentBusyOf(await api.agentBusy())
+        b = agentBusyOf(await api.agentBusy(state.projectId))
       } catch { /* 问不到就继续等本地 pump */ }
       if (!b) break
       await new Promise((r) => setTimeout(r, 100))
     }
+    stopBusyPoll()
+    busyRestoredPid = ''
     state.agentBusy = false
     setStatus('待命', false)
     renderQueue()
@@ -4814,8 +4835,9 @@ async function queueSendNow(q) {
   }
   // abort / 重画可能把刚才那条乐观气泡擦掉；发之前补一次，别让「已经发出去了」
   // 在界面上看起来像没发。
-  ensureUserEcho(q.text)
-  const ok = await sendNow(q.text, false)
+  ensureUserEcho(q.text, q.images || [])
+  const ok = await sendNow(q.text, false, q.images || [])
+  if (ok) releaseAgentImages(q.images)
   if (!ok) {
     q.sending = false
     QUEUE.unshift(q)
@@ -4828,13 +4850,15 @@ const QUEUE = []
 let queuePumping = false
 // 刚发出去、还没进 history 的用户原话。refreshAfterRun 重画时用它把乐观气泡补回来。
 let pendingUserEcho = ''
+let pendingUserImages = []
 
-async function sendNow(text, echo = true) {
+async function sendNow(text, echo = true, images = []) {
   // 这句话还没进 history 之前，refreshAfterRun 重画时要靠它把气泡补回来。
   pendingUserEcho = String(text || '').trim()
+  pendingUserImages = images
   // 队列里发出来的话也要有用户气泡；直接 submit 的那条已经在外面画过了，
   // 传 echo=false 避免出现两条一模一样的消息。
-  if (echo) appendMessage('user', text)
+  if (echo) appendMessage('user', text, '', null, false, images)
   // 新一句话就是新的一步活：上一段已经做完的清单先收走，
   // 别让旧任务的 ☑ 一直挂在侧栏上（用户 2026-12-10 的现场）。
   if (state.projectId) {
@@ -4848,7 +4872,7 @@ async function sendNow(text, echo = true) {
   renderQueue()
   try {
     const send = agentSendOverride || api.agentSend
-    const r = await send(state.projectId, text)
+    const r = await send(state.projectId, text, agentImagePayload(images))
     if (r && r.ok === false) throw new Error(r.error || '发送失败')
     return true
   } catch (e) {
@@ -4878,6 +4902,7 @@ async function sendNow(text, echo = true) {
       await refreshAfterRun()
     } finally {
       pendingUserEcho = ''
+      pendingUserImages = []
     }
     /*
      * 这一轮跑完，队列里可能还压着话 —— 必须在这里推一把。
@@ -4953,7 +4978,8 @@ async function queuePump() {
       if (!item) break
       item.sending = true
       renderQueue()
-      const ok = await sendNow(item.text)
+      const ok = await sendNow(item.text, true, item.images || [])
+      if (ok) releaseAgentImages(item.images)
       if (!ok) {
         // 发失败就放回原位，别悄悄吞掉用户的话
         item.sending = false
@@ -4969,26 +4995,33 @@ async function queuePump() {
   }
 }
 
-function queuePush(text) {
+function queuePush(text, images = []) {
   const t = String(text || '').trim()
-  if (!t) return
-  QUEUE.push({ text: t })
+  if (!t && !images.length) return
+  QUEUE.push({ text: t, images })
   renderQueue()
 }
 
 /** 发一条：忙就排队，不忙就直接发。 */
 async function submit() {
   const input = $('#input')
-  const text = String(input.value || '').trim()
-  if (!text) return
-  if (!state.projectId) return toast('先选一本书', 'error')
+  const images = agentImageComposer?.take() || []
+  const typed = String(input.value || '').trim()
+  if (!typed && !images.length) return
+  if (!state.projectId) {
+    agentImageComposer?.restore(images)
+    return toast('先选一本书', 'error')
+  }
+  const text = typed || '请查看我附上的图片，并根据图片内容回应。'
   input.value = ''
   if (state.agentBusy) {
-    queuePush(text)
+    queuePush(text, images)
     return
   }
-  appendMessage('user', text)
-  await sendNow(text, false)
+  appendMessage('user', text, '', null, false, images)
+  const ok = await sendNow(text, false, images)
+  if (ok) releaseAgentImages(images)
+  else agentImageComposer?.restore(images)
   await queuePump()
 }
 
@@ -5039,6 +5072,13 @@ async function loadPresets() {
   } catch {
     state.presets = state.presets || { active: '', items: [] }
   }
+  // 专家包（小说模式专属；短剧装的那些不会出现在这里，2026-12-19）
+  try {
+    const ex = unwrap(await api.expertList('novel'))
+    state.experts = ex || { active: '', items: [] }
+  } catch {
+    state.experts = state.experts || { active: '', items: [] }
+  }
   paintWho()
   return state.presets
 }
@@ -5046,18 +5086,40 @@ async function loadPresets() {
 /** 把「现在是谁」写进按钮，并重画菜单。 */
 function paintWho() {
   const items = state.presets?.items || []
+  const expertItems = state.experts?.items || []
+  const exCur = expertItems.find((x) => x.id === state.experts?.active)
   const cur = items.find((p) => p.id === state.presets?.active)
   const nameEl = $('#who-current-name')
-  if (nameEl) nameEl.textContent = cur?.name || '小说家'
+  // 专家包选中时显示专家名；不选专家才是预设名。
+  if (nameEl) nameEl.textContent = exCur?.name || cur?.name || '小说家'
+  const presetActiveId = exCur ? '' : state.presets?.active
 
   const menu = $('#who-menu')
   if (!menu) return
   menu.replaceChildren()
+  if (expertItems.length) {
+    menu.appendChild(el('div', 'who-menu-empty', '专家包（小说）· 选哪个用哪个'))
+    for (const x of expertItems) {
+      const on = x.id === state.experts?.active
+      const b = el('button', `who-item who-expert${on ? ' active' : ''}`)
+      b.type = 'button'
+      b.setAttribute('role', 'option')
+      b.setAttribute('aria-selected', on ? 'true' : 'false')
+      b.appendChild(el('span', 'who-item-name', `${x.name} · ${x.expertType === 'team' ? `专家团 ${x.memberCount} 人` : '专家'}`))
+      const desc = x.profession || x.description || ''
+      if (desc) b.appendChild(el('span', 'who-item-desc', desc))
+      b.onclick = () => {
+        closeWhoMenu()
+        pickExpert(x.id)
+      }
+      menu.appendChild(b)
+    }
+  }
   if (!items.length) {
     menu.appendChild(el('div', 'who-menu-empty', '还没读到写作人格'))
   } else {
     for (const p of items) {
-      const on = p.id === state.presets?.active
+      const on = p.id === presetActiveId
       const b = el('button', `who-item${on ? ' active' : ''}`)
       b.type = 'button'
       b.setAttribute('role', 'option')
@@ -5121,16 +5183,143 @@ async function pickPreset(id) {
     toast(`换不了这个人：${e.message}`, 'error')
     return
   }
-  state.presets = { ...(state.presets || {}), active: id }
-  paintWho()
+  // 选了预设 = 不再用专家包（「选哪个用哪个，不选就是不用」；2026-12-19）。
+  if (state.experts?.active) {
+    try { await api.expertSetActive('novel', '') } catch { /* 清不掉也不挡换预设 */ }
+  }
+  await loadPresets()
   const p = (state.presets.items || []).find((x) => x.id === id)
   toast(`换成「${p?.name || id}」了`)
 }
 
+/** 选一个专家包（小说模式）：主进程记下 active，右栏「谁在干活」与菜单跟着重画。 */
+async function pickExpert(id) {
+  try {
+    unwrap(await api.expertSetActive('novel', id))
+  } catch (e) {
+    toast(`切不了专家包：${e.message}`, 'error')
+    return
+  }
+  await loadPresets()
+  const ex = (state.experts?.items || []).find((x) => x.id === id)
+  toast(`已切换到专家包「${ex?.name || id}」，下一轮对话生效`)
+}
+
+// ------------------------------------------------------------------ 切回页面恢复运行状态
+//
+// 小说模式 ↔ 短剧模式是同一窗口整页换页（location.replace），页面一换渲染层的
+// 状态全没了，可主进程里的 agentRuns 还在跑。回来时不问一句主进程，界面就显示
+// 「待命」、暂停按钮不亮，再点发送还会被主进程以「Agent 正在做上一步」拒掉。
+//
+// 所以进书（loadAgentState）时按项目查一次 flow:agentBusy(id)：
+//   · 在跑 → 恢复成「正在工作…」，对话框里挂一条可见提示，后续事件照常收尾；
+//   · 换页期间的事件可能已经丢了 → 再加一个 2.5 秒的轻量轮询，主进程说空闲了
+//     就归位并 refreshAfterRun() 把最新历史拉回来。
+const BUSY_POLL_MS = 2500
+const RESUMED_BUSY_KEY = 'resumed-busy'
+let busyPollTimer = 0
+let busyPollPid = ''
+let busyPollFails = 0
+// 当前这份忙碌是「切回来恢复出来的」——只有它需要在 idle/轮询归位时补一次拉历史。
+let busyRestoredPid = ''
+
+function stopBusyPoll() {
+  if (busyPollTimer) clearTimeout(busyPollTimer)
+  busyPollTimer = 0
+  busyPollPid = ''
+  busyPollFails = 0
+}
+
+/** 恢复提示只是「切回来那一瞬间」的占位，真事件一到就摘掉，别一直挂在过程条里。 */
+function dropResumedTrace() {
+  for (let i = TRACE.length - 1; i >= 0; i--) {
+    if (TRACE[i].key === RESUMED_BUSY_KEY) TRACE.splice(i, 1)
+  }
+}
+
+function startBusyPoll(pid) {
+  stopBusyPoll()
+  if (!pid) return
+  busyPollPid = pid
+  const tick = async () => {
+    busyPollTimer = 0
+    if (busyPollPid !== pid || state.projectId !== pid) return
+    let busy = true
+    try {
+      busy = agentBusyOf(await api.agentBusy(pid))
+      busyPollFails = 0
+    } catch {
+      // 问不到先当还忙；连着失败几次就别再问了，免得后台一直空转
+      busyPollFails += 1
+      if (busyPollFails >= 4) return stopBusyPoll()
+    }
+    if (busyPollPid !== pid || state.projectId !== pid) return
+    if (busy) {
+      busyPollTimer = setTimeout(tick, BUSY_POLL_MS)
+      return
+    }
+    stopBusyPoll()
+    if (state.projectId === pid) busyRestoredPid = ''
+    if (!state.agentBusy) return
+    state.agentBusy = false
+    dropResumedTrace()
+    settleTrace()
+    setStatus('待命', false)
+    renderQueue()
+    const box = $('#nm-messages')
+    if (box) repaintTrace(box, lastReply(box))
+    try { await refreshAfterRun() } catch { /* 拉不到就算了 */ }
+    void queuePump()
+  }
+  busyPollTimer = setTimeout(tick, BUSY_POLL_MS)
+}
+
+/**
+ * 回到小说模式 / 换书后问一句主进程：这本书的 Agent 现在还在跑吗？
+ * 在跑就把状态条、暂停按钮、过程提示都恢复成「正在工作…」。
+ */
+async function restoreAgentBusy() {
+  stopBusyPoll()
+  const pid = state.projectId
+  if (!pid || typeof api.agentBusy !== 'function') return false
+  let busy = false
+  try {
+    busy = agentBusyOf(await api.agentBusy(pid))
+  } catch {
+    return false
+  }
+  // 等回话这一会儿又换书 / 切页了：这个结果不属于眼前这本书
+  if (state.projectId !== pid) return false
+  if (!busy) return false
+  state.agentBusy = true
+  busyRestoredPid = pid
+  setStatus('正在工作…', true)
+  renderQueue()
+  const box = $('#nm-messages')
+  if (box) {
+    dropResumedTrace()
+    pushTrace({
+      key: RESUMED_BUSY_KEY,
+      state: 'doing',
+      kind: 'think',
+      text: '正在工作…（切回页面，它还在跑）',
+    })
+    repaintTrace(box)
+  }
+  startBusyPoll(pid)
+  return true
+}
+
 async function loadAgentState() {
+  // 换书 / 重进页面：上一本书的轮询、忙碌标记先清干净，下面按新项目重新问
+  stopBusyPoll()
+  state.agentBusy = false
+  busyRestoredPid = ''
+  renderQueue()
   if (!state.projectId) return
   try {
     const st = unwrap(await api.agentState(state.projectId))
+    state.modelLabel = st?.modelLabel || state.modelLabel || ''
     agentMode = st?.mode || 'step'
     syncAgentMode()
     draftTarget = st?.draftTarget === 'candidate' ? 'candidate' : 'commit'
@@ -5149,6 +5338,8 @@ async function loadAgentState() {
       }
     }
     setStatus(st?.pending ? '等你点头' : '待命', false)
+    // 主进程可能还在跑上一步（从短剧页切回来 / 整页重载后重新进书）
+    await restoreAgentBusy()
   } catch {
     /* 拉不到就按默认 */
   }
@@ -5158,16 +5349,41 @@ function bindAgentEvents() {
   if (!api.onAgentEvent) return
   api.onAgentEvent(async (e) => {
     if (e.who === 'editor') return // 剪辑师属于短剧模式，这里不看
+    // 事件带 projectId：不是这本书的（比如短剧 Agent）就别画进这本的对话
+    if (e.projectId && state.projectId && String(e.projectId) !== String(state.projectId)) return
     const box = $('#nm-messages')
     if (!box) return
     box.querySelector('.welcome')?.remove()
 
+    // 专家团成员车道的进度（stage==='member'）只当进度看：就算事件形状再怪，也绝不能被
+    // 下面的 reply / aborted / idle 分支接走 —— 那会把 agentBusy 清成 false（那一轮其实
+    // 还在跑），之后的输入不走排队、直接发主进程被「正在做上一步」挡回来（2026-12-20 报障）。
+    if (e.stage === 'member') {
+      const msg = String(e.text || e.message || '').trim()
+      if (msg) {
+        setStatus(msg, true)
+        traceSummary(msg)
+        repaintTrace(box)
+      }
+      return
+    }
+
+    // 另一块屏（手机 / 另一个窗口）发了消息：重画一遍历史，不然只看到「正在思考」看不到人说的话。
+    // 自己发的也不怕重复：renderMessages 按 history 重画，pendingUserEcho 会跳过同一句。
+    if (e.type === 'user-message') {
+      await refreshAfterRun()
+      return
+    }
+
     if (e.type === 'thinking') {
+      dropResumedTrace()
       // 不限步数时主进程发 Infinity —— 只报当前步，别拼出「第 3/Infinity 步」。
       const cap = Number(e.maxSteps)
-      const label = Number.isFinite(cap) && cap > 0
-        ? `正在思考（第 ${e.step}/${cap} 步）`
-        : `正在思考（第 ${e.step} 步）`
+      const label = e.routeRetry
+        ? String(e.text || '正在切换路由组候选')
+        : Number.isFinite(cap) && cap > 0
+          ? `正在思考（第 ${e.step}/${cap} 步）`
+          : `正在思考（第 ${e.step} 步）`
       setStatus(label, true)
       pushTrace({ key: 'think-live', state: 'doing', kind: 'think', text: label })
       repaintTrace(box)
@@ -5175,6 +5391,7 @@ function bindAgentEvents() {
     }
 
     if (e.type === 'tool-pick') {
+      dropResumedTrace()
       setStatus(`正在：${stepTitle(e)}`, true)
       settleTrace()
       pushTrace({
@@ -5251,6 +5468,7 @@ function bindAgentEvents() {
     }
 
     if (e.type === 'need-confirm') {
+      dropResumedTrace()
       setStatus('等你点头', false)
       settleTrace()
       pushTrace({ key: 'wait', state: 'wait', kind: 'wait', text: '等你点头：它停在这儿了' })
@@ -5263,15 +5481,23 @@ function bindAgentEvents() {
     }
 
     if (e.type === 'reply') {
+      // 一轮真的说完了：忙碌状态就地归位，别等 idle / sendNow finally 那一步
+      // （切回页面恢复出来的那一轮没有 sendNow 在本页等返回值）。
+      stopBusyPoll()
+      busyRestoredPid = ''
+      dropResumedTrace()
       archiveTrace()
       appendMessage('assistant', e.text || '', e.thought, e.options)
       repaintTrace(box, lastReply(box))
       setStatus('待命', false)
+      state.agentBusy = false
+      renderQueue()
       await refreshAfterRun()
       return
     }
 
     if (e.type === 'error') {
+      dropResumedTrace()
       settleTrace()
       archiveTrace()
       toast(e.message || '出错了', 'error')
@@ -5283,6 +5509,9 @@ function bindAgentEvents() {
     if (e.type === 'aborted') {
       // 人自己按的暂停。标签定格成灰、写一句停在哪，不用红字吓人；
       // 已经写好的正文一个字都没动，所以这里也不重画正文。
+      stopBusyPoll()
+      busyRestoredPid = ''
+      dropResumedTrace()
       settleTrace('已暂停')
       archiveTrace()
       pushTrace({ key: 'stop', state: 'bad', kind: 'tool', text: '已暂停 · 停在这一步，写好的都留着' })
@@ -5300,10 +5529,22 @@ function bindAgentEvents() {
     if (e.type === 'idle') {
       // 主进程那一轮已经退出（runOnce 的 finally 推的）。它比 IPC 返回值早，
       // 用它把界面先放开，别让人对着「正在停…」干等。
+      stopBusyPoll()
+      const wasRestored = Boolean(busyRestoredPid) && busyRestoredPid === state.projectId
+      busyRestoredPid = ''
+      dropResumedTrace()
       if (state.agentBusy) {
         state.agentBusy = false
+        settleTrace()
         setStatus('待命', false)
         renderQueue()
+        const box = $('#nm-messages')
+        if (box) repaintTrace(box, lastReply(box))
+        // 恢复出来的那一轮：中途事件可能在换页时丢了，结局得自己拉回来
+        if (wasRestored) {
+          try { await refreshAfterRun() } catch { /* 拉不到就保持现状 */ }
+          void queuePump()
+        }
       }
       return
     }
@@ -5331,7 +5572,17 @@ function toggleTheme() {
 // 但对话区也要够宽 —— 一张三列表格在 356px 里必然横向滚，怎么调字号都救不回来。
 // 谁更急需空间，只有正在用的人知道，所以把这条边界交给用户，并且记住。
 const AGENT_W_MIN = 320
-const AGENT_W_MAX = 760
+/**
+ * 右栏的绝对上限。
+ *
+ * 原来是 760（2026-12-19 用户反馈：拉到 760 就再也往左拉不动了）。
+ * 760 是按「默认 420 的一倍不到」拍的；后来右栏里叠了清单 / 用量 /
+ * 专家团队一整列能力卡（cap-side），还有长表格和过程日志，760 不够用。
+ * 放到 1200，配合 agentWidthMax() 给中间正文留 MAIN_MIN，不会把正文挤没。
+ */
+const AGENT_W_MAX = 1200
+// 中间（正文 / 章节栏）至少要留出来的宽度 —— 再往左拖也是把正文挤成一条缝
+const MAIN_MIN = 260
 const AGENT_W_KEY = 'manju.novelAgentWidth'
 
 // 左侧导航栏的宽度。导航里最长的一行是「本书详情」四个字，
@@ -5407,8 +5658,20 @@ async function saveUiLayout() {
   }
 }
 
+/**
+ * 右栏当前最多能拉到多宽：不超过 AGENT_W_MAX，同时保证中间还剩 MAIN_MIN。
+ * 窗口宽度拿不到（测试/首帧）时退回绝对上限。
+ */
+function agentWidthMax() {
+  const win = Number(window.innerWidth) || 0
+  if (!(win > 0)) return AGENT_W_MAX
+  // 12 = 两根 6px 拖拽条（#nm-nav-resizer / #nm-agent-resizer）
+  const room = win - navWidth() - 12 - MAIN_MIN
+  return Math.max(AGENT_W_MIN, Math.min(AGENT_W_MAX, room))
+}
+
 function applyAgentWidth(px) {
-  const w = Math.max(AGENT_W_MIN, Math.min(AGENT_W_MAX, Math.round(px)))
+  const w = Math.max(AGENT_W_MIN, Math.min(agentWidthMax(), Math.round(px)))
   // 收起态下不写变量：写进去虽然被列模板盖住了，但展开那一刻会先闪一下旧值。
   // 收起时想改宽度本来也不可能（拖拽条已经 display:none）。
   if (!agentCollapsed) document.documentElement.style.setProperty('--nm-agent-width', `${w}px`)
@@ -5478,7 +5741,7 @@ function bindAgentResizer() {
   window.addEventListener('pointermove', onMove)
   window.addEventListener('pointerup', onUp)
   window.addEventListener('pointercancel', onUp)
-  // 双击复位：拖歪了（比如拖到 760 又嫌太宽）不用去翻设置
+  // 双击复位：拖歪了（比如拖到 1200 又嫌太宽）不用去翻设置
   bar.addEventListener('dblclick', () => {
     applyAgentWidth(420)
     try {
@@ -5486,6 +5749,11 @@ function bindAgentResizer() {
     } catch {
       /* 同上 */
     }
+  })
+  // 窗口变窄时按当前能给的宽度重新夹一下（否则存着的 1200 会把正文挤成 0），
+  // 窗口再放大又从用户存的那份恢复，不会因为缩了一次窗口就丢偏好。
+  window.addEventListener('resize', () => {
+    if (!dragging) applyAgentWidth(agentWidth())
   })
 
   // 收起 / 展开。展开把手挂在 #nm-main 上，收起后才出现（见 applyAgentFold）。
@@ -5655,6 +5923,17 @@ function bindNavResizer() {
 function bind() {
   bindAgentResizer()
   bindSplitResizers()
+  const tomatoWriterButton = $('#btn-tomato-writer')
+  if (tomatoWriterButton) tomatoWriterButton.onclick = async () => {
+    tomatoWriterButton.disabled = true
+    try {
+      unwrap(await api.tomatoWriterOpen())
+    } catch (error) {
+      toast(`番茄作家专区打开失败：${error.message || error}`, 'error')
+    } finally {
+      tomatoWriterButton.disabled = false
+    }
+  }
   $('#btn-home').onclick = async () => {
     await flushAll()
     location.replace('home.html')
@@ -5723,6 +6002,9 @@ function bind() {
     }
   }
 
+  const copyChapterButton = $('#btn-ch-copy')
+  if (copyChapterButton) copyChapterButton.onclick = () => copyChapterText()
+
   // 正文右上角「保存」（用户 m35495）：平时 900ms 自动存一次，这个按钮是「我就要现在存」。
 $('#btn-ch-save').onclick = async () => {
   const btn = $('#btn-ch-save')
@@ -5734,6 +6016,58 @@ $('#btn-ch-save').onclick = async () => {
   } catch (e) {
     paintSaveState('bad', '保存失败')
     toast(e.message, 'error')
+  } finally {
+    btn.disabled = false
+  }
+}
+
+// 正文右上角「恢复上一版」：C20 的界面入口。正文被覆盖前 core 会留一份
+// 正文.md.bak，这里读出来、确认后再写回；写回时当前正文又轮转成新的 .bak，
+// 所以恢复本身也能再撤回来（不会把最后一版弄丢）。
+$('#btn-ch-restore-backup').onclick = async () => {
+  if (!state.projectId || !state.chapterId) return toast('先选一章', 'error')
+  const btn = $('#btn-ch-restore-backup')
+  const projectId = state.projectId
+  const chapterId = state.chapterId
+  const ch = state.chapters.find((c) => c.id === chapterId)
+  btn.disabled = true
+  try {
+    const r = unwrap(await api.manuscriptReadBackup(projectId, chapterId))
+    const backupText = String(r?.text ?? '')
+    if (!backupText.trim()) {
+      toast('这一章还没有上一版备份（正文.md.bak）', 'info')
+      return
+    }
+    const ok = await askConfirm({
+      title: `恢复「${ch?.name || chapterId}」的上一版？`,
+      body: `编辑器里的正文会换成上一次覆盖前的备份（${countChars(backupText).toLocaleString()} 字）并立刻存盘。\n` +
+        '现在的正文会留作新的备份，还能再点一次「恢复上一版」换回来。',
+      okText: '恢复上一版',
+      danger: true,
+    })
+    if (!ok) return
+    if (state.projectId !== projectId || state.chapterId !== chapterId) {
+      return toast('章节切走了，没有恢复；回到那一章再点一次', 'warn')
+    }
+    // 先把其他防抖改动落盘，再走标准写盘队列，避免自动保存把恢复结果覆盖回去。
+    await flushAll()
+    const saved = unwrap(await api.manuscriptWrite(projectId, chapterId, backupText))
+    state.text = backupText
+    state.dirty = false
+    const ta = $('#ch-text')
+    if (ta) ta.value = backupText
+    const row = state.chapters.find((c) => c.id === chapterId)
+    if (row) {
+      row.chars = saved?.chars ?? countChars(backupText)
+      delete row.status
+    }
+    paintStat()
+    paintSaveState('saved', '已恢复上一版')
+    if (row) patchChapterRow(row)
+    paintBookHead()
+    toast(`已恢复「${ch?.name || chapterId}」的上一版`)
+  } catch (e) {
+    toast(e.message || '恢复失败', 'error')
   } finally {
     btn.disabled = false
   }
@@ -5799,6 +6133,11 @@ $('#btn-ch-del').onclick = async () => {
   }
 
   const ta = $('#ch-text')
+  ta.addEventListener('select', paintSelectedStat)
+  ta.addEventListener('keyup', paintSelectedStat)
+  ta.addEventListener('pointerup', paintSelectedStat)
+  ta.addEventListener('focus', paintSelectedStat)
+  ta.addEventListener('blur', paintSelectedStat)
   ta.oninput = () => {
     state.text = ta.value
     paintStat()
@@ -5845,6 +6184,13 @@ $('#btn-ch-del').onclick = async () => {
   $('#btn-add-char').onclick = newCharacter
 
   const input = $('#input')
+  agentImageComposer ||= createAgentImageComposer({
+    input,
+    button: $('#agent-image-pick'),
+    fileInput: $('#agent-image-files'),
+    preview: $('#agent-image-preview'),
+    onError: (message) => toast(message, 'warn'),
+  })
   input.onkeydown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
@@ -5867,6 +6213,8 @@ $('#btn-ch-del').onclick = async () => {
       // 按钮不能永远停在「正在停…」。20 秒后强制归位并如实说一句。
       const watchdog = setTimeout(() => {
         if (!state.agentBusy) return
+        stopBusyPoll()
+        busyRestoredPid = ''
         state.agentBusy = false
         setStatus('已暂停（收尾可能还在后台跑）', false)
         renderQueue()
@@ -5878,6 +6226,8 @@ $('#btn-ch-del').onclick = async () => {
         else if (r?.data && r.data.stopped === false) {
           toast('现在没有在跑的东西，不用停', 'info')
           // 主进程那边没在跑：本地状态归位，否则按钮永远卡在「正在停…」且点不动
+          stopBusyPoll()
+          busyRestoredPid = ''
           state.agentBusy = false
           setStatus('待命', false)
           renderQueue()
@@ -5885,6 +6235,8 @@ $('#btn-ch-del').onclick = async () => {
       } catch (e) {
         toast(String(e?.message || e), 'error')
         // 请求本身失败也要归位，不然按钮就废了
+        stopBusyPoll()
+        busyRestoredPid = ''
         state.agentBusy = false
         setStatus('待命', false)
         renderQueue()
@@ -5951,6 +6303,8 @@ $('#btn-ch-del').onclick = async () => {
 
   // 关窗前兜底存一次（切章/切书已经存过，但直接点 X 的情况也常有）
   window.addEventListener('beforeunload', () => {
+    // 切页 / 关窗：忙状态轮询的定时器跟着走，别让旧页面继续空转
+    stopBusyPoll()
     // 正文：没到点的防抖先落
     if (state.dirty) {
       // beforeunload 里不能 await：只能把写请求发出去，让主进程去落盘
@@ -5986,9 +6340,24 @@ function capSide() {
       projectId: () => state.projectId,
       // 小说模式只有一个多行弹层：用它代替单行输入，提示按 Ctrl+Enter 确定
       askText: (o) => askLongText({ title: o?.title || '输入', hint: o?.desc || 'Ctrl+Enter 确定', value: o?.value || '' }),
+      // 专家团队卡里点某位成员 → 盖在右栏上的成员界面（看他在干什么）
+      openExpertMember: (memberId) => expertTeam()?.open(memberId),
     })
   }
   return capSideRef
+}
+
+/** 专家团成员界面（2026-12-19）：右栏「专家团队」卡里点某个专家时用的覆盖面板。 */
+let expertTeamRef = null
+function expertTeam() {
+  if (!expertTeamRef) {
+    expertTeamRef = installExpertTeam({
+      api,
+      aside: document.querySelector('#nm-agent'),
+      getProjectId: () => state.projectId,
+    })
+  }
+  return expertTeamRef
 }
 
 /** 子智能体面板（用户 m36840）。boot 里挂一次；换书时调它的 refresh。 */
@@ -6010,6 +6379,7 @@ async function boot() {
     getProjectId: () => state.projectId,
     api,
   })
+  expertTeam() // 专家团成员界面（面板默认隐藏，从「专家团队」卡点成员时打开）
 
   // 写作工具条：档位、急救、标记、事件卡、进度页。装配一次，之后按书/按章取当前值。
   writingTools = bindWritingTools({
@@ -6104,10 +6474,12 @@ async function boot() {
     applyNovelType(Number(cfg?.ui?.novelFontSize) || 15, (Number(cfg?.ui?.novelLineHeight) || 195) / 100)
     // 界面字体 / 写作字体 / 整页缩放：三样都只影响显示
     applyNovelFonts(uiCfg.novelUiFont, uiCfg.novelWriteFont)
-    applyZoom(uiCfg.zoom || 100)
+    applyZoom(Number(uiCfg.zoom) || Math.round((Number(uiCfg.fontScale) || 1) * 100))
     // 之前 bindAgentResizer 先跑过一遍（那时 uiCfg 还是空），这里按配置再套一次栏宽
     if (Number.isFinite(Number(uiCfg.novelNavWidth))) applyNavWidth(Number(uiCfg.novelNavWidth))
     if (Number.isFinite(Number(uiCfg.novelAgentWidth))) applyAgentWidth(Number(uiCfg.novelAgentWidth))
+    // 上次收起右栏就保持收起（D5：以前只有恢复默认才还原）
+    setAgentCollapsed(Boolean(uiCfg.novelAgentCollapsed))
   } catch {
     /* 读不到就用 theme-boot.js 判的 */
   }
@@ -6120,7 +6492,7 @@ async function boot() {
       applyAppearance(uiCfg)
       applyNovelType(Number(uiCfg.novelFontSize) || 15, (Number(uiCfg.novelLineHeight) || 195) / 100)
       applyNovelFonts(uiCfg.novelUiFont, uiCfg.novelWriteFont)
-      applyZoom(uiCfg.zoom || 100)
+      applyZoom(Number(uiCfg.zoom) || Math.round((Number(uiCfg.fontScale) || 1) * 100))
       applyNavWidth(navWidth())
       applyAgentWidth(agentWidth())
       // 上次收着就收着：applyAgentFold 会连按钮文案一起同步
@@ -6213,4 +6585,10 @@ boot().then(
   () => window.__markBooted?.(),
 ).finally(() => {
   if (window.WishSplash) window.WishSplash.done()
+})
+
+// 设置 → 专家包 里装/删/选用之后（2026-12-19）：右栏「谁在干活」跟着刷新。
+window.addEventListener('manju:experts-changed', (e) => {
+  if (e?.detail?.mode && e.detail.mode !== 'novel') return
+  loadPresets().catch(() => {})
 })

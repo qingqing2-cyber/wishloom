@@ -113,6 +113,16 @@ export async function startMcpHttp({ port = DEFAULT_PORT, buildServer, log = () 
   }
 
   const handler = async (req, res) => {
+    // 2026-12-19 审计：只绑 127.0.0.1 挡不住 DNS rebinding —— 恶意网页把域名 rebind
+    // 到 127.0.0.1 后就是同源，浏览器会把它发的请求当成「本机」发过来。所以再校验两件
+    // 浏览器改不了的东西：Host 必须是本服务自己的地址；带 Origin 的一律拒（本机
+    // MCP 客户端如 Claude Code / Codex 不带 Origin，浏览器请求必带）。
+    const hostHeader = String(req.headers.host || '').trim().toLowerCase()
+    if (hostHeader !== `127.0.0.1:${actualPort}` && hostHeader !== `localhost:${actualPort}`) {
+      return sendJson(res, 403, { error: 'forbidden host' })
+    }
+    if (req.headers.origin) return sendJson(res, 403, { error: 'forbidden origin' })
+
     // 只认 /mcp（以及 /mcp/），别的路径一律 404 —— 不给探测者任何信息。
     const pathname = (() => {
       try { return new URL(req.url || '/', `http://${HOST}`).pathname } catch { return '/' }
@@ -201,7 +211,8 @@ export async function startMcpHttp({ port = DEFAULT_PORT, buildServer, log = () 
   server.keepAliveTimeout = 15000
   server.headersTimeout = 20000
 
-  const actualPort = await listenOn(server, Number(port) || DEFAULT_PORT)
+  let actualPort = 0
+  actualPort = await listenOn(server, Number(port) || DEFAULT_PORT)
   const url = `http://${HOST}:${actualPort}/mcp`
   log(`[mcp-http] 已监听 ${url}`)
 

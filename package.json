@@ -1,6 +1,6 @@
 {
   "name": "manju-studio",
-  "version": "1.0.7",
+  "version": "1.0.9",
   "private": true,
   "description": "许愿台 - 从小说到短剧的一体化创作台",
   "author": "wishloom",
@@ -18,7 +18,7 @@
   "main": "main.js",
   "scripts": {
     "start": "node scripts/dev-launch.mjs",
-    "test": "node --import ./tests/loader.mjs --test tests/",
+    "test": "node --import ./tests/loader.mjs --test \"tests/*.test.js\" \"tests/*.test.mjs\"",
     "mcp": "node mcp-server.mjs",
     "dist": "npm run prepack:check && electron-builder --win portable",
     "dist:dir": "electron-builder --dir",
@@ -58,6 +58,7 @@
       "ComyFlash/**/*",
       "core/**/*",
       "renderer/**/*",
+      "mobile/**/*",
       "data/**/*",
       "prompts/**/*",
       "skills/**/*",

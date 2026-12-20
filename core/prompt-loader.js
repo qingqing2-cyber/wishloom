@@ -130,6 +130,40 @@ function parseTemplate(text) {
   return out
 }
 
+/**
+ * 内置层的权威模板。
+ *
+ * `novel-agent` 的内置正文以仓库里的 `prompts/novel-agent.md` 为准（老 legacy 路径默认读它，
+ * 14 条干活规矩与第 6 条强制去味都在里面）。模板定义层 prompt-templates.js 里那份短版只作英文/
+ * 兜底；这里把 md 的 SYSTEM / USER 同步进 base，这样设置页读到的「内置」、保存后的 JSON 覆盖、
+ * 以及 md 覆盖的未填字段回退，都落在同一份正文上，保存一次不会再把它吞掉（B2）。
+ */
+function legacyNovelAgentBase(lang) {
+  if (lang !== 'zh-CN') return null
+  try {
+    const file = path.join(promptDir(), 'novel-agent.md')
+    const parsed = parseTemplate(fs.readFileSync(file, 'utf8'))
+    if (!parsed || typeof parsed.system !== 'string' || typeof parsed.user !== 'string') return null
+    return {
+      systemRole: `${parsed.system}\n\n${immutableContract('zh-CN')}`,
+      content: parsed.user,
+    }
+  } catch {
+    return null
+  }
+}
+
+/** 取内置模板：普通 key 直接走定义层，novel-agent 同步 prompts/novel-agent.md。 */
+export function builtinBase(key, lang = 'zh-CN') {
+  const L = String(lang || 'zh-CN')
+  const base = builtinTemplate(key, L) || buildTemplate(key, L, {})
+  if (key === 'novel-agent') {
+    const md = legacyNovelAgentBase(L)
+    if (md) return { ...base, ...md }
+  }
+  return base
+}
+
 /** 找到某个模板实际生效的文件（找不到返回 null）。 */
 function resolveFile(name) {
   for (const dir of searchDirs()) {
@@ -222,16 +256,31 @@ export function overlay(name, builtin, vars = {}) {
     const resolved = resolveTemplate(name, lang)
     if (resolved.source !== 'builtin' && resolved.template) {
       const b = new PromptBuilder(resolved.template, lang)
+      // 老 .md 覆盖支持的 {{__user}} / {{__system}}，可编辑模板里也认：
+      // 调用方自己的同名变量后写，优先级更高。
+      b.with('__user', builtin && builtin.user != null ? builtin.user : '')
+      b.with('__system', builtin && builtin.system != null ? builtin.system : '')
+      // 模板声明过的基础/业务变量，调用方没传时按空串处理，交给 PromptBuilder 的空块清理；
+      // 否则未保存时走 legacy .md 没问题、设置页一保存就切到模板层并漏出 {{projectCtxText}} 字面量（B1）。
+      for (const v of resolved.template.variables || []) {
+        if (v && v.key) b.with(v.key, '')
+      }
+      for (const k of ['projectCtxText', 'historyText', 'toolCatalog', 'systemShort', 'memoryText', 'memoryBlock']) {
+        b.with(k, '')
+      }
       for (const [k, v] of Object.entries(vars || {})) b.with(k, v)
       const out = b.build()
       // 这里的名字要报**真正读到的那份文件**。原先写死成 `${name}.${lang}.json`，
       // 而 prompts/novel-agent.md 这种 .md 覆盖也会走到这一支（parseEditableOverride
       // 认 md），于是日志里永远是 .json，查「为什么改了 md 没生效」时会被它带偏。
+      const warning =
+        resolved.error ||
+        (out.warnings && out.warnings.length ? `模板仍有未赋值变量：${out.warnings.join(', ')}` : '')
       return {
         system: out.system,
         user: out.user,
         overlayFrom: resolved.file ? path.basename(resolved.file) : `${name}.${lang}.json`,
-        ...(resolved.error ? { overlayWarning: resolved.error } : {}),
+        ...(warning ? { overlayWarning: warning } : {}),
       }
     }
   }
@@ -294,6 +343,10 @@ function listDir(dir) {
  * 列模板。名字来自内置层（那是模板的定义所在），再标出用户层/项目层有没有覆盖。
  * 返回 { name, scope: 'project'|'user'|'builtin', hasUser, hasProject, chars }
  * —— scope 是「现在实际生效的那一层」，界面据此决定「回落到内置」按钮显示在哪。
+ *
+ * @deprecated 旧 .md 模板编辑器的后端。设置页已全部走 promptList/promptRead/promptWrite/
+ *   promptReset（JSON 三段式，见 listEditableTemplates/readTemplateText/writeTemplateText）。
+ *   全仓无调用；保留只为不破坏外部脚本，不要在新代码里用。
  */
 export function listTemplates() {
   const builtinNames = listDir(promptDir()).map((f) => f.replace(/\.md$/i, ''))
@@ -335,7 +388,10 @@ function writableDirQuick(scope) {
   return promptDir()
 }
 
-/** 读某个模板的原文。scope 省略 = 读实际生效的那一层（内置则读内置）。 */
+/**
+ * 读某个模板的原文。scope 省略 = 读实际生效的那一层（内置则读内置）。
+ * @deprecated 旧 .md 模板编辑器的后端，全仓无调用；新代码用 readTemplateText。
+ */
 export function readTemplate(name, scope = '') {
   const n = safeName(name)
   if (scope === 'builtin') {
@@ -361,7 +417,10 @@ export function readTemplate(name, scope = '') {
   }
 }
 
-/** 写模板（scope 只认 user / project）。写 user 层就是「这台机器上所有书都改」。 */
+/**
+ * 写模板（scope 只认 user / project）。写 user 层就是「这台机器上所有书都改」。
+ * @deprecated 旧 .md 模板编辑器的后端，全仓无调用；新代码用 writeTemplateText。
+ */
 export function writeTemplate(name, text, scope = 'user') {
   const n = safeName(name)
   const dir = writableDir(scope)
@@ -384,7 +443,10 @@ export function writeTemplate(name, text, scope = 'user') {
   return { name: n, scope, file }
 }
 
-/** 删掉某一层的覆盖，回落到下一层。 */
+/**
+ * 删掉某一层的覆盖，回落到下一层。
+ * @deprecated 旧 .md 模板编辑器的后端，全仓无调用；新代码用 resetTemplateText。
+ */
 export function resetTemplate(name, scope = 'user') {
   const n = safeName(name)
   try {
@@ -427,14 +489,15 @@ function editableDir(scope) {
   return ''
 }
 
-/** 内置层的不可变字段（用户永远改不到，写文件时一律抹掉）。 */
+/**
+ * 内置层的不可变字段（用户永远改不到，写文件时一律抹掉）。
+ *
+ * 注意「不可变系统合同」不是字段名，而是一段正文：它由 prompt-templates.immutableContract(lang)
+ * 生成，并在 PromptBuilder.build() 里无条件追加到 systemRole（见 core/prompt-builder.js）。
+ * 这里只列覆盖文件里必须剔除的字段（systemSuffix 是输出合同，不进用户覆盖）。
+ */
 function immutableKeys() {
-  const extra = Array.isArray(immutableContract)
-    ? immutableContract
-    : immutableContract && typeof immutableContract === 'object'
-      ? Object.keys(immutableContract)
-      : []
-  return [...new Set(['systemSuffix', ...extra.map(String)])]
+  return ['systemSuffix']
 }
 
 /** 统一出厂模板字段：无论哪一层，返回的 template 都长得一模一样。 */
@@ -516,9 +579,12 @@ function parseEditableOverride(hit, base) {
     if (typeof parsed.system === 'string') patch.systemRole = parsed.system
     if (content) patch.content = content
   }
-  const out = {}
+  // 不可变字段（systemSuffix）与空串覆盖都不落盘：空串/纯空白表示「这一项沿用内置」，
+  // 避免旧 UI 把内置态的空文本框原样保存、把 systemRole/taskGuidance 写成空串（B2）。
+  const out = { ...base }
   for (const f of ['systemRole', 'content', 'taskGuidance']) {
-    out[f] = Object.prototype.hasOwnProperty.call(patch, f) ? patch[f] : base[f]
+    const v = patch[f]
+    if (typeof v === 'string' && v.trim()) out[f] = v
   }
   return out
 }
@@ -552,7 +618,7 @@ function tplStamp(key, lang) {
 }
 
 function resolveTemplateUncached(key, lang) {
-  const base = builtinTemplate(key, lang) || buildTemplate(key, lang, {})
+  const base = builtinBase(key, lang)
   for (const scope of ['project', 'user']) {
     const dir = editableDir(scope)
     const hit = pickEditableFile(dir, key, lang)
@@ -579,7 +645,7 @@ export function resolveTemplate(key, lang = 'zh-CN') {
     console.warn('[manju prompt] 覆盖文件无效，已回退内置：' + k, '路径逃逸')
     return {
       source: 'builtin',
-      template: buildTemplate(k, L, builtinTemplate(k, L) || {}),
+      template: buildTemplate(k, L, builtinBase(k, L)),
       error: '路径逃逸',
     }
   }
@@ -595,7 +661,7 @@ export function resolveTemplate(key, lang = 'zh-CN') {
     console.warn('[manju prompt] 覆盖文件无效，已回退内置：' + k, err.message)
     result = {
       source: 'builtin',
-      template: buildTemplate(k, L, builtinTemplate(k, L) || {}),
+      template: buildTemplate(k, L, builtinBase(k, L)),
       error: shortReason(err),
     }
   }
@@ -608,7 +674,7 @@ export function listEditableTemplates(lang = 'zh-CN') {
   const L = String(lang || 'zh-CN')
   return editableKeyList().map((key) => {
     const k = String(key)
-    const base = builtinTemplate(k, L) || buildTemplate(k, L, {})
+    const base = builtinBase(k, L)
     const t = buildTemplate(k, L, base)
     const hasProject = !!pickEditableFile(editableDir('project'), k, L)
     const hasUser = !!pickEditableFile(editableDir('user'), k, L)
@@ -646,7 +712,7 @@ export function listEditableTemplates(lang = 'zh-CN') {
 export function readTemplateText(key, lang = 'zh-CN', scope = 'builtin') {
   const k = String(key || '')
   const L = String(lang || 'zh-CN')
-  const base = builtinTemplate(k, L) || buildTemplate(k, L, {})
+  const base = builtinBase(k, L)
   const onlyText = (src, extra = {}) => ({
     systemRole: src.systemRole,
     content: src.content,
@@ -693,9 +759,10 @@ export function writeTemplateText(key, lang, scope, text) {
   const file = path.join(realDir, `${k}.${L}.json`)
   if (path.dirname(file) !== realDir) return { ok: false, error: '路径不合法' }
 
-  const base = builtinTemplate(k, L) || buildTemplate(k, L, {})
+  const base = builtinBase(k, L)
   const t = text && typeof text === 'object' ? text : {}
-  const pick = (f) => (typeof t[f] === 'string' ? t[f] : base[f])
+  // 空串/纯空白视为「沿用内置」，不把用户没填的字段覆写成空串（B2）。
+  const pick = (f) => (typeof t[f] === 'string' && t[f].trim() ? t[f] : base[f])
   const body = {
     ...base,
     systemRole: pick('systemRole'),
@@ -757,7 +824,11 @@ export function reloadPromptCache() {
   return true
 }
 
-/** 兼容旧调用：列出生效层里有哪些 .md。 */
+/**
+ * 兼容旧调用：列出生效层里有哪些 .md。
+ * 仍有调用方：scripts/export-prompts.mjs、scripts/verify-prompt-overlay.mjs（老 .md 外置层）。
+ * 对 21 个可编辑模板不适用（那是 JSON 三段式层）。
+ */
 export function listPromptFiles() {
   const names = new Set()
   for (const dir of searchDirs()) for (const f of listDir(dir)) names.add(f)

@@ -26,6 +26,7 @@ import os from 'node:os'
 import { loadConfig, saveConfig } from './store.js'
 import { resolve as resolveLocal } from './local-paths.js'
 import { cloudTts, cloudTtsProbeCached } from './cloudt4.js'
+import { keysOf, withKeyRotation } from './multi-key.js'
 
 /**
  * edge / MOSS 用的 python，全部从「设置 → 开发者 → 本地服务」推，不再写死 Administrator。
@@ -87,7 +88,7 @@ export function listTtsProviders() {
       : p.kind === 'cloud-tts'
         ? Boolean(cloudTtsProbeCached(p.profile || 'auto')?.online) || (p.profile || 'auto') === 'auto'
         : (['edge', 'gpt-sovits'].includes(p.kind)
-          || (p.kind === 'local-tts' ? Boolean(p.ready) : (Boolean(p.apiKey) && (p.kind !== 'doubao-speech' || Boolean(p.appId))))),
+          || (p.kind === 'local-tts' ? Boolean(p.ready) : (keysOf(p).length > 0 && (p.kind !== 'doubao-speech' || Boolean(p.appId))))),
     note: p.note ?? '',
     docs: p.docs ?? '',
     voices: p.voices ?? [],
@@ -141,18 +142,22 @@ export async function fetchVoiceList(providerId) {
   if (p.kind !== 'zhipu-tts') {
     return { ok: false, added: 0, total: (p.voices ?? []).length, error: '这个通道的音色是固定枚举，没有清单接口；需要新音色请直接编辑配置里的 voices。' }
   }
-  if (!p.apiKey) return { ok: false, added: 0, total: (p.voices ?? []).length, error: '这个通道还没填 Key，拉不了音色清单。' }
+  if (!keysOf(p).length) return { ok: false, added: 0, total: (p.voices ?? []).length, error: '这个通道还没填 Key，拉不了音色清单。' }
 
   const base = String(p.baseUrl || 'https://open.bigmodel.cn/api/paas/v4').replace(/\/+$/, '')
-  const res = await fetch(`${base}/voice/list`, {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${p.apiKey}` },
-    signal: AbortSignal.timeout(30000),
+  // 多 Key 轮换：额度类错误自动换下一把（每把 key 只拼成单行 header）。
+  const txt = await ttsWithKeys(p, async (pp) => {
+    const res = await fetch(`${base}/voice/list`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${pp.apiKey}` },
+      signal: AbortSignal.timeout(30000),
+    })
+    const body = await res.text()
+    if (!res.ok) {
+      throw new Error(`智谱返回 ${res.status}：${body.slice(0, 300)}`)
+    }
+    return body
   })
-  const txt = await res.text()
-  if (!res.ok) {
-    throw new Error(`智谱返回 ${res.status}：${txt.slice(0, 300)}`)
-  }
   let data
   try {
     data = JSON.parse(txt)
@@ -400,7 +405,7 @@ function lockTarget(p, selfId) {
  * @param {string} [o.provider] 通道 id，缺省用 tts.active
  * @param {string} [o.rate]    语速，如 '-5%'
  */
-export async function synthesize({ text, voice, provider, rate, outPath, signal, onWarn, refAudio, refText, emotion }) {
+export async function synthesize({ text, voice, provider, rate, pitch, volume, outPath, signal, onWarn, refAudio, refText, emotion }) {
   if (!text || !text.trim()) throw new Error('要念的文本是空的')
   const cfg = loadConfig()
   const id = provider || cfg.tts.active
@@ -451,7 +456,7 @@ export async function synthesize({ text, voice, provider, rate, outPath, signal,
       signal,
     })
     void r  } else if (p.kind === 'edge') {
-    await edgeSynthesize({ text, voice: v, rate: rate ?? cfg.tts.rate, outPath, signal })
+    await edgeSynthesize({ text, voice: v, rate: rate ?? cfg.tts.rate, pitch, volume, outPath, signal })
   } else if (p.kind === 'openai-speech') {
     const buf = await openaiSpeech(p, { text, voice: v, speed, signal })
     await fs.writeFile(outPath, buf)
@@ -472,7 +477,7 @@ export async function synthesize({ text, voice, provider, rate, outPath, signal,
     // 用这个角色的声音源当参考音频（refAudio 由上层传进来）。
     const lock = lockTarget(p, id)
     if (p.lockVoice && lock) {
-      await synthesize({ text, voice: '', provider: lock, rate, outPath, signal, onWarn, refAudio, refText })
+      await synthesize({ text, voice: '', provider: lock, rate, pitch, volume, outPath, signal, onWarn, refAudio, refText, emotion })
       return outPath
     }
     await mossOne(p, { text, instruct: v, outPath, signal })
@@ -524,39 +529,53 @@ export async function designVoice({ providerId, prompt, previewText, signal } = 
   if (String(p.kind || '') !== 'minimax-tts') {
     return { ok: false, detail: `${p.label || id} 不是 MiniMax 通道；「按描述生成音色」目前只有 MiniMax 支持。` }
   }
-  if (!p.apiKey) return { ok: false, detail: `${p.label || id} 还没填 API Key。` }
+  if (!keysOf(p).length) return { ok: false, detail: `${p.label || id} 还没填 API Key。` }
   const desc = String(prompt || '').trim()
   if (!desc) return { ok: false, detail: '先写一句音色描述（年龄、性别、音色、语气、口音…）。' }
   const text = String(previewText || '').trim() || '你好，这是我的声音，听听合不合适。'
   const base = String(p.baseUrl || 'https://api.minimax.chat/v1').replace(/\/+$/, '')
+  const QUOTA_DETAIL = 'MiniMax 余额不足。voice_design 是「生成型」额度，要去后台单独充值/买资源包，普通合成的余额不一定够。'
 
-  let res
-  let txt
   try {
-    res = await fetch(`${base}/voice_design`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${p.apiKey}`, 'content-type': 'application/json' },
-      // 这两个字段就是实测能过校验的那一组；别擅自加 model，没验证过。
-      body: JSON.stringify({ prompt: desc, preview_text: text }),
-      signal: signal ?? AbortSignal.timeout(120000),
+    return await ttsWithKeys(p, async (pp) => {
+      let res
+      let txt
+      try {
+        res = await fetch(`${base}/voice_design`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${pp.apiKey}`, 'content-type': 'application/json' },
+          // 这两个字段就是实测能过校验的那一组；别擅自加 model，没验证过。
+          body: JSON.stringify({ prompt: desc, preview_text: text }),
+          signal: signal ?? AbortSignal.timeout(120000),
+        })
+        txt = await res.text()
+      } catch (e) {
+        const err = new Error(`连不上 MiniMax：${e.message}`)
+        err.network = true
+        throw err
+      }
+      let j = null
+      try { j = JSON.parse(txt) } catch { throw new Error(`MiniMax 返回的不是合法 JSON：${txt.slice(0, 300)}`) }
+      const sc = Number(j?.base_resp?.status_code ?? 0)
+      const sm = String(j?.base_resp?.status_msg || '').trim()
+      if (sc === 1008) {
+        const e = new Error(QUOTA_DETAIL)
+        e.code = 'QUOTA_EXHAUSTED'
+        throw e
+      }
+      if (!res.ok) throw new Error(`MiniMax 返回 ${res.status}：${sm || txt.slice(0, 200)}`)
+      if (sc === 1004) return { ok: false, detail: 'MiniMax 鉴权失败（1004）：Key 不对、或者这个账号没开通这个能力。' }
+      if (sc === 2013) return { ok: false, detail: `MiniMax 参数校验没过（2013）：${sm || txt.slice(0, 200)}` }
+      if (sc !== 0) return { ok: false, detail: `MiniMax 报错 ${sc}：${sm || txt.slice(0, 200)}` }
+      const voiceId = String(j?.voice_id || '').trim()
+      if (!voiceId) return { ok: false, detail: 'MiniMax 没返回 voice_id（可能这个账号还没开通 voice design）。' }
+      return { ok: true, voiceId, trialAudio: String(j?.trial_audio || '').trim(), previewText: text }
     })
-    txt = await res.text()
   } catch (e) {
-    return { ok: false, detail: `连不上 MiniMax：${e.message}` }
+    if (e?.network) return { ok: false, detail: e.message }
+    if (e?.code === 'QUOTA_EXHAUSTED') return { ok: false, code: 'QUOTA_EXHAUSTED', detail: QUOTA_DETAIL }
+    return { ok: false, detail: String(e?.message || e) }
   }
-  let j = null
-  try { j = JSON.parse(txt) } catch { return { ok: false, detail: `MiniMax 返回的不是合法 JSON：${txt.slice(0, 300)}` } }
-  const sc = Number(j?.base_resp?.status_code ?? 0)
-  const sm = String(j?.base_resp?.status_msg || '').trim()
-  if (sc === 1008) {
-    return { ok: false, code: 'QUOTA_EXHAUSTED', detail: 'MiniMax 余额不足。voice_design 是「生成型」额度，要去后台单独充值/买资源包，普通合成的余额不一定够。' }
-  }
-  if (sc === 1004) return { ok: false, detail: 'MiniMax 鉴权失败（1004）：Key 不对、或者这个账号没开通这个能力。' }
-  if (sc === 2013) return { ok: false, detail: `MiniMax 参数校验没过（2013）：${sm || txt.slice(0, 200)}` }
-  if (sc !== 0) return { ok: false, detail: `MiniMax 报错 ${sc}：${sm || txt.slice(0, 200)}` }
-  const voiceId = String(j?.voice_id || '').trim()
-  if (!voiceId) return { ok: false, detail: 'MiniMax 没返回 voice_id（可能这个账号还没开通 voice design）。' }
-  return { ok: true, voiceId, trialAudio: String(j?.trial_audio || '').trim(), previewText: text }
 }
 
 /** 把一个生成出来的音色登记进某个通道的 voices 清单（写 config，按 id 去重）。 */
@@ -585,7 +604,7 @@ export async function previewVoice(providerId, voiceId, { text } = {}) {
   const id = providerId || cfg.tts.active
   const p = cfg.tts.providers?.[id]
   if (!p) return { ok: false, detail: `没有这个配音通道：${id}` }
-  if (p.kind !== 'edge' && !p.apiKey) return { ok: false, detail: `${p.label} 还没填 API Key` }
+  if (p.kind !== 'edge' && !keysOf(p).length) return { ok: false, detail: `${p.label} 还没填 API Key` }
   if (p.kind === 'doubao-speech' && !p.appId) return { ok: false, detail: `${p.label} 还没填 App ID（豆包要「应用 ID + Access Key」两样一起）` }
   const v = voiceId || p.defaultVoice || ''
   const out = path.join(os.tmpdir(), `manju-tts-preview-${Date.now()}.mp3`)
@@ -610,7 +629,7 @@ export async function testTts(providerId) {
   const id = providerId || cfg.tts.active
   const p = cfg.tts.providers?.[id]
   if (!p) return { ok: false, detail: `没有这个配音通道：${id}` }
-  if (p.kind !== 'edge' && !p.apiKey) return { ok: false, detail: `${p.label} 还没填 API Key` }
+  if (p.kind !== 'edge' && !keysOf(p).length) return { ok: false, detail: `${p.label} 还没填 API Key` }
   if (p.kind === 'doubao-speech' && !p.appId) return { ok: false, detail: `${p.label} 还没填 App ID（豆包要「应用 ID + Access Key」两样一起）` }
   const out = path.join(os.tmpdir(), `manju-tts-test-${Date.now()}.mp3`)
   try {
@@ -625,40 +644,54 @@ export async function testTts(providerId) {
 
 // ==================================================================== 各家实现
 
+/**
+ * 多 Key 轮换：keysOf 拆出每把 key 后交给 withKeyRotation，额度类错误自动换下一把并冷却。
+ * fn 收到的是「单把 key」的通道副本，所以 Authorization 里永远不会出现带换行的原始 apiKey。
+ * 豆包这类额外鉴权字段（appId）随副本原样保留，轮换只换 key。
+ */
+function ttsWithKeys(p, fn) {
+  const keys = keysOf(p)
+  if (!keys.length) throw new Error(`${p.label || p.id || '这个配音通道'} 还没填 API Key`)
+  return withKeyRotation(keys, (key) => fn({ ...p, apiKey: key }), { providerId: p.id || p.label })
+}
+
 /** edge-tts：spawn python -m edge_tts。 */
-async function edgeSynthesize({ text, voice, rate, volume, outPath, signal }) {
+async function edgeSynthesize({ text, voice, rate, pitch, volume, outPath, signal }) {
   const py = await findPython()
   const args = ['-m', 'edge_tts', '--text', text, '--voice', voice || 'zh-CN-YunxiNeural', '--write-media', outPath]
   // 必须用 --rate= 这种带等号的写法：argparse 会把 "-5%" 当成新的选项名，
   // 报 "argument --rate: expected one argument"。
   if (rate) args.push(`--rate=${rate}`)
   if (volume) args.push(`--volume=${volume}`)
+  if (pitch) args.push('--pitch=' + pitch)
   const r = await runCmd(py, args, 120000, signal)
   if (r.code !== 0) throw new Error(`edge-tts 失败（${r.code}）：${(r.stderr || r.stdout).slice(0, 400)}`)
 }
 
 /** OpenAI 兼容的 /audio/speech（硅基流动、OpenAI 官方）。 */
 async function openaiSpeech(p, { text, voice, speed, signal }) {
-  const url = `${trimSlash(p.baseUrl)}/audio/speech`
-  const body = {
-    model: p.model,
-    input: text,
-    voice,
-    response_format: 'mp3',
-  }
-  // 硅基的 CosyVoice2 支持 speed；OpenAI 官方也支持。0.25–4。
-  if (speed && speed !== 1) body.speed = Math.min(4, Math.max(0.25, speed))
+  return ttsWithKeys(p, async (pp) => {
+    const url = `${trimSlash(pp.baseUrl)}/audio/speech`
+    const body = {
+      model: pp.model,
+      input: text,
+      voice,
+      response_format: 'mp3',
+    }
+    // 硅基的 CosyVoice2 支持 speed；OpenAI 官方也支持。0.25–4。
+    if (speed && speed !== 1) body.speed = Math.min(4, Math.max(0.25, speed))
 
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${p.apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${pp.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    })
+    if (!r.ok) throw new Error(`${pp.label} 返回 ${r.status}：${(await r.text()).slice(0, 300)}`)
+    const buf = Buffer.from(await r.arrayBuffer())
+    if (!buf.length) throw new Error(`${pp.label} 返回了空音频`)
+    return buf
   })
-  if (!r.ok) throw new Error(`${p.label} 返回 ${r.status}：${(await r.text()).slice(0, 300)}`)
-  const buf = Buffer.from(await r.arrayBuffer())
-  if (!buf.length) throw new Error(`${p.label} 返回了空音频`)
-  return buf
 }
 
 /**
@@ -666,108 +699,120 @@ async function openaiSpeech(p, { text, voice, speed, signal }) {
  * 它的 text_prompt 是一整段描述，台词和音效都写在里面，所以调用方要先把 prompt 拼好。
  */
 async function doubaoSpeech(p, { text, speed, signal }) {
-  const url = `${trimSlash(p.baseUrl)}/tts/create`
   // 豆包语音要两样东西同时给：X-Api-app-id（应用 ID）+ Authorization: Bearer（Access Key）。
   // 只给 X-Api-Key 会 401 Invalid X-Api-Key；只给 Bearer 会 400 app key not found。
   if (!p.appId) {
     throw new Error(`${p.label} 还没填 App ID：豆包语音要用「应用 ID + Access Key」两样一起鉴权，去设置里补上。`)
   }
-  const body = {
-    model: p.model || 'seed-audio-1.0',
-    text_prompt: text,
-    audio_config: {
-      format: 'mp3',
-      sample_rate: 48000,
-      pitch_rate: 0,
-      speech_rate: speedToPercent(speed),
-      loudness_rate: 0,
-    },
-    watermark: {},
-  }
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Api-app-id': p.appId,
-      Authorization: `Bearer ${p.apiKey}`,
-    },
-    body: JSON.stringify(body),
-    signal,
-  })
-  const raw = await r.text()
-  if (!r.ok) {
-    if (/Invalid X-Api-Key|app key not found/i.test(raw)) {
-      throw new Error(`${p.label} 鉴权被拒（${r.status}）：应用 ID 和 Access Key 要配对。检查设置里的「App ID」是不是这个 key 所属的应用，两个一起换。`)
+  return ttsWithKeys(p, async (pp) => {
+    const url = `${trimSlash(pp.baseUrl)}/tts/create`
+    const body = {
+      model: pp.model || 'seed-audio-1.0',
+      text_prompt: text,
+      audio_config: {
+        format: 'mp3',
+        sample_rate: 48000,
+        pitch_rate: 0,
+        speech_rate: speedToPercent(speed),
+        loudness_rate: 0,
+      },
+      watermark: {},
     }
-    throw new Error(`${p.label} 返回 ${r.status}：${raw.slice(0, 300)}`)
-  }
-  let j
-  try {
-    j = JSON.parse(raw)
-  } catch {
-    throw new Error(`${p.label} 返回的不是 JSON：${raw.slice(0, 200)}`)
-  }
-  if (!j.audio) throw new Error(`${p.label} 没返回 audio 字段：${raw.slice(0, 200)}`)
-  return Buffer.from(j.audio, 'base64')
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        // appId 不随 key 轮换：同应用里的多把 Access Key 共用这个应用 ID
+        'X-Api-app-id': pp.appId,
+        Authorization: `Bearer ${pp.apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal,
+    })
+    const raw = await r.text()
+    if (!r.ok) {
+      if (/Invalid X-Api-Key|app key not found/i.test(raw)) {
+        throw new Error(`${pp.label} 鉴权被拒（${r.status}）：应用 ID 和 Access Key 要配对。检查设置里的「App ID」是不是这个 key 所属的应用，两个一起换。`)
+      }
+      throw new Error(`${pp.label} 返回 ${r.status}：${raw.slice(0, 300)}`)
+    }
+    let j
+    try {
+      j = JSON.parse(raw)
+    } catch {
+      throw new Error(`${pp.label} 返回的不是 JSON：${raw.slice(0, 200)}`)
+    }
+    if (!j.audio) throw new Error(`${pp.label} 没返回 audio 字段：${raw.slice(0, 200)}`)
+    return Buffer.from(j.audio, 'base64')
+  })
 }
 
 /** 阿里百炼 qwen-tts：POST multimodal-generation，返回 output.audio.url。 */
 async function dashscopeTts(p, { text, voice, signal }) {
-  const url = `${trimSlash(p.baseUrl)}/services/aigc/multimodal-generation/generation`
-  const body = {
-    model: p.model || 'qwen-tts',
-    input: { text, voice: voice || 'Cherry' },
-  }
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${p.apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
+  return ttsWithKeys(p, async (pp) => {
+    const url = `${trimSlash(pp.baseUrl)}/services/aigc/multimodal-generation/generation`
+    const body = {
+      model: pp.model || 'qwen-tts',
+      input: { text, voice: voice || 'Cherry' },
+    }
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${pp.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    })
+    const raw = await r.text()
+    if (!r.ok) throw new Error(`${pp.label} 返回 ${r.status}：${raw.slice(0, 300)}`)
+    let j
+    try {
+      j = JSON.parse(raw)
+    } catch {
+      throw new Error(`${pp.label} 返回的不是 JSON：${raw.slice(0, 200)}`)
+    }
+    const audioUrl = j?.output?.audio?.url
+    if (!audioUrl) throw new Error(`${pp.label} 没返回音频地址：${raw.slice(0, 300)}`)
+    const ar = await fetch(audioUrl, { signal })
+    if (!ar.ok) throw new Error(`${pp.label} 音频下载失败：${ar.status}`)
+    return Buffer.from(await ar.arrayBuffer())
   })
-  const raw = await r.text()
-  if (!r.ok) throw new Error(`${p.label} 返回 ${r.status}：${raw.slice(0, 300)}`)
-  let j
-  try {
-    j = JSON.parse(raw)
-  } catch {
-    throw new Error(`${p.label} 返回的不是 JSON：${raw.slice(0, 200)}`)
-  }
-  const audioUrl = j?.output?.audio?.url
-  if (!audioUrl) throw new Error(`${p.label} 没返回音频地址：${raw.slice(0, 300)}`)
-  const ar = await fetch(audioUrl, { signal })
-  if (!ar.ok) throw new Error(`${p.label} 音频下载失败：${ar.status}`)
-  return Buffer.from(await ar.arrayBuffer())
 }
 
 /** MiniMax /t2a_v2：返回 data.audio（hex 字符串）。 */
 async function minimaxTts(p, { text, voice, speed, signal }) {
-  const gid = p.groupId || ''
-  const q = gid ? `?GroupId=${encodeURIComponent(gid)}` : ''
-  const url = `${trimSlash(p.baseUrl)}/t2a_v2${q}`
-  const body = {
-    model: p.model || 'speech-02-hd',
-    text,
-    stream: false,
-    voice_setting: { voice_id: voice, speed: speed || 1, vol: 1, pitch: 0 },
-    audio_setting: { sample_rate: 32000, bitrate: 128000, format: 'mp3', channel: 1 },
-  }
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${p.apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
+  return ttsWithKeys(p, async (pp) => {
+    const gid = pp.groupId || ''
+    const q = gid ? `?GroupId=${encodeURIComponent(gid)}` : ''
+    const url = `${trimSlash(pp.baseUrl)}/t2a_v2${q}`
+    const body = {
+      model: pp.model || 'speech-02-hd',
+      text,
+      stream: false,
+      voice_setting: { voice_id: voice, speed: speed || 1, vol: 1, pitch: 0 },
+      audio_setting: { sample_rate: 32000, bitrate: 128000, format: 'mp3', channel: 1 },
+    }
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${pp.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    })
+    const raw = await r.text()
+    if (!r.ok) throw new Error(`${pp.label} 返回 ${r.status}：${raw.slice(0, 300)}`)
+    let j
+    try {
+      j = JSON.parse(raw)
+    } catch {
+      throw new Error(`${pp.label} 返回的不是 JSON：${raw.slice(0, 200)}`)
+    }
+    const hex = j?.data?.audio
+    if (!hex) {
+      const sm = String(j?.base_resp?.status_msg || '').trim()
+      const sc = Number(j?.base_resp?.status_code ?? 0)
+      // 200 里带业务码：余额不足（1008）等额度类错误要带上原文，才能被 withKeyRotation 认出来换下一把
+      throw new Error(`${pp.label} 没返回音频${sc ? `（${sc}${sm ? ` ${sm}` : ''}）` : ''}：${raw.slice(0, 300)}`)
+    }
+    return Buffer.from(hex, 'hex')
   })
-  const raw = await r.text()
-  if (!r.ok) throw new Error(`${p.label} 返回 ${r.status}：${raw.slice(0, 300)}`)
-  let j
-  try {
-    j = JSON.parse(raw)
-  } catch {
-    throw new Error(`${p.label} 返回的不是 JSON：${raw.slice(0, 200)}`)
-  }
-  const hex = j?.data?.audio
-  if (!hex) throw new Error(`${p.label} 没返回音频：${raw.slice(0, 300)}`)
-  return Buffer.from(hex, 'hex')
 }
 
 // ---------------------------------------------------------------- 智谱
@@ -781,28 +826,30 @@ async function minimaxTts(p, { text, voice, speed, signal }) {
  *   - 当前账号 429「余额不足或无可用资源包」——模型存在，但没额度
  */
 async function zhipuTts(p, { text, voice, signal }) {
-  const url = `${trimSlash(p.baseUrl)}/audio/speech`
-  const body = {
-    model: p.model || 'cogtts',
-    input: text,
-    voice: voice || 'female',
-    response_format: p.format || 'wav',
-  }
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${p.apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
-  })
-  if (!r.ok) {
-    const t = await r.text().catch(() => '')
-    // 429 是「没额度」，不是配置错——给个能看懂的提示
-    if (r.status === 429) {
-      throw new Error(`${p.label}：账户没有可用额度（429），去智谱控制台开资源包`)
+  return ttsWithKeys(p, async (pp) => {
+    const url = `${trimSlash(pp.baseUrl)}/audio/speech`
+    const body = {
+      model: pp.model || 'cogtts',
+      input: text,
+      voice: voice || 'female',
+      response_format: pp.format || 'wav',
     }
-    throw new Error(`${p.label} 返回 ${r.status}：${t.slice(0, 300)}`)
-  }
-  return Buffer.from(await r.arrayBuffer())
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${pp.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    })
+    if (!r.ok) {
+      const t = await r.text().catch(() => '')
+      // 429 是「没额度」，不是配置错——给个能看懂的提示
+      if (r.status === 429) {
+        throw new Error(`${pp.label}：账户没有可用额度（429），去智谱控制台开资源包`)
+      }
+      throw new Error(`${pp.label} 返回 ${r.status}：${t.slice(0, 300)}`)
+    }
+    return Buffer.from(await r.arrayBuffer())
+  })
 }
 
 // ==================================================================== 批量

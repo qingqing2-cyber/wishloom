@@ -19,7 +19,42 @@
  *   两边都静态 import 就是模块初始化期的环。这里改成函数里动态 import ——
  *   调用发生时 index.js 早就求值完了，拿到的必然是完整模块。
  */
-import { createProject, deleteProject, listProjects, readProject } from '../store.js'
+import { createProject, deleteProject, listProjects, readProject, loadConfig } from '../store.js'
+import { subagentAutoApproveEnabled } from './policy.js'
+import { withMemberRole } from '../experts/runtime.js'
+
+/** 子任务默认自动放行（设置 → Agent 续跑设置 · 2026-12-19；默认开，可关）。 */
+function autoApproveDefault() {
+  try { return subagentAutoApproveEnabled(loadConfig()) } catch { return true }
+}
+
+/** 这一步待确认动作要不要由程序放行：显式 true / 没写且设置开 / 本身只读。 */
+function autoOkFor(task, pend, autoOn) {
+  if (task?.autoApprove === true) return true
+  if (task?.autoApprove === false) return String(pend?.kind || '') === 'read'
+  return autoOn || String(pend?.kind || '') === 'read'
+}
+
+/** 把 task.member 解析成专家团成员角色（车道里用它的角色 SOP 当人设）。 */
+async function memberRoleOf(projectId, task) {
+  const want = String(task?.member ?? '').trim()
+  if (!want) return null
+  try {
+    const { activeExpertPackage } = await import('../experts/index.js')
+    const { findMember } = await import('../experts/runtime.js')
+    // readProject 是同步函数（其它地方 await 它也能用）；这里不能用 .catch 链。
+    let proj = null
+    try { proj = await readProject(projectId) } catch { proj = null }
+    const mode = proj?.mode === 'novel' ? 'novel' : 'drama'
+    const pkg = activeExpertPackage(mode)
+    const m = pkg ? findMember(pkg, want) : null
+    if (!pkg || !m) return null
+    return { pkg: { id: pkg.id, name: pkg.name, displayName: pkg.displayName }, member: m, mode }
+  } catch (e) {
+    console.warn('[isolate] 成员角色没加载上：', e?.message || e)
+    return null
+  }
+}
 
 /** 裁一句话：子任务的结论要进 project.json，别让它把文件撑爆。 */
 const clip = (s, n) => {
@@ -99,16 +134,20 @@ export async function runIsolated(task, { onEvent, depth = 1, reuseProject = nul
           `读正文、改蓝图、建角色、埋线索这类必须动那本书的活，不要硬试，直接回一句「这活得主对话自己干」并说明原因；\n` +
           `只做能在这个临时项目里独立完成的部分（查资料、写方案、做分析、跑计算）。\n\n`
     const text = where + (goal ? `${brief}\n\n什么算做完：${goal}` : brief)
+    // 专家团成员：task.member 指定的成员在这条车道里以他的角色 SOP 运行（2026-12-19）。
+    const memberRole = await memberRoleOf(id, task)
+    const autoOn = autoApproveDefault()
     // 车道：它这轮的历史与模式写进 project.agent.lanes[<lane>]，主对话那条不受影响。
     const run = async () => {
       // 模式跟主对话一致（用户 m37255）：主对话是「每步问我」，子任务也会停在待确认上。
       //
-      // 但**不再默认替人点头**（2026-12-08 审计）。以前这里遇到 need-confirm 就
-      // 自动 agentApprove，最多 30 次 —— 等于「派个子任务」可以绕过主界面的审批档位，
-      // 直接执行付费出图、覆盖正文、删文件这类动作，而人只看到一句「自动放行了 N 次」。
-      //
-      // 现在的规矩：只有派活方显式写了 autoApprove:true（或该动作本身是只读）才自动放行；
-      // 其余情况停下来，把待确认的动作原样带回主对话，由人决定。
+      // 子任务内部待确认动作是否自动放行（2026-12-19 起）：
+      //   · 设置 agent.subagentAutoApprove 默认开（用户要求「子任务默认自动放行」）：
+      //     子任务遇到需要确认的写操作/生成时自动放行（最多 30 次）；
+      //   · 设置关掉，或派活时显式写了 autoApprove:false → 回到老规矩：停下来把待确认的
+      //     动作原样带回主对话，由人决定（只读动作始终放行）；
+      //   · 派活时显式写 autoApprove:true 的永远放行。
+      // 注意：派活这个动作本身仍受主对话的审批档位（policy.js）管 —— 这里只管派出去之后。
       // steps 是子任务的真实预算：主循环默认 maxSteps=0（不限），不把它显式传下去，
       // 「40 步预算」就只是记录里的一行字，子任务实际可以一直跑。
       // 0 = 不限步数：不传 stepLimit，由主循环自己的设置决定。
@@ -120,7 +159,7 @@ export async function runIsolated(task, { onEvent, depth = 1, reuseProject = nul
       while (r?.action === 'need-confirm') {
         if (signal?.aborted) break
         const pend = r.pending || {}
-        const autoOk = task?.autoApprove === true || String(pend.kind || '') === 'read'
+        const autoOk = autoOkFor(task, pend, autoOn)
         if (!autoOk) { blocked = pend; break }
         approvals += 1
         if (approvals > 30) break
@@ -129,7 +168,8 @@ export async function runIsolated(task, { onEvent, depth = 1, reuseProject = nul
       const state = await readAgentState(id)
       return { r, state, approvals, blocked }
     }
-    const { r: res, state: st, approvals, blocked } = lane ? await withLane(lane, run) : await run()
+    const runAs = () => withMemberRole(memberRole, run)
+    const { r: res, state: st, approvals, blocked } = lane ? await withLane(lane, runAs) : await runAs()
     const used = st.history
       .filter((h) => h.role === 'tool' && h.tool)
       .map((h) => h.tool)
@@ -149,11 +189,12 @@ export async function runIsolated(task, { onEvent, depth = 1, reuseProject = nul
 
     const cancelled = Boolean(signal?.aborted) || res?.action === 'aborted'
     const notes = []
-    if (approvals) notes.push(`（模式跟主对话一致，中间有 ${approvals} 次待确认由程序自动放行。）`)
+    if (approvals) notes.push(`（中间有 ${approvals} 次待确认由程序自动放行：子任务默认自动放行，可在 设置 → Agent 续跑设置 里关掉。）`)
     if (blocked) {
       notes.push(
         `（停下来等你点头：它想「${blocked.label || blocked.tool || '继续下一步'}」，` +
-        `这一步 ${blocked.kind || 'write'} 级，子任务不替你批准。到主对话点「确认」或先改成候选模式再派。）`,
+        `这一步 ${blocked.kind || 'write'} 级。子任务默认自动放行已在设置里关掉、或本次派活写了 autoApprove:false，` +
+        '所以它没有替你批准。到主对话点「确认」或先改成候选模式再派。）',
       )
     }
     if (cancelled) notes.push('（已停止：收到取消信号，做到哪算哪，已发生的写入不撤回。）')
@@ -213,6 +254,8 @@ export async function resumeIsolated(task, { onEvent, signal = null } = {}) {
   const relay = (e) => {
     try { onEvent?.(e) } catch { /* 转发失败不连坐 */ }
   }
+  const autoOn = autoApproveDefault()
+  const memberRole = await memberRoleOf(projectId, task)
 
   const run = async () => {
     const before = await readAgentState(projectId)
@@ -228,7 +271,7 @@ export async function resumeIsolated(task, { onEvent, signal = null } = {}) {
     while (r?.action === 'need-confirm') {
       if (signal?.aborted) break
       const pend = r.pending || {}
-      const autoOk = task?.autoApprove === true || String(pend.kind || '') === 'read'
+      const autoOk = autoOkFor(task, pend, autoOn)
       if (!autoOk) { blocked = pend; break }
       approvals += 1
       if (approvals > 30) break
@@ -238,7 +281,7 @@ export async function resumeIsolated(task, { onEvent, signal = null } = {}) {
   }
 
   try {
-    const { r: res, state: st, approvals, blocked } = await withLane(lane, run)
+    const { r: res, state: st, approvals, blocked } = await withLane(lane, () => withMemberRole(memberRole, run))
     const cancelled = Boolean(signal?.aborted) || res?.action === 'aborted'
     const said = [...(st.history || [])].reverse().find((h) => h.role === 'assistant' && String(h.text ?? '').trim())
     const summary = clip(String(said?.text ?? res?.text ?? '').trim(), 4000) || '（接着跑完了，但没留下结论）'

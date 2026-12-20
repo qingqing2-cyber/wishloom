@@ -5,7 +5,7 @@ const fs = require('fs');
 const { loadStyleWhitelist, maskStyleText } = require('./style-whitelist.js');
 const path = require('path');
 
-const USAGE = `Usage: node check-ai-patterns.js [--check] [--json] [--mode=auto|long|short] [--fail-on=blocking|review_required|all] [--respect-skip] <file...>
+const USAGE = `Usage: node check-ai-patterns.js [--check] [--json] [--mode=auto|long|short] [--fail-on=blocking|review_required|all] [--ack <rule-id>:<理由>] [--respect-skip] <file...>
        node check-ai-patterns.js --list-review-classes
 
 Detect high-risk AI-flavor prose patterns that need human rewrite:
@@ -42,6 +42,7 @@ Book-local .deslop-whitelist literal spans are excluded from style scanning (no 
 Each finding carries severity: review_required for high-risk stylistic patterns (not-is-comparison / em-dash / voice-contrast / negation-parade / reverse-not-is / trailer-ending / trailer-summary), where single/low-count hits of rhetorical patterns (or moderate narration em-dash density, and all short-mode narration em-dash density) downgrade to semantic advisory and high-density clusters (or long-mode dense narration em-dash / trailer-summary) require explicit review-and-ack. This is a local style/readability soft-gate, not an AIGC detector score; functional human text can be kept with explicit acknowledgement instead of hard-blocked.
 或 advisory (period-stutter / long-paragraph / micro-action-tic / negation-pair-tic / stock-reaction-tic / action-list-tic / abstract-summary-tic / cliche-density-tic / metaphor-density-tic / reasoning-chain-tic / system-notice-formality-tic / overcompressed-prose-tic / low-connective-density-tic / idle-prop-decoration-tic / quote-emphasis-tic / formulaic-parallelism / ellipsis-density-tic / exclamation-density-tic / dramatic-cliche-tic / romance-cliche-tic / short-plastic-reaction-tic / staccato-paragraph-tic，是提示，justified 的长推理/氛围段可保留)。
 --fail-on=blocking 只在出现 hard blocking finding 时退出 1（当前风格规则均为 review_required/advisory，故返回 0）；--fail-on=review_required 在出现 blocking 或 review_required finding 时退出 1（阻断门禁请加 --fail-on=review_required）；默认 --fail-on=all 有任何 finding 即退出 1。
+--ack <rule-id>:<理由> 认可并保留某类 review_required 命中（rule-id 即输出里的 type，如 em-dash / voice-contrast；可多次传）：该类命中降为 advisory 并标 acked（理由随行）；blocking 不可用 --ack 豁免。
 Each finding also carries review: mechanical（表面形态确定、就地改写或确认保留即可）或 semantic（可能承担叙事功能，需读上下文判断是否保留）；review_required / blocking 一律 mechanical。--list-review-classes 输出完整分类表（JSON）。
 HTML comments (<!-- ... -->, e.g. the 去味:跳过 exemption marker) are metadata, not prose, and are never scanned.
 
@@ -487,6 +488,7 @@ const options = {
   failOn: 'all',
   mode: 'auto',
   respectSkip: false,
+  ack: new Map(),
 };
 
 for (let i = 2; i < process.argv.length; i += 1) {
@@ -495,6 +497,11 @@ for (let i = 2; i < process.argv.length; i += 1) {
     // Accepted for symmetry with normalize-punctuation.js; detection is always check-only.
   } else if (arg === '--respect-skip') {
     options.respectSkip = true;
+  } else if (arg === '--ack' || arg.startsWith('--ack=')) {
+    const raw = arg === '--ack' ? process.argv[++i] : arg.slice('--ack='.length);
+    const m = /^([a-z0-9-]+):(.+)$/.exec(String(raw || '').trim());
+    if (!m) die("--ack must be '<rule-id>:<理由>' (e.g. --ack em-dash:剧情需要保留这一处破折号)");
+    options.ack.set(m[1], m[2].trim());
   } else if (arg === '--list-review-classes') {
     process.stdout.write(`${JSON.stringify(REVIEW_CLASSES, null, 2)}\n`);
     process.exit(0);
@@ -575,6 +582,9 @@ for (const file of options.files) {
     const row = { file, ...finding, review: finding.review || baseReview };
     if (exempt && (row.severity === 'blocking' || row.severity === 'review_required')) {
       return { ...row, severity: 'advisory', exempted: '去味:跳过' };
+    }
+    if (row.severity === 'review_required' && options.ack.has(row.type)) {
+      return { ...row, severity: 'advisory', acked: `${row.type}:${options.ack.get(row.type)}` };
     }
     return row;
   });

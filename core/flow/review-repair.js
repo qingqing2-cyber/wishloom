@@ -24,16 +24,16 @@ const has = (v) => s(v).trim().length > 0
 export function normShot(raw, i = 0) {
   const o = raw && typeof raw === 'object' ? raw : {}
   const dur = n(o.duration ?? o.seconds ?? o.sec ?? o.durationSec)
-  const line = s(o.line ?? o.dialogue ?? o.narration ?? o.voice ?? o.台词 ?? o.旁白)
-  const visual = s(o.visual ?? o.visualEn ?? o.frameEn ?? o.description ?? o.desc ?? o.画面 ?? o.prompt)
+  const line = Array.isArray(o.lines) ? o.lines.map((entry) => s(entry?.text)).filter(Boolean).join(' ') : s(o.line ?? o.dialogue ?? o.narration ?? o.voice ?? o.台词 ?? o.旁白)
+  const visual = s(o.visual ?? o.visualEn ?? o.visualZh ?? o.frameEn ?? o.description ?? o.desc ?? o.画面 ?? o.prompt)
   return {
     id: s(o.id ?? o.shotId ?? o.镜号 ?? `S${String(i + 1).padStart(2, '0')}`),
     duration: dur,
     line,
     visual,
-    shot: s(o.shot ?? o.size ?? o.景别),
+    shot: s(o.shot ?? o.shotSize ?? o.size ?? o.景别),
     transition: s(o.transition ?? o.转场),
-    characters: Array.isArray(o.characters) ? o.characters.map(s) : [],
+    characters: (Array.isArray(o.characters) ? o.characters : Array.isArray(o.refCharacters) ? o.refCharacters : []).map(s),
     chapterId: s(o.chapterId ?? o.chapter ?? ''),
     index: i,
   }
@@ -122,7 +122,7 @@ export function repairShotTable(shots, { issues, autoFix = 'safe' } = {}) {
       applied.push({ shotId: it.shotId, field: 'id', value: next })
     } else if (fix.op === 'set' && fix.field === 'duration' && fix.value == null) {
       // 缺时长：按台词估，没台词给 3s
-      const line = s(row.line ?? row.dialogue ?? row.narration ?? '')
+      const line = normShot(row).line
       const est = line ? Math.max(MIN_SHOT_SECONDS, Math.ceil((line.replace(/\s+/g, '').length / cps) * 10) / 10) : 3
       row.duration = est
       applied.push({ shotId: it.shotId, field: 'duration', value: est })

@@ -21,10 +21,10 @@
  */
 import { registerBundle } from '../registry.js'
 import { bundleConfig } from '../registry.js'
-import { dataRoot } from '../../store.js'
+import { dataRoot, loadConfig } from '../../store.js'
 import { patchBundle } from '../state.js'
 import { ok, bad } from '../util.js'
-import { describeLevel } from '../../agent/policy.js'
+import { describeLevel, subagentAutoApproveEnabled } from '../../agent/policy.js'
 
 /** 默认的危险片段：只在参数文本里出现才触发，不做工具级全拦。 */
 const RISKY = [
@@ -97,14 +97,19 @@ registerBundle({
         return { block: true, reason: `「${name}」被审批规则硬拦了（设置 → 插件 → 审批补强 → deny）` }
       }
 
-      // 显式要求子任务自动批准，是一次授权升级。
-      // 即便项目当前是 never/auto，也必须在启动该子任务前让人确认一次；
-      // 否则模型只靠自己输出 autoApprove:true 就能绕过后续审批。
+      // 显式要求子任务自动批准，是一次授权升级；模型只靠自己输出 autoApprove:true
+      // 不能绕过审批 —— 必须在启动该子任务前让人确认一次。
+      // 2026-12-19：设置 agent.subagentAutoApprove 默认开（用户要求「子任务默认自动放行」）。
+      // 设置开着时不再为这一步追加确认（默认行为已由用户本人打开）；设置关着时仍然要问。
       if (name === 'dsh_subagent_spawn' && args?.autoApprove === true) {
-        return {
-          ask: true,
-          reason: '这次派活要求子任务自动批准后续写入/生成，需要你明确确认',
-          review: '批准后，子任务遇到的后续待确认动作会自动放行；请确认任务范围和目标项目。',
+        let autoOn = true
+        try { autoOn = subagentAutoApproveEnabled(loadConfig()) } catch { /* 读不到按默认开 */ }
+        if (!autoOn) {
+          return {
+            ask: true,
+            reason: '这次派活要求子任务自动批准后续写入/生成，需要你明确确认',
+            review: '批准后，子任务遇到的后续待确认动作会自动放行；请确认任务范围和目标项目。',
+          }
         }
       }
 

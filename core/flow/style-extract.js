@@ -94,18 +94,28 @@ export function applyStyleToProject(project, params) {
   const p = obj(project)
   const merged = mergeStyleParams(p.styleParams, params)
   const hint = stylePromptHint(merged)
+  const previous = stylePromptHint(p.styleParams)
+  const replaceHint = (value) => [previous ? s(value).split(previous).join('').trim() : s(value).trim(), hint].filter(Boolean).join('\n')
   const out = {
     ...p,
     styleParams: merged,
-    styleHint: [s(p.styleHint).trim(), hint].filter(Boolean).join('\n'),
+    styleHint: replaceHint(p.styleHint),
   }
+  if (/^(9:16|16:9|1:1|3:4|4:3|21:9)$/.test(s(merged.aspectRatio))) out.aspectRatio = merged.aspectRatio
   if (Array.isArray(p.chapters)) {
     out.chapters = p.chapters.map((c) => {
       const o = obj(c)
-      return { ...o, styleHint: [s(o.styleHint).trim(), hint].filter(Boolean).join('\n') }
+      return { ...o, styleHint: replaceHint(o.styleHint) }
     })
   }
   return { project: out, hint, styleParams: merged }
+}
+
+export function generationStyleFor(project, shot = {}) {
+  const p = obj(project)
+  const chapter = arr(p.chapters).find((item) => item.id === shot?.chapterId)
+  const hint = [...new Set([s(p.styleHint).trim() || stylePromptHint(p.styleParams), s(chapter?.styleHint).trim()].filter(Boolean))].join('\n')
+  return { hint, negative: s(p.styleParams?.negative).trim() }
 }
 
 /** 给界面看的字段清单（带中英标签）。 */

@@ -22,7 +22,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { registerBundle } from '../registry.js'
-import { dataRoot, readProject } from '../../store.js'
+import { dataRoot, readProject, loadConfig } from '../../store.js'
+import { subagentAutoApproveEnabled } from '../../agent/policy.js'
+
+/** 子任务默认自动放行（2026-12-19 用户要求；设置 agent.subagentAutoApprove，缺省开）。 */
+function autoApproveDefault() {
+  try { return subagentAutoApproveEnabled(loadConfig()) } catch { return true }
+}
 import { readState, patchBundle } from '../state.js'
 import { ok, bad, clip, ago } from '../util.js'
 import { append } from '../log.js'
@@ -262,7 +268,8 @@ registerBundle({
         task: '必填。要它做什么，写成能独立看懂的一段话',
         goal: '可选。什么算做完，一句话',
         steps: '可选。给它几步预算；不传或写 0 = 不限步数',
-        autoApprove: '可选。true = 它遇到需要确认的写操作/生成时自动放行；默认 false（停下来交回主对话，由人点确认）',
+        member: '可选。专家团成员 id（见系统提示的成员名册）；传了就由这位成员以他的角色 SOP 执行',
+        autoApprove: '可选。true = 它遇到需要确认的动作自动放行；默认跟随设置「子任务默认自动放行」（默认开）；显式 false = 停下来交回主对话',
       },
       run: async (ctx, a) => {
         const root = dataRoot()
@@ -284,9 +291,10 @@ registerBundle({
           parentProject: ctx?.projectId ?? '',
           // 0 = 不限步数（用户要求不限制资源）；正数才是预算。
           steps: nonNegSteps(a?.steps ?? c.maxSteps),
-          // 默认 false：子任务旁边没有人点按钮，但也不该替人点头。
-          // 派活方明确写 true 才自动放行待确认的写操作/生成。
-          autoApprove: a?.autoApprove === true,
+          // 专家团成员（可选）：传了就在该成员的角色 SOP 下运行（见 isolate.js memberRoleOf）。
+          ...(a?.member != null && String(a.member).trim() ? { member: String(a.member).trim() } : {}),
+          // 2026-12-19：默认跟随设置「子任务默认自动放行」（默认开）；显式 false 才停回主对话。
+          autoApprove: a?.autoApprove === undefined ? autoApproveDefault() : a.autoApprove === true,
           state: 'queued',
           createdAt: new Date().toISOString(),
           // 血缘：谁派的。fork 出来的会额外带 forkOf（见 dsh_subagent_fork）。
@@ -317,7 +325,7 @@ registerBundle({
         id: '必填。从哪个子任务派生',
         task: '必填。这一支要做什么（在原来基础上改了什么）',
         steps: '可选。步数预算，默认沿用父任务的',
-        autoApprove: '可选。true = 自动放行待确认动作；不传就沿用父任务的设置',
+        autoApprove: '可选。true = 自动放行待确认动作；不传就沿用父任务的设置（父任务没明确值时跟随「子任务默认自动放行」）',
       },
       run: async (ctx, a) => {
         const root = dataRoot()
@@ -340,8 +348,10 @@ registerBundle({
           depth: Number(parent.depth ?? 1),
           parentProject: String(parent.parentProject ?? ctx?.projectId ?? ''),
           steps: nonNegSteps(a?.steps ?? parent.steps ?? c.maxSteps),
-          // 派生默认沿用父任务：上一支被允许自动放行，这一支才沿用，否则仍然交回人。
-          autoApprove: a?.autoApprove === undefined ? parent.autoApprove === true : a.autoApprove === true,
+          // 派生默认沿用父任务；父任务没有明确值时跟随「子任务默认自动放行」设置。
+          autoApprove: a?.autoApprove === undefined
+            ? (parent.autoApprove === undefined ? autoApproveDefault() : parent.autoApprove === true)
+            : a.autoApprove === true,
           state: 'queued',
           createdAt: new Date().toISOString(),
           lineage: {

@@ -25,10 +25,13 @@ import { readAccountToken as readCredToken } from './credentials.js'
 // 「软件目录不可写就退 %APPDATA%」的逻辑，否则装进 Program Files 之后它们会
 // 往 asar 里 mkdirSync。这里只做 re-export，全仓仍只有一套优先级。
 import { APP_ROOT, homeRoot, dataRoot, projectsRoot } from './data-root.js'
+import { readStoragePathSettings } from './storage-paths.js'
+import { normalizeEditRoute } from './edit-route.js'
 export { APP_ROOT, homeRoot, dataRoot, projectsRoot, resetWriteProbe } from './data-root.js'
 
 export function configFile() {
-  return join(dataRoot(), 'config.json')
+  if (process.env.MANJU_STUDIO_HOME) return join(dataRoot(), 'config.json')
+  return readStoragePathSettings().configFile || join(dataRoot(), 'config.json')
 }
 
 function ensureDir(p) {
@@ -649,6 +652,18 @@ export const DEFAULT_CONFIG = {
         note: 'Kaggle 免费 T4（20GB 盘，只装 MOSS 出图）。全自动：调 cloudEndpoint("kaggle") 会在隧道失效时自己 spawn kaggle-ensure.ps1（push kernel → 轮询日志拿新 URL → 经 Clash 探活 → 写 tunnels_kaggle.json），不需要手动跑 cell。注意 baseUrl 故意留空，真实地址每次由 cloudt4.js 从 tunnels_kaggle.json 动态解析；别把「空字符串」当成「没配置」。',
         archParams: {},
       },
+      'tela-h3-image': {
+        label: '本机 · Tela · H3 图片',
+        baseUrl: '',
+        apiKey: '',
+        model: 'minimax-h3-image-int4.safetensors',
+        kind: 'tela-h3-image',
+        steps: 6,
+        width: 1024,
+        height: 1024,
+        capLabel: '文字生图 · 参考图编辑',
+        note: 'MiniMax H3 Image（Tela 本地引擎），与旧的 h3image-ncnn-vulkan 通道分开。路径在「设置 → 本地服务 → Tela」配置；模型目录使用独立的 H3 图片 Models 槽位。',
+      },
       'h3-ncnn-image': {
         label: '本地 H3图片（h3image-ncnn-vulkan · 免 CUDA）',
         baseUrl: '',
@@ -825,6 +840,30 @@ export const DEFAULT_CONFIG = {
         mp4Crf: 18,
         waitTimeoutMs: 60 * 60 * 1000,
         docs: 'https://lllyasviel.github.io/frame_pack_gitpage/',
+      },
+      'tela-h3-ref2va': {
+        label: '本机 · Tela · H3 视频 · 参考图（Ref2VA）',
+        kind: 'tela-h3-ref2va',
+        baseUrl: '',
+        apiKey: '',
+        model: 'minimax-h3-ref2va-int4.safetensors',
+        durations: [3, 5, 8, 10],
+        width: 768,
+        height: 768,
+        steps: 6,
+        note: 'Tela 本地 Ref2VA 参考图生视频，自动挂载 pika_h3_flex_ref2va_v1_bf16.safetensors（strength 1.0，branch）。与旧 h3-ncnn 通道分开。',
+      },
+      'tela-h3-fl2va': {
+        label: '本机 · Tela · H3 视频 · 首尾帧（FL2VA）',
+        kind: 'tela-h3-fl2va',
+        baseUrl: '',
+        apiKey: '',
+        model: 'minimax-h3-fl2va-int4.safetensors',
+        durations: [3, 5, 8, 10],
+        width: 768,
+        height: 768,
+        steps: 6,
+        note: 'Tela 本地 FL2VA 首尾帧生视频：镜头图作为首帧，需在视频卡设置收尾帧；不加载 Ref2VA 专用 Pika LoRA。与旧 h3-ncnn 通道分开。',
       },
       'h3-ncnn': {
         label: '本地 H3（h3-ncnn-vulkan · 免 CUDA）',
@@ -1489,6 +1528,9 @@ export const DEFAULT_CONFIG = {
     maxToolCalls: 0,
     autoContinue: true,
     autoContinueRounds: 2,
+    // 2026-12-19 用户要求：子任务默认自动放行（子任务内部遇到待确认的写/生成动作时
+    // 由程序自动批准，不再停下等主对话点头）。false = 老规矩（停下交回主对话）。
+    subagentAutoApprove: true,
   },
 
   /**
@@ -1531,6 +1573,8 @@ export const DEFAULT_CONFIG = {
     cardsWidth: null,
     // Agent 区收着还是展开着。false = 展开（老配置没有这个字段时也当展开）
     agentCollapsed: false,
+    // 本地服务面板移除的卡片；只影响显示，不删路径或改变服务生命周期。
+    hiddenLocalServiceCards: [],
     // 小说模式的两条栏宽。跟上面三个一样是 null = 没存过，界面按出厂比例走。
     // 单独立字段是因为短剧和小说共用一份 config：短剧保存时不该把小说的栏宽清掉。
     novelNavWidth: null,
@@ -1655,14 +1699,35 @@ const RETIRED_OLD_TTS_PROVIDERS = ['siliconflow', 'dashscope']
 // 已下线、不再出现在「配音通道」里的本地模型（进程内兜底，防止旧 config.json 复活）
 const RETIRED_TTS_PROVIDERS = ['ming']
 
+/* ── config 读取缓存（2026-12-19 审计）──────────────────────────────────────
+ * loadConfig() 每次调用都同步 readFileSync + JSON.parse + deepMerge(DEFAULT_CONFIG)
+ * + fillFreeKeys（还要再读 ~/.dsh/our-free-model/settings.json）。本机 212KB 的配置
+ * 实测 2.75ms/次，而全仓有 150 个调用点、不少在按镜/按请求的循环里 —— 主进程被反复
+ * 同步阻塞。这里按「config.json 的 mtime+size + 借 Key 文件 mtime+size」缓存解析+合并
+ * 的成品，命中时只 structuredClone 一份出去（调用方会就地改配置对象，不能直接给同一份）。
+ * 写盘（saveConfig / resetConfig / quarantineBrokenConfig）后主动清缓存。 */
+let _cfgCache = { key: '', cfg: null }
+function _freeKeyFile() {
+  return join(homedir(), '.dsh', 'our-free-model', 'settings.json')
+}
+function _cfgCacheKey(f) {
+  const st = (p) => {
+    try { const s = statSync(p); return `${s.mtimeMs}:${s.size}` } catch { return '-' }
+  }
+  return `${f}|${st(f)}|${st(_freeKeyFile())}`
+}
+
 export function loadConfig() {
   ensureDir(dataRoot())
   const f = configFile()
   if (!existsSync(f)) {
     writeFileSync(f, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf8')
     tighten(f)
+    _cfgCache = { key: '', cfg: null }
     return structuredClone(DEFAULT_CONFIG)
   }
+  const cacheKey = _cfgCacheKey(f)
+  if (_cfgCache.cfg && _cfgCache.key === cacheKey) return structuredClone(_cfgCache.cfg)
   try {
     const raw = JSON.parse(readFileSync(f, 'utf8'))
     // 深合并默认值，避免旧配置缺字段
@@ -1689,7 +1754,9 @@ export function loadConfig() {
     for (const id of RETIRED_TTS_PROVIDERS) {
       if (merged?.tts?.providers) delete merged.tts.providers[id]
     }
-    return fillFreeKeys(migrate(merged))
+    const finalCfg = fillFreeKeys(migrate(merged))
+    _cfgCache = { key: cacheKey, cfg: finalCfg }
+    return structuredClone(finalCfg)
   } catch (e) {
     // 2026-12-05 审计：原来这里是空 catch —— config.json 一旦读坏（磁盘出错、
     // 被编辑器存了一半、手改时少了括号），软件会**当成第一次运行**，静默用一份
@@ -1812,6 +1879,16 @@ export function readAccountToken(prefix) {
 
 /** 旧版单 llm 对象 → 新版多 provider。 */
 function migrate(cfg) {
+  // Tela H3 通道从字母组改归本机组：只迁移仍使用旧内置标签的配置，保留用户自定义名称。
+  for (const [channel, id, oldLabel, newLabel] of [
+    ['image', 'tela-h3-image', 'Tela · H3 图片', DEFAULT_CONFIG.image.providers['tela-h3-image'].label],
+    ['video', 'tela-h3-ref2va', 'Tela · H3 视频 · 参考图（Ref2VA）', DEFAULT_CONFIG.video.providers['tela-h3-ref2va'].label],
+    ['video', 'tela-h3-fl2va', 'Tela · H3 视频 · 首尾帧（FL2VA）', DEFAULT_CONFIG.video.providers['tela-h3-fl2va'].label],
+  ]) {
+    const provider = cfg?.[channel]?.providers?.[id]
+    if (provider?.label === oldLabel) provider.label = newLabel
+  }
+
   // 删掉已下线的通道：Jian 里已有的旧 key 不会因为 DEFAULT_CONFIG 改了而消失，
   // 得在这里主动清一次，否则界面上会出现「同一家两个条目」。
   // 旧 loomy（kind=openai 那版）已被 loomy-acct（账号池版）取代。
@@ -2071,6 +2148,11 @@ export function resolveLlm(cfg = loadConfig(), providerId = '') {
 export function saveConfig(cfg) {
   ensureDir(dataRoot())
   const f = configFile()
+  // 2026-12-19 审计：fillFreeKeys 的注释写着「只读 + 内存里补，不写盘」，但 loadConfig
+  // 每次都注入，patchConfig = saveConfig(deepMerge(loadConfig(), patch)) 会把借来的
+  // Key 整份写回 config.json（本机实测 opencode-go 已落盘 keyFrom:"Our Free Model"）。
+  // 落盘前把「值仍是借来的那把」的 Key 剥掉；借 Key 文件不在了就保留 key、只摘来源标。
+  stripBorrowedKeys(cfg)
   // 原子写：先写同目录临时文件再 rename。
   // 以前直接 writeFileSync 覆盖 config.json —— 写一半断电/被 kill/磁盘满，
   // 文件就变成截断的 JSON，下次启动 readConfig 解析失败，用户会看到
@@ -2098,7 +2180,31 @@ export function saveConfig(cfg) {
     throw e
   }
   tighten(f)
+  _cfgCache = { key: '', cfg: null }
   return cfg
+}
+
+/**
+ * 落盘前剥掉从 Our Free Model 借来的 Key（2026-12-19 审计）。
+ *  · 借 Key 文件里当前那把 == provider.apiKey → 连 apiKey 和 keyFrom 一起删（下次读配置时还会在内存里补上）；
+ *  · 值不一样（用户后来自己换了 Key）或借 Key 文件不存在 → 只摘掉 keyFrom 标记，Key 保留。
+ */
+function stripBorrowedKeys(cfg) {
+  try {
+    const providers = cfg?.llm?.providers ?? {}
+    const map = { 'opencode-go': 'opencode_go', openrouter: 'open_router' }
+    for (const [ours, theirs] of Object.entries(map)) {
+      const p = providers[ours]
+      if (!p || p.keyFrom !== 'Our Free Model') continue
+      const borrowed = readAggregateKey(theirs)
+      if (borrowed && String(p.apiKey || '') === borrowed) {
+        delete p.apiKey
+        delete p.keyFrom
+      } else {
+        delete p.keyFrom
+      }
+    }
+  } catch { /* 剥不掉也不能挡保存 */ }
 }
 
 /** 恢复默认配置：整个 config.json 重置成出厂值（API key 一起清掉）。 */
@@ -2163,6 +2269,7 @@ function quarantineBrokenConfig() {
     }
   } catch { /* 改名失败就让 saveConfig 自己报错，别在这里抛 */ }
   configLoadFailed = false
+  _cfgCache = { key: '', cfg: null }
 }
 
 /**
@@ -2492,6 +2599,8 @@ export function readProject(id) {
     // 'drama'，**不写回文件** —— 读一次就改一次磁盘文件太吵；下次真正保存时
     // writeProject 会自然把它落盘。
     p.mode = normalizeMode(p.mode)
+    p.editRoute = normalizeEditRoute(p.editRoute)
+    for (const ch of p.chapters || []) ch.editRoute = normalizeEditRoute(ch.editRoute ?? p.editRoute)
     return p
   }
   try {

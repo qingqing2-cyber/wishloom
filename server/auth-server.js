@@ -282,6 +282,8 @@ const SESSION_MS = Number(CFG.sessionDays || 30) * 86400_000
 function issueSession(userId) {
   const token = crypto.randomBytes(32).toString('base64url')
   const t = now()
+  // 顺手清掉已过期的会话行，免得 sessions 表只增不减（2026-12-19 审计）。
+  try { db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(t) } catch { /* 清理失败不影响发号 */ }
   db.prepare(
     'INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen) VALUES (?,?,?,?,?)'
   ).run(sha256(token), userId, t, t + SESSION_MS, t)
@@ -409,8 +411,11 @@ route('POST', '/auth/code', async ({ body, req }) => {
   }
   // 重设密码：邮箱不存在时**照样返回成功**，不发信。
   // 否则任何人都能用这个接口批量试出「哪些邮箱在许愿台注册过」。
+  // 响应体也必须和「真发了」完全一致（sent:true）—— 之前回 sent:false，
+  // 等于换了个字段把存在性又漏出去了（2026-12-19 审计）。
   if (purpose === 'reset' && !exists) {
-    return { ok: true, sent: false }
+    const via = CFG.mail.transport === 'smtp' && CFG.mail.smtp?.host ? 'smtp' : 'console'
+    return { ok: true, sent: true, via }
   }
   const r = await sendCode(email, purpose)
   return { ok: true, sent: true, via: r.via, devCode: r.devCode }
@@ -537,6 +542,12 @@ const MIME = {
 // 下载埋点落这里（同目录 data/stats.json，跟 auth.db 一个家）
 const STATS_FILE = path.join(DATA_DIR, 'stats.json')
 
+/** 埋点文件名的合法形状：只留字母数字、中文、点、下划线和连字符，最多 120 字。 */
+function safeTrackFile(raw) {
+  const base = String(raw || '').replace(/^.*[\\/]/, '').slice(0, 120)
+  return base.replace(/[^0-9A-Za-z._\-\u4e00-\u9fff]/g, '_').replace(/^\.+/, '')
+}
+
 function bumpDownload(file) {
   try {
     const now = Date.now()
@@ -545,6 +556,8 @@ function bumpDownload(file) {
     try { s = { ...s, ...JSON.parse(fs.readFileSync(STATS_FILE, 'utf8')) } } catch { /* 还没有 */ }
     s.total = Number(s.total) + 1
     s.byFile = s.byFile || {}
+    // byFile 的键数封顶：未鉴权的埋点接口不能让人把 stats.json 撑爆（2026-12-19 审计）。
+    if (!Object.prototype.hasOwnProperty.call(s.byFile, file) && Object.keys(s.byFile).length >= 200) file = '(other)'
     s.byFile[file] = Number(s.byFile[file] || 0) + 1
     s.byDay = s.byDay || {}
     s.byDay[today] = Number(s.byDay[today] || 0) + 1
@@ -560,10 +573,15 @@ function bumpDownload(file) {
   }
 }
 
-/** sendBeacon 发的 body 是纯文本，这里顺手解析 */
-async function readBeaconBody(req) {
+/** sendBeacon 发的 body 是纯文本，这里顺手解析。带 4KB 上限，防未鉴权接口被灌大包。 */
+async function readBeaconBody(req, limit = 4096) {
   const chunks = []
-  for await (const c of req) chunks.push(c)
+  let n = 0
+  for await (const c of req) {
+    n += c.length
+    if (n > limit) return {}
+    chunks.push(c)
+  }
   const raw = Buffer.concat(chunks).toString('utf8')
   if (!raw) return {}
   try { return JSON.parse(raw) } catch { return { event: raw } }
@@ -579,8 +597,10 @@ async function serveStatic(req, res, url) {
   // ---- 下载埋点 ----
   if (p === '/api/track-download') {
     if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'POST only' })
+    // 未鉴权接口：按 IP 限流，超了直接静默 204（不影响下载本身）。
+    if (!hit(`track:${ipOf(req)}`, 120, 60_000)) { res.writeHead(204); res.end(); return }
     const b = await readBeaconBody(req)
-    const file = String(b.file || b.event || '').replace(/^.*[\\/]/, '').slice(0, 120)
+    const file = safeTrackFile(b.file || b.event || '')
     if (file) bumpDownload(file)
     res.writeHead(204)
     res.end()
@@ -593,7 +613,11 @@ async function serveStatic(req, res, url) {
   // SITE_ROOT = D:/site 时，`D:/sitex/secret.txt` 也能通过（拼接后的兄弟目录）。
   // path.relative 之后以 `..` 开头或本身是绝对路径，才是真的跑到外面去了。
   // 另外 `path.normalize` 只做词法归一，软链能绕过词法边界 —— 所以再取一次 realpath 比对。
-  let file = path.join(SITE_ROOT, path.normalize(decodeURIComponent(rel)).replace(/^([/\\])+/, ''))
+  // 2026-12-19 审计：decodeURIComponent 遇到非法 % 序列会抛 URIError，一路冒成未捕获
+  // 异常把整个进程带走（GET /%E0%A4%A 即可复现）。先接住，坏编码当 404。
+  let decodedRel
+  try { decodedRel = decodeURIComponent(rel) } catch { return send404(res) }
+  let file = path.join(SITE_ROOT, path.normalize(decodedRel).replace(/^([/\\])+/, ''))
   const inside = (root, target) => {
     const relTo = path.relative(root, target)
     return relTo === '' || (!relTo.startsWith('..') && !path.isAbsolute(relTo))
@@ -626,6 +650,8 @@ async function serveStatic(req, res, url) {
   res.setHeader('content-type', type)
   res.setHeader('accept-ranges', 'none')
   res.setHeader('x-content-type-options', 'nosniff')
+  res.setHeader('x-frame-options', 'SAMEORIGIN')
+  res.setHeader('referrer-policy', 'strict-origin-when-cross-origin')
   // 安装包不缓存，保证统计与版本切换即时生效
   res.setHeader('cache-control', isDownload ? 'no-store' : 'public, max-age=3600')
 
@@ -697,7 +723,17 @@ const server = http.createServer(async (req, res) => {
   }
 
   // 从这里往下是「下载官网」：静态文件、404 页、下载埋点。没配 SITE_ROOT 就没有站。
-  if (SITE_ROOT) return serveStatic(req, res, url)
+  // serveStatic 是 async：外面必须接 .catch —— 任何漏出的 rejection 在这个 async
+  // 处理器里都是未捕获异常，Node 默认直接退出进程（2026-12-19 审计）。
+  if (SITE_ROOT) {
+    return serveStatic(req, res, url).catch((e) => {
+      console.warn('[static] 静态文件处理失败：', e?.message || e)
+      try {
+        if (!res.headersSent) send404(res)
+        else res.destroy()
+      } catch { /* 已经断开 */ }
+    })
+  }
   return json(res, 404, { ok: false, error: '没有这个接口' })
 })
 

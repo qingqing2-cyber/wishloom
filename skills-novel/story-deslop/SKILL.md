@@ -27,13 +27,13 @@ metadata: {"openclaw":{"source":"https://github.com/zenstory-ai/oh-story-claudec
 
 读取 [references/deslop-guide.md](references/deslop-guide.md)（含表达/用笔/故事三层方法、deslop-guide.md「按检测类别或问题限定范围」与 29 类脚本信号索引）；需核对具体词条时再查 [references/banned-words.md](references/banned-words.md)。通读本次正文并按需查相关前文/已定设计，不整读无关全书；资料缺失标明未知。多章时逐章跑完 Phase 1–4 再进下一章。
 
-本地正文先跑确定性预检（从本 skill 根执行，正文用绝对路径；`--mode=auto` 对 `正文.md` 自动走 short 模式，非 `正文.md` 的短篇文件传 `--mode=short`）：
+本地正文先跑确定性预检（从本 skill 根执行，正文用绝对路径；`--mode=auto` 仅在 `正文.md` 同目录存在 `设定.md` 或 `小节大纲.md` 时走 short 模式，否则走 long；非 `正文.md` 的短篇文件请显式传 `--mode=short`）：
 
 ```bash
 node scripts/check-ai-patterns.js --check --fail-on=review_required --mode=auto <正文文件...>
 ```
 
-脚本命中只是线索，零命中不替三层扫描。`review_required` 重点复核（优先改写，确属剧情需要可说明理由保留或登记白名单），`advisory` 回语境判断。文件前 6 行内有 `<!-- 去味:跳过 -->` 时仍照常去味：`review_required` 清零后删该行，未清零则保留并告知作者。
+脚本命中只是线索，零命中不替三层扫描。`review_required` 重点复核（优先改写，确属剧情需要可说明理由保留或登记白名单），`advisory` 回语境判断。文件前 6 行内有 `<!-- 去味:跳过 -->` 时**默认仍照常去味**（显式去味不豁免）：`review_required` 清零后删该行，未清零则保留并告知作者。只有自动化 / 钩子只想尊重作者已标跳过时才给 `check-ai-patterns.js` / `check-degeneration.js` 传 `--respect-skip`：带标记的文件里 `blocking` / `review_required` 降为 `advisory` 并标 `exempted: '去味:跳过'`，人类明确调用去味时不要传。
 
 ### Phase 2：定位问题与确定改法
 
@@ -85,7 +85,7 @@ node scripts/check-degeneration.js --check --fail-on=review_required <正文文�
 ```
 
 - 退出 1 为有 `review_required` 或 `blocking`，退出 2 为命令/文件错。
-- 句式与退化 `review_required`（含屏蔽拼音/作者元信息行）优先自然改写，确需保留可说明理由（长篇提交传 `--ack <rule-id>:<理由>`）或登记白名单；退化 `blocking`（复读/打转/截断/占位符/粗体残留/工程词）必须重写受损段再核对事实。
+- 句式与退化 `review_required`（含屏蔽拼音/作者元信息行）优先自然改写，确需保留可说明理由（长篇提交传 `--ack <rule-id>:<理由>`，`rule-id` 用输出里的 `type`，如 `em-dash`、`voice-contrast`、`censored-pinyin-leak`、`author-meta-header`；可多次传；命中降为 `advisory` 并标 `acked`）或登记白名单；退化 `blocking`（复读/打转/截断/占位符/粗体残留/工程词）必须重写受损段再核对事实，不能用 `--ack` 豁免。
 - 语义改完且无硬阻断后整理标点（完整去味跑脚本；局部修改只在范围内人工修）：
 
 ```bash

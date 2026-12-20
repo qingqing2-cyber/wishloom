@@ -19,7 +19,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import { existsSync as fsSyncExists } from 'node:fs'
-import { app, dialog, shell, nativeTheme, BrowserWindow } from 'electron'
+import { app, dialog, shell, nativeTheme, BrowserWindow, net } from 'electron'
 
 import * as store from './store.js'
 import * as memory from './memory.js'
@@ -31,6 +31,7 @@ import * as plugins from './plugins.js'
 import * as pluginMarket from './plugin-market.js'
 import * as presets from './agent-presets.js'
 import * as skillsPack from './skills-pack.js'
+import { skillDirs } from './agent/skills.js'
 import { startMcpHttp } from './mcp/local-server.js'
 
 /**
@@ -450,9 +451,29 @@ handle('skill:setScope', async (dir, scope) => {
 handle('skill:export', async (names, mode) => skillsPack.exportSkillPack(Array.isArray(names) && names.length ? names : null, { mode: mode || 'drama' }))
 handle('skill:import', async (text, opts) => skillsPack.importSkillPack(String(text ?? ''), opts || {}))
 handle('skill:inspect', async (text) => skillsPack.inspectSkillPack(String(text ?? '')))
-handle('skill:read', async (name, mode) =>
-  skillsPack.readSkillFiles(String(name ?? ''), skillsPack.installDir(String(mode ?? 'drama'))),
-)
+/**
+ * 读一个 skill 的全部文件给「查看」用。
+ * 不能只查本模式的 installDir —— 通用 skill（如 ffmpeg-skill / character-refs / session-handoff）
+ * 可能躺在另一侧的 skills-novel/ 或 skills/ 里，按模式只扫一边会返回 0 个文件（B9）。
+ * 按 skillDirs 的顺序把本模式 + 另一模式的目录都查一遍，第一个非空结果为准。
+ */
+handle('skill:read', async (name, mode) => {
+  const m = String(mode ?? 'drama')
+  const other = m === 'novel' ? 'drama' : 'novel'
+  const dirs = []
+  const seen = new Set()
+  for (const d of [...skillDirs(m), ...skillDirs(other)]) {
+    const key = path.resolve(d)
+    if (seen.has(key)) continue
+    seen.add(key)
+    dirs.push(d)
+  }
+  for (const d of dirs) {
+    const files = skillsPack.readSkillFiles(String(name ?? ''), d)
+    if (files.length) return files
+  }
+  return []
+})
 /**
  * 删 skill（设置页的删除模式）。逐个删，一个失败不影响其它 ——
  * 批量里只要有一个目录已经被人手删了，整批报错会让人以为全没删。
