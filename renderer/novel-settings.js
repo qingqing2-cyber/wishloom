@@ -154,7 +154,68 @@ function currentProjectId() {
 
 export function openSettings() {
   $('#drawer')?.classList.add('show')
-  loadAll().catch((e) => toast(`设置读不出来：${e.message}`, 'error'))
+  startNovelLiveFeed()
+  loadAll()
+    .catch((e) => toast(`设置读不出来：${e.message}`, 'error'))
+    .finally(() => { void refreshNovelLiveModels() })
+}
+
+/** 实时清单指纹（内容没变就不重画）。 */
+function novelLiveSigOf(snap) {
+  return Object.keys(snap || {})
+    .sort()
+    .map((k) => `${k}=${(snap[k]?.ids || []).join(',')}|${JSON.stringify(snap[k]?.labels || {})}`)
+    .join('||')
+}
+let novelLiveSig = ''
+let novelLiveUnsub = null
+let novelLiveBusy = false
+
+/**
+ * 主进程推来的实时清单（探活完 / magpie 账本变了）→ 更新缓存；设置页开着就重画文本模型。
+ * 2026-12-24：之前小说页完全没有这条监听，改 magpie 路由 / 加删供应商只能重启才看得到。
+ */
+function startNovelLiveFeed() {
+  if (novelLiveUnsub || !api.onLiveModels) return
+  novelLiveUnsub = api.onLiveModels((snap) => {
+    if (!snap || typeof snap !== 'object') return
+    const sig = novelLiveSigOf(snap)
+    novelLiveCache = snap
+    if (sig === novelLiveSig) return
+    novelLiveSig = sig
+    if (isSettingsOpen()) paintLlm().catch(() => {})
+  })
+}
+
+/**
+ * 打开设置 / 切到「文本模型」时把清单刷新一遍：
+ *   · magpie 这一家强制重探（本机 HTTP，几十毫秒，账本随时在变）
+ *   · 其它通道走 10 分钟缓存（不拖慢打开速度）
+ * 探完主进程会推 models:live，上面的监听负责重画。
+ */
+async function refreshNovelLiveModels() {
+  if (novelLiveBusy) return
+  novelLiveBusy = true
+  try {
+    const cfg = cfgCache || {}
+    const activeId = String(cfg?.llm?.active || '')
+    const isMagpie = (id) => /^magpie($|-)/i.test(String(id || ''))
+    const ids = [...new Set([activeId, ...Object.keys(cfg?.llm?.providers || {}).filter(isMagpie)].filter(Boolean))]
+    for (const pid of ids) {
+      await api.probeLiveModels({ force: isMagpie(pid), kind: 'llm', providerId: pid }).catch(() => null)
+    }
+    const snapR = await api.liveModels().catch(() => null)
+    if (snapR?.ok && snapR.data) {
+      const sig = novelLiveSigOf(snapR.data)
+      novelLiveCache = snapR.data
+      if (sig !== novelLiveSig) {
+        novelLiveSig = sig
+        if (isSettingsOpen()) await paintLlm().catch(() => {})
+      }
+    }
+  } finally {
+    novelLiveBusy = false
+  }
 }
 export function closeSettings() {
   $('#drawer')?.classList.remove('show')
@@ -283,7 +344,7 @@ function setCat(cat) {
   if (cat === 'prompt') renderPromptCat().catch(() => {})
   if (cat === 'routing') renderRoutingCat().catch(() => {})
   if (cat === 'retrieval') renderRetrievalCat().catch(() => {})
-  if (cat === 'text') paintTextCat()
+  if (cat === 'text') { paintTextCat(); void refreshNovelLiveModels() }
   if (cat === 'dev') renderDevCat()
   // 白屏修复 v8（2026-12-05，与短剧 app.js 同一套）：
   // 真凶是「窗口最小化/被遮挡 → 恢复」时 Chromium 回收合成纹理，恢复后拿空纹理画
@@ -2648,7 +2709,8 @@ async function openNovelProviderModal(channel = 'llm') {
 // 两块都默认收起：展开账号那块要挨家去问额度（七家、每家还带子账号），
 // 一开抽屉就全跑一遍纯属浪费。收起时右边那行摘要把规模说清楚就够了。
 
-const TEXT_FOLD_OPEN = { overview: false, acct: false }
+// voicein 默认展开（2026-12-25）：新加的语音输入设置，收着的话没人发现
+const TEXT_FOLD_OPEN = { overview: false, acct: false, voicein: true }
 
 function paintTextFold(kind, open) {
   const box = $(`.fold[data-fold="${kind}"]`)
@@ -2676,11 +2738,73 @@ function bindTextFolds() {
  * 展开的才去画整块。
  */
 function paintTextCat() {
-  for (const kind of ['overview', 'acct']) paintTextFold(kind, TEXT_FOLD_OPEN[kind])
+  for (const kind of ['overview', 'acct', 'voicein']) paintTextFold(kind, TEXT_FOLD_OPEN[kind])
   // 两块收起时也照画：摘要行（「文本 N 家」/「N 家 · N 家能聊天」）就是靠它填的。
   // fold-body 收起时是 display:none，画了不占地方，也不会闪。
   renderOverviewCat().catch(() => {})
   renderAccountCat().catch(() => {})
+  // 语音输入（2026-12-25）：本地 whisper 装没装是环境事实，每次进「文本模型」都重查
+  void paintAsrCat()
+}
+
+/**
+ * 语音输入设置（2026-12-25）：转写完自动发送 + 云端转写通道 + 本地环境状态。
+ * 和短剧设置页同一份 config.asr；本地能否使用取决于机器环境，不缓存。
+ */
+let asrBound = false
+async function paintAsrCat() {
+  const auto = $('#set-asr-autosend')
+  if (!auto) return
+  if (!asrBound) {
+    asrBound = true
+    auto.onchange = () => { api.patchConfig({ asr: { autoSend: Boolean(auto.checked) } }).catch(() => {}) }
+    const skipBox = $('#set-asr-skippreview')
+    if (skipBox) {
+      skipBox.onchange = () => { api.patchConfig({ asr: { skipPreview: Boolean(skipBox.checked) } }).catch(() => {}) }
+    }
+    for (const [id, key] of [['set-asr-cloud-base', 'baseUrl'], ['set-asr-cloud-key', 'apiKey'], ['set-asr-cloud-model', 'model']]) {
+      const input = $(`#${id}`)
+      if (!input) continue
+      input.onchange = () => {
+        api.patchConfig({ asr: { cloud: { [key]: String(input.value || '').trim() } } })
+          .then(() => paintAsrCat())
+          .catch(() => {})
+      }
+    }
+    $('#btn-set-asr-refresh')?.addEventListener('click', () => { void paintAsrCat() })
+  }
+  let cfg = {}
+  try { cfg = unwrap(await api.getConfig()) || {} } catch { cfg = cfgCache || {} }
+  const asrCfg = cfg.asr || {}
+  auto.checked = asrCfg.autoSend === true
+  const skipBox = $('#set-asr-skippreview')
+  if (skipBox) skipBox.checked = asrCfg.skipPreview === true
+  const cloud = asrCfg.cloud || {}
+  const put = (id, v) => { const input = $(`#${id}`); if (input) input.value = String(v || '') }
+  put('set-asr-cloud-base', cloud.baseUrl)
+  put('set-asr-cloud-key', cloud.apiKey)
+  put('set-asr-cloud-model', cloud.model)
+  const box = $('#set-asr-status')
+  if (!box) return
+  box.textContent = '正在检查语音环境…'
+  try {
+    const d = unwrap(await api.voiceStatus()) || {}
+    const local = d.local || {}
+    const cl = d.cloud || {}
+    const localText = local.ok
+      ? '本地转写：可用（faster-whisper，CPU）'
+      : `本地转写：不可用（${(local.modelMissing || []).length ? `模型目录缺 ${local.modelMissing.join('、')}` : (local.pythonError ? `python：${String(local.pythonError).slice(0, 80)}` : '没找到 python / 模型目录')}）`
+    box.textContent = `${localText}\n${cl.ok ? `云端转写：已配置（${cl.model}）` : '云端转写：没配 Key（本地不可用时转不了文字）'}`
+    auto.checked = Boolean(d.autoSend)
+    if (skipBox) skipBox.checked = Boolean(d.skipPreview)
+    const sum = $('#fold-sum-voicein')
+    if (sum) {
+      sum.textContent = [local.ok ? '本地转写' : (cl.ok ? '云端转写' : '未配置'), d.autoSend ? '转完自动发' : '', d.skipPreview ? '录完直发' : '']
+        .filter(Boolean).join(' · ')
+    }
+  } catch (e) {
+    box.textContent = `语音环境读不到：${String(e?.message || e).slice(0, 120)}`
+  }
 }
 
 let overviewLoading = false
@@ -3271,12 +3395,16 @@ async function renderSkills() {
       box.appendChild(el('div', 'nm-empty', '一个都没有。skills-novel/ 是空的？'))
       return
     }
-    // 两栏：通用 / 小说专用。和短剧侧同一份实现（renderer/skill-panes.js）。
+    // 两栏：通用 / 小说专用，栏内再按种类分区。和短剧侧同一份实现（renderer/skill-panes.js）。
+    // 分区表从后端拿（口径只有一份）；顺序也交给后端，别再按名字重排 ——
+    // 重排会把「设为优先」的那一个压回中间，界面和 Agent 目录就对不上了。
+    const cr = await api.skillCategories?.('novel').catch(() => null)
     novelSkillCtl = renderSkillPanes({
       box,
       list,
       mode: 'novel',
       api,
+      categories: cr?.ok ? cr.data || [] : [],
       reload: renderSkills,
       hooks: { toast, skillSwitch, askText, downloadText, onPick: paintNovelSkillPick },
     })

@@ -112,6 +112,16 @@ export function mcpPort() {
   return Number.isFinite(p) && p > 1024 && p < 65536 ? p : 10588
 }
 
+/** 给界面/外部查询当前 MCP HTTP 服务的实际可用端口与地址（端口被占顺延时 port 是真实在听的端口）。 */
+export function mcpPortStatus() {
+  return {
+    up: Boolean(mcpHttp),
+    port: mcpHttp ? mcpHttpPort : mcpPort(),
+    url: mcpHttp?.url || `http://127.0.0.1:${mcpPort()}/mcp`,
+    configuredPort: mcpPort(),
+  }
+}
+
 let mcpHttp = null            // { port, url, stop } 或 null
 let mcpHttpPort = 0           // 实际在听的端口（可能因占用顺延，未必等于配置值）
 let mcpHttpProject = ''       // 服务是按哪个项目建的（换项目要重建，工具上下文跟着变）
@@ -402,6 +412,7 @@ handle('app:openDefaultApps', async () => {
 handle('skill:list', async (mode) => {
   const list = await skillsPack.listInstalledSkills(mode || 'drama')
   const { zhOf } = await import('./agent/skill-zh.js')
+  const { categoryLabel } = await import('./agent/skill-cats.js')
   return list.map((s) => {
     const dir = s.dir ?? s.name
     // 中文名/中文简介只在界面上用；Agent 那边读到的仍是原文（read_skill 不受影响），
@@ -416,6 +427,10 @@ handle('skill:list', async (mode) => {
       chars: s.chars ?? 0,
       // 归属：common 两栏都看得见；drama / novel 只在自己的模式里
       scope: s.scope || 'common',
+      // 分区（按种类归类）与优先级：界面分区渲染 + 「设为优先」都靠这两个字段
+      category: s.category || 'other',
+      categoryLabel: categoryLabel(mode || 'drama', s.category || 'other'),
+      priority: s.priority ?? 0,
       // 开关状态：默认开（skill-switch.json 里只记被关掉的）
       enabled: s.enabled !== false,
     }
@@ -446,6 +461,37 @@ handle('skill:setManyEnabled', async (dirs, enabled, mode) => {
 handle('skill:setScope', async (dir, scope) => {
   const mod = await import('./agent/skill-scope.js')
   return mod.setScope(String(dir ?? ''), scope || null)
+})
+/**
+ * Skill 分区（按种类归类：去AI味 / 正文写作 / 选题大纲 / …）。
+ * cat 传空或 'reset' = 撤销手动归类，回到出厂判断。mode 决定改哪一侧的表。
+ */
+handle('skill:setCategory', async (dir, cat, mode) => {
+  const mod = await import('./agent/skill-cats.js')
+  try {
+    if (!cat || cat === 'reset') return mod.resetCategory(mode || 'drama', String(dir ?? ''))
+    return mod.setCategory(mode || 'drama', String(dir ?? ''), String(cat))
+  } catch (e) {
+    throw new Error(String(e?.message || e))
+  }
+})
+/**
+ * 分区表（有序）。界面渲染分区头要用 label / hint，口径只能有一份 ——
+ * 表写在 core/agent/skill-cats.js，前端不再自己抄一份。
+ */
+handle('skill:categories', async (mode) => {
+  const mod = await import('./agent/skill-cats.js')
+  return mod.categoriesFor(mode || 'drama')
+})
+/** Skill 优先级（同类里谁排前面、Agent 默认先用谁）。0 = 默认，100 = 优先。 */
+handle('skill:setPriority', async (dir, priority, mode) => {
+  const mod = await import('./agent/skill-cats.js')
+  try {
+    if (priority === null || priority === 'reset') return mod.resetPriority(mode || 'drama', String(dir ?? ''))
+    return mod.setPriority(mode || 'drama', String(dir ?? ''), Number(priority) || 0)
+  } catch (e) {
+    throw new Error(String(e?.message || e))
+  }
 })
 /** 导出：names 传目录名数组；不传 = 全部。返回 JSON 字符串，前端自己存文件。 */
 handle('skill:export', async (names, mode) => skillsPack.exportSkillPack(Array.isArray(names) && names.length ? names : null, { mode: mode || 'drama' }))

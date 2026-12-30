@@ -16,6 +16,9 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
 
 import * as store from './store.js'
 import * as llm from './llm.js'
@@ -45,21 +48,23 @@ const STAGE_OF = Object.freeze({
 /** 文本线自己的「读者与风格」段。短，只写约束，不写流程 —— 流程是 Agent 的事。 */
 const LINE_SHORT = `你在给一位作者写小说，不是给读者讲故事，也不是在策划。
 - 写的是小说正文，不是剧本、不是大纲、不是分镜。
-- 设定一律以【项目现状】里作者已经定下的为准；没定的不替作者补，不新增世界观。
-- 上一章结尾只作边界，不重演；后续蓝图只用于把握发力点，不提前写出来。`
+- 设定、大纲与线索以【项目现状】里给出的内容为准；没写明的细节不要与已定设定冲突。
+- 本章蓝图与章纲是这一章要写的骨架，照着写满这一章；上一章结尾只作衔接边界，不要重复写上一章，也不提前写后面章节的剧情。`
 
 /**
- * 文本线每次出正文/改正文都带上的去味硬要求（A5）。
- * 这条线不经过 Agent 循环、模型手上没有工具，所以把 story-deslop 的三层标准直接写进提示词，
- * 让草稿一次就按可过机检的标准写；落到正文后仍由 story-deslop 的 check-ai-patterns.js 复扫。
+ * 文本线的去味写作标准（只给写作标准，不给「跑脚本」指令）。
+ *
+ * 2026-12-25 修正：旧版在提示词里写「成稿会再用 check-ai-patterns.js 复扫清零」，模型手上没有工具
+ * 根本跑不了脚本；注释还谎称「落到正文后由脚本复扫」，而代码从来没有跑过。现在改为：
+ * 提示词只要求模型按三层标准直接写好，落盘后由主进程真实执行 check-ai-patterns.js 机检，
+ * 若命中 blocking / review_required 自动回炉改一版再写回，并把真实机检数字放进返回结果 deslop。
  */
-export const DESLOP_RULE = `【写完必须过 story-deslop 去味（硬规矩）】
-写/改完必须按 story-deslop（references/deslop-guide.md）的表达、用笔、故事三层自检并改到位：
-- 表达：禁用套词与模板腔（仿佛/一丝/深吸一口气/眼中闪过/嘴角勾起 等密度过高）、段尾总结句、空转哲理、无来源比喻；情绪靠动作和细节落。
-- 用笔：句长有呼吸、段落按镜头断；同一角色说话方式稳定，不同角色有辨识度；不堆砌装饰符号。
-- 故事：事件有因果和人物主动选择，不靠巧合与机制硬推；不新增作者没定的设定。
-- 标点与格式：中文全角标点，标准省略号……与标准破折号——可保留但不刷屏，对话用双引号；只输出正文。
-成稿会再用 story-deslop 的 check-ai-patterns.js（--fail-on=review_required --mode=auto）复扫，review_required / blocking 必须清零，不得带着机检命中交付。`
+export const DESLOP_RULE = `【去 AI 味写作要求（纯文本自检，按标准直接改到位）】
+以下标准在写/改时直接落实到正文，输出前自己检查一遍并改好（你只需交正文，不需要也不能调用任何脚本）：
+- 表达：不用成套套词（仿佛/一丝/深吸一口气/眼中闪过/嘴角勾起 等密度过高）、不写段尾总结句与空转哲理；情绪靠动作和细节落。
+- 用笔：句长有呼吸、段落按镜头断；同一角色说话方式稳定（参照【项目现状】【人物状态】里的角色卡），不同角色有辨识度；不堆砌破折号与装饰符号。
+- 故事：事件有因果和人物主动选择，不靠巧合与设定硬推；不新增作者没定的设定，不违背【项目现状】里的线索与伏笔。
+- 标点与格式：中文全角标点，标准省略号……少用破折号——，对话用双引号；只输出正文。`
 
 /* ------------------------------------------------------------------ *
  * 小工具
@@ -100,8 +105,8 @@ async function onceChapterAtLeastTarget(projectId, stage, spec, target) {
   })
 }
 
-/** 项目现状：书名、进度、章节清单、人物、文风、线索。 */
-function projectCtx(projectId) {
+/** 项目现状：书名、进度、章节清单、人物名单、文风、本书详情/大纲/设定摘要、未回收线索。 */
+function projectCtx(projectId, chapterId = '') {
   const p = store.readProject(projectId)
   const doc = novelDoc.readDoc(projectId)
   const ms = manuscript.listManuscript(projectId)
@@ -123,8 +128,24 @@ function projectCtx(projectId) {
   }
   const styleBlock = styleProfile.profileDigest(projectId)
   if (styleBlock) lines.push(styleBlock)
-  const digest = novelDoc.docDigest(projectId)
-  if (digest) lines.push(digest)
+  // 修 bug（2026-12-25）：docDigest 返回的是 { empty, text, counts } 对象，
+  // 原来直接 lines.push(digest) 拼出了字面量 [object Object]，设定/大纲正文全丢。
+  const dObj = novelDoc.docDigest(projectId)
+  const digest = typeof dObj === 'string' ? dObj : String(dObj?.text || '')
+  if (digest && !dObj?.empty) lines.push(digest)
+  // 接上一直没人调用的 threadDigest：把本章相关的未收线索与「怎么收」备注带进上下文
+  const chs = Array.isArray(p.chapters) ? p.chapters : []
+  let cur = 0
+  if (chapterId) {
+    const i = chs.findIndex((c) => String(c.id) === String(chapterId))
+    if (i >= 0) cur = i + 1
+  }
+  if (!cur) {
+    const nextIdx = (ms.chapters || []).findIndex((c) => !(Number(c.chars) > 0))
+    cur = nextIdx >= 0 ? nextIdx + 1 : (ms.chapters?.length || 1)
+  }
+  const tDigest = threadDigest(projectId, cur)
+  if (tDigest) lines.push(tDigest)
   return lines.join('\n')
 }
 
@@ -264,6 +285,92 @@ async function once(projectId, stage, spec, jsonMode = false) {
   return { text: String(r?.text ?? ''), warning: spec.overlayWarning || '' }
 }
 
+const execFileAsync = promisify(execFile)
+const DESLOP_SCRIPT = fileURLToPath(new URL('../skills-novel/story-deslop/scripts/check-ai-patterns.js', import.meta.url))
+
+/**
+ * 真实执行 story-deslop 机检脚本（只读扫描正文文件，不改动文件）。
+ * 有 review_required 命中时脚本退出码为 1 —— execFile 会 reject，stdout 里仍有完整 JSON，照解析。
+ */
+async function runDeslopScan(chapterFile) {
+  const cwd = path.dirname(path.dirname(DESLOP_SCRIPT))
+  const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' } // Electron 下把 process.execPath 当纯 Node 跑
+  let raw = ''
+  try {
+    const r = await execFileAsync(process.execPath, [DESLOP_SCRIPT, '--check', '--json', '--mode=auto', '--fail-on=review_required', chapterFile], {
+      cwd, env, timeout: 30000, maxBuffer: 8 * 1024 * 1024,
+    })
+    raw = String(r.stdout || '')
+  } catch (e) {
+    raw = String(e?.stdout || '')
+    if (!raw.trim()) return { ran: false, blocking: 0, review_required: 0, advisory: 0, findingsText: '', error: String(e?.message || e).slice(0, 200) }
+  }
+  try {
+    const j = JSON.parse(raw)
+    const list = Array.isArray(j.findings) ? j.findings : []
+    const findingsText = list.slice(0, 12).map((f) => `- [${f.severity}] ${String(f.message || f.type || '').slice(0, 160)}`).join('\n')
+    return {
+      ran: true,
+      blocking: Number(j.blocking) || 0,
+      review_required: Number(j.review_required) || 0,
+      advisory: Number(j.advisory) || 0,
+      findingsText,
+    }
+  } catch (e) {
+    return { ran: false, blocking: 0, review_required: 0, advisory: 0, findingsText: '', error: '机检输出解析失败：' + String(e?.message || e).slice(0, 80) }
+  }
+}
+
+/**
+ * 正文落盘 → 真实机检 → 若 blocking/review_required 有命中则自动回炉一次（最多 1 轮）→ 写回再扫。
+ * 不谎称「已清零」：返回 deslop.before / deslop.after 的真实数字，字数不足的回炉稿不覆盖。
+ */
+async function writeWithDeslop(projectId, chapterId, firstText, target) {
+  let text = String(firstText || '')
+  let stats = manuscript.writeChapterText(projectId, chapterId, text)
+  const file = manuscript.chapterFilePath(projectId, chapterId, store.readProject(projectId))
+  const scan1 = await runDeslopScan(file)
+  let retried = false
+  let note = scan1.ran ? '' : (scan1.error || '机检脚本未跑成')
+  if (scan1.ran && scan1.blocking + scan1.review_required > 0) {
+    const retrySpec = {
+      system: '你是去 AI 味修订者。只按机检指出的问题改写法，不改剧情事件、不改人物选择与硬设定。只输出修订后的完整正文。',
+      user:
+        `【待修正文】\n${text}\n\n【机检命中项（必须消除）】\n${scan1.findingsText}\n\n` +
+        `要求：逐条改掉上面的命中写法（破折号过密改为逗号/句号/动作承接，套词换成具体动作细节），保留原有剧情与对白信息量，` +
+        `全章去空白不少于 ${target} 字。只输出完整正文，不要解释。`,
+    }
+    try {
+      const rr = await once(projectId, STAGE_OF.draft, retrySpec, false)
+      const nextText = String(rr?.text || '').trim()
+      if (nextText && manuscript.validateChapterLength(nextText, target).ok) {
+        text = nextText
+        stats = manuscript.writeChapterText(projectId, chapterId, text)
+        retried = true
+      } else {
+        note = '回炉稿字数不足目标，保留原稿未覆盖'
+      }
+    } catch (e) {
+      note = '回炉调用失败：' + String(e?.message || e).slice(0, 120)
+    }
+  }
+  const scan2 = retried ? await runDeslopScan(file) : scan1
+  const pickNums = (s) => (s.ran
+    ? { blocking: s.blocking, review_required: s.review_required, advisory: s.advisory }
+    : null)
+  return {
+    text,
+    stats,
+    deslop: {
+      ran: Boolean(scan1.ran || scan2?.ran),
+      before: pickNums(scan1),
+      after: pickNums(scan2 || scan1),
+      retried,
+      ...(note ? { note } : {}),
+    },
+  }
+}
+
 /** 写文件：立项简报这类不属于「章节」的东西，直接落到书目录里给人看。 */
 function writeBookFile(projectId, name, text) {
   const dir = path.join(novelRoot(projectId), LAYOUT.other)
@@ -340,21 +447,22 @@ export async function draft(projectId, opts = {}) {
     user:
       '【项目现状】\n{{projectCtxText}}\n\n【历史】\n{{historyText}}\n\n' +
       '【工具表】\n{{toolCatalog}}\n\n【读者与风格】\n{{systemShort}}\n\n' +
-      '【书名】\n{{title}}\n\n【本章】\n{{chapterInfo}}\n\n' +
-      '【后续章节蓝图】\n{{blueprint}}\n\n【上一章结尾】\n{{previousEnding}}\n\n' +
+      '【书名】\n{{title}}\n\n【本章】\n{{chapterInfo}}\n\n【人物状态】\n{{characterStates}}\n\n' +
+      '【本章蓝图】\n{{blueprint}}\n\n【上一章结尾】\n{{previousEnding}}\n\n' +
       '【写作风格】\n{{writingStyle}}\n\n写第 {{chapterNo}} 章正文，约 {{wordNumber}} 字。' +
-      '后续蓝图只用于把握发力点，不得提前写出后续内容；上一章结尾只作边界，不得重演。\n\n' +
+      '按本章章纲与本章蓝图把这一章完整写出来，不提前写后面章节的剧情；上一章结尾只作衔接边界，不得重演。\n\n' +
       DESLOP_RULE,
   }
   const target = wordNumber()
   const spec = lineSpec('novelFirstDraft', builtin, {
-    projectCtxText: projectCtx(projectId),
+    projectCtxText: projectCtx(projectId, chapterId),
     historyText: historyText(projectId, chapterId),
     toolCatalog: '（这条线没有工具表：你不调用工具，只交一章正文）',
     systemShort: LINE_SHORT,
     title: store.readProject(projectId)?.title || '',
     chapterNo: String(idx + 1),
     chapterInfo: chapterInfo(projectId, chapterId),
+    characterStates: characterStates(projectId) || '（还没建人物卡）',
     blueprint: blueprint.blueprintDigest(
       blueprint.readBlueprints(projectId)?.byId?.[chapterId] || {},
     ),
@@ -363,14 +471,14 @@ export async function draft(projectId, opts = {}) {
     writingStyle: styleProfile.profileDigest(projectId) || '',
   })
   const r = await onceChapterAtLeastTarget(projectId, STAGE_OF.draft, spec, target)
-  const text = r.text
-  const saved = manuscript.writeChapterText(projectId, chapterId, text)
+  const w = await writeWithDeslop(projectId, chapterId, r.text, target)
   return {
     chapterId,
-    text,
-    stats: saved,
+    text: w.text,
+    stats: w.stats,
     before: existing.length,
     warning: r.warning,
+    deslop: w.deslop,
   }
 }
 
@@ -392,7 +500,7 @@ export async function check(projectId, opts = {}) {
       '只输出 JSON：{"issues":[{"severity":"P0","dimension":"事实与设定","quote":"正文原句","reason":"冲突来源","suggestion":"最小修法"}]}',
   }
   const spec = lineSpec('novelConsistencyCheck', builtin, {
-    projectCtxText: projectCtx(projectId),
+    projectCtxText: projectCtx(projectId, chapterId),
     historyText: historyText(projectId, chapterId),
     toolCatalog: '（这条线没有工具表：你不调用工具，只交一份问题清单）',
     systemShort: LINE_SHORT,
@@ -468,7 +576,7 @@ export async function refine(projectId, opts = {}) {
     }
     const target = wordNumber()
     const spec = lineSpec('novelRefineFromReview', builtin, {
-      projectCtxText: projectCtx(projectId),
+      projectCtxText: projectCtx(projectId, chapterId),
       historyText: historyText(projectId, chapterId),
       toolCatalog: '（这条线没有工具表：你不调用工具，只交一版改好的正文）',
       systemShort: LINE_SHORT,
@@ -479,9 +587,8 @@ export async function refine(projectId, opts = {}) {
       wordNumber: String(target),
     })
     const r = await onceChapterAtLeastTarget(projectId, STAGE_OF.refineFromReview, spec, target)
-    const text = r.text
-    const saved = manuscript.writeChapterText(projectId, chapterId, text)
-    return { chapterId, text, stats: saved, before: draftText.length, mode: 'report', warning: r.warning }
+    const w = await writeWithDeslop(projectId, chapterId, r.text, target)
+    return { chapterId, text: w.text, stats: w.stats, before: draftText.length, mode: 'report', warning: r.warning, deslop: w.deslop }
   }
 
   const builtin = {
@@ -496,7 +603,7 @@ export async function refine(projectId, opts = {}) {
   }
   const target = wordNumber()
   const spec = lineSpec('novelRefineChapter', builtin, {
-    projectCtxText: projectCtx(projectId),
+    projectCtxText: projectCtx(projectId, chapterId),
     historyText: historyText(projectId, chapterId),
     toolCatalog: '（这条线没有工具表：你不调用工具，只交一版改好的正文）',
     systemShort: LINE_SHORT,
@@ -508,9 +615,8 @@ export async function refine(projectId, opts = {}) {
     writingStyle: styleProfile.profileDigest(projectId) || '',
   })
   const r = await onceChapterAtLeastTarget(projectId, STAGE_OF.refine, spec, target)
-  const text = r.text
-  const saved = manuscript.writeChapterText(projectId, chapterId, text)
-  return { chapterId, text, stats: saved, before: draftText.length, mode: 'issues', warning: r.warning }
+  const w = await writeWithDeslop(projectId, chapterId, r.text, target)
+  return { chapterId, text: w.text, stats: w.stats, before: draftText.length, mode: 'issues', warning: r.warning, deslop: w.deslop }
 }
 
 /** 统一入口：IPC 只认一个函数，action 决定去哪。 */

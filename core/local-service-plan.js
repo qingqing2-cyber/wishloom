@@ -73,6 +73,21 @@ export function planLocalService(domain, cfg) {
     return null
   }
 
+  if (domain === 'music') {
+    // 三家音乐服务都是常驻 HTTP 进程，走同一套启停；active 决定用哪一家。
+    const pid = String(cfg?.music?.active || '')
+    const p = cfg?.music?.providers?.[pid]
+    if (!p || !['ace-step', 'yue2', 'musicgen'].includes(String(p.kind))) return null
+    return {
+      key: `music:${pid}`,
+      domain,
+      label: String(p.label || pid),
+      kind: 'music',
+      providerId: pid,
+      waitMs: clampWait(p.timeoutMs, 180000),
+    }
+  }
+
   if (domain === 'audio') {
     const pid = String(cfg?.tts?.active || '')
     const p = cfg?.tts?.providers?.[pid]

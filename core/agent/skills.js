@@ -25,6 +25,7 @@ import { writableOrDataRoot } from '../data-root.js'
 import { normalizeMode } from '../modes.js'
 import { disabledSet } from './skill-switch.js'
 import { allScopes, factoryDefault } from './skill-scope.js'
+import { categoryOf, priorityOf } from './skill-cats.js'
 import { activeExpertSkillDir as expertSkillDir } from '../experts/index.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -303,6 +304,9 @@ export async function listSkills(mode = 'drama') {
           scope,
           home: home || null,
           enabled: !off.has(n),
+          // 分区与优先级（2026-12-24）：界面按分区渲染，Agent 目录按优先级排。
+          category: categoryOf(want, n, desc),
+          priority: priorityOf(want, n),
         })
       } catch {
         // 这个子目录里没有 SKILL.md，不是 skill，跳过
@@ -334,11 +338,14 @@ export async function listSkills(mode = 'drama') {
           home: want,
           enabled: !off.has(n),
           expert: true,
+          category: categoryOf(want, n, desc),
+          priority: priorityOf(want, n),
         })
       } catch { /* 没有 SKILL.md 的目录跳过 */ }
     }
   }
-  out.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
+  // 优先级在前（用户设的 / 出厂钉的那一个），然后才是模式相关度，最后按名字。
+  out.sort((a, b) => (b.priority || 0) - (a.priority || 0) || b.score - a.score || a.name.localeCompare(b.name))
   return out
 }
 /** 校验 skill 内附文件的相对路径；引用文件只能留在该 skill 自己的目录内。 */

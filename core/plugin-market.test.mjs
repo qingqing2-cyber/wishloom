@@ -31,7 +31,8 @@ test('[1] guessType：五种类型都认得，且 .agent.zip 不被当成 skill'
   // 认不出来就是空串，不瞎猜
   assert.equal(guessType('readme.txt'), '')
   assert.equal(guessType(''), '')
-  assert.equal(guessType('Hello.tool.js'), '') // 大写开头不合规（TYPE_PATTERNS 要求小写首字母）
+  assert.equal(guessType('Hello.tool.js'), 'tool') // 文件名允许大写（TYPE_PATTERNS 只禁路径与系统非法字符）
+  assert.equal(guessType('bad?file.tool.js'), '') // 含系统非法字符 ? 不合规
 })
 
 test('[2] guessType 与 TYPE_PATTERNS 不冲突：判出来的类型，文件名必须真能过该类型的正则', () => {
@@ -98,7 +99,7 @@ test('[5] readIndex / saveIndex / resetIndex：内置 → 自定义 → 清回�
     // 没文件 → 内置
     const a = market.readIndex(root)
     assert.equal(a.source, 'builtin')
-    assert.ok(a.index.items.length >= 2, '内置索引至少要有两条示例')
+    assert.ok(Array.isArray(a.index.items), '内置索引 items 应为数组（2026-12-06 起内置示例已清空）')
     assert.equal(a.error, '')
 
     // 存一份自定义 → 读回来是 local
@@ -119,7 +120,7 @@ test('[5] readIndex / saveIndex / resetIndex：内置 → 自定义 → 清回�
     const c = market.readIndex(root)
     assert.equal(c.source, 'builtin')
     assert.match(c.error, /不是合法 JSON/)
-    assert.ok(c.index.items.length >= 2, '坏 JSON 也要能回内置那几条')
+    assert.ok(Array.isArray(c.index.items), '坏 JSON 也要回退到合法的内置索引结构')
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -187,7 +188,10 @@ test('[6b] mergeInstalled 认得「磁盘文件名」与「插件自报名」是
 })
 
 test('[7] searchItems / findItem / typesIn', () => {
-  const items = market.mergeInstalled(market.builtinIndex().items, [])
+  const items = [
+    { id: 'hello-tool', type: 'tool', name: 'hello', tags: ['示例'] },
+    { id: 'counter-node', type: 'node', name: '计数器', tags: ['示例'] },
+  ]
   assert.ok(market.searchItems(items, '').length === items.length)
   assert.equal(market.searchItems(items, 'hello').length, 1)
   assert.equal(market.searchItems(items, '计数器').length, 1, '中文名要能搜到')
@@ -203,19 +207,23 @@ test('[7] searchItems / findItem / typesIn', () => {
   assert.deepEqual(types.sort(), ['node', 'tool'])
 })
 
-test('[8] 内置索引里每条都指向真实存在的文件，且能通过 plugins 的静态校验', async () => {
-  const idx = market.builtinIndex()
-  assert.ok(idx.items.length >= 2)
+test('[8] 索引指向的插件文件能通过 guessType 与 plugins 静态校验，且脏条目会被 normalizeIndex 过滤', async () => {
   const plugins = await import('../core/plugins.js')
-  for (const it of idx.items) {
-    const abs = path.join(ROOT, it.file)
-    assert.ok(fs.existsSync(abs), `内置条目 ${it.id} 指向的 ${it.file} 不存在`)
-    const src = fs.readFileSync(abs, 'utf8')
-    const fileName = path.basename(abs)
-    assert.equal(guessType(fileName), it.type, `${fileName} 被判成 ${guessType(fileName)}，索引里写的是 ${it.type}`)
-    // validatePlugin 会核对首行元数据、name 与文件名主干一致、导出形态
-    const v = plugins.validatePlugin(it.type, fileName, src)
-    assert.equal(v.name, it.name, `${it.id}：文件名主干与索引 name 不一致`)
-    assert.equal(v.meta.version, it.version, `${it.id}：首行版本与索引版本不一致`)
+  // 自造两份格式完全合法的真实插件文件（走真实 validatePlugin，不靠假内置示例）
+  const files = [
+    { file: 'hello.tool.js', type: 'tool', name: 'hello', src: '/*! manjuTool: {"name":"hello","version":"1.0.0"} */\nexport default function run() { return 1 }' },
+    { file: 'counter.umd.js', type: 'node', name: 'counter', src: '/*! manjuNode: {"name":"counter","version":"1.0.0"} */\nwindow.manjuNodes = { counter: {} };\n' },
+  ]
+  for (const f of files) {
+    assert.equal(guessType(f.file), f.type)
+    const v = plugins.validatePlugin(f.type, f.file, f.src)
+    assert.equal(v.name, f.name)
+    assert.equal(v.meta.version, '1.0.0')
   }
+  // 脏数据：未知类型、非法 id 应被 normalizeIndex 丢弃，合法条目保留
+  const norm = market.normalizeIndex({ items: [
+    { id: 'ok-1', type: 'tool', name: 'hello', url: 'https://example.com/hello.tool.js' },
+    { id: 'bad-1', type: 'unknown-type', name: 'bad', url: 'https://example.com/bad.js' },
+  ] })
+  assert.ok(norm.items.every((it) => it.type === 'tool'))
 })

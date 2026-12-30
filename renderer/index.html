@@ -298,6 +298,7 @@
         <button class="tab" data-tab="lines">台词<i class="dot"></i></button>
         <button class="tab" data-tab="image">图片<i class="dot"></i></button>
         <button class="tab" data-tab="video">视频<i class="dot"></i></button>
+        <button class="tab" data-tab="music">音乐<i class="dot"></i></button>
         <button class="tab" data-tab="edit">剪辑<i class="dot"></i></button>
         <button class="tab" data-tab="suggest">剪辑建议<i class="dot"></i></button>
       </nav>
@@ -367,6 +368,20 @@
              状态存 config.ui.agentCollapsed，下次打开还是收着的。 -->
         <button id="btn-fold-chat" class="pane-fold" title="收起 Agent 区，把宽度还给卡牌区">›</button>
       </header>
+
+      <!-- 多会话（2026-12-21）：右栏会话条 + 浮层列表。
+           点会话条弹出列表（切换 / 重命名 / 删除），右边「＋ 新会话」一键开一条新对话；
+           切到剪辑师时整条藏起来（剪辑师只有一条对话）。 -->
+      <div class="sess-bar" id="sess-bar" hidden>
+        <button id="sess-current" class="sess-current" type="button" aria-haspopup="listbox" aria-expanded="false" title="切换会话 / 重命名 / 删除">
+          <span class="sess-ico">≡</span>
+          <span id="sess-current-title" class="sess-title">新会话</span>
+          <span id="sess-current-state" class="sess-state"></span>
+          <span class="sess-caret">▾</span>
+        </button>
+        <button id="btn-sess-new" class="btn ghost mini sess-new" type="button" title="开一个新会话（不影响当前会话）">＋ 新会话</button>
+        <div id="sess-menu" class="sess-menu" hidden></div>
+      </div>
 
       <!-- 这一章的进度概览 -->
       <div id="progress-bar" class="progress-bar"></div>
@@ -441,11 +456,17 @@
           <button class="quick-chip" data-fill="第 3 镜你做了什么？">刚才做了什么</button>
         </div>
         <div id="agent-image-preview" class="composer-image-preview" hidden></div>
-        <textarea id="input" rows="3" placeholder="跟 Agent 说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <div class="composer-input-box">
+          <textarea id="input" rows="3" placeholder="跟 Agent 说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+          <!-- 引用芯片：放在输入框里面，悬停看内容，发送时把内容交给 Agent -->
+          <div id="composer-refs" class="composer-refs" hidden></div>
+        </div>
         <div class="composer-image-tools">
-          <button id="agent-image-pick" class="btn ghost mini" type="button" title="选择图片，也可以粘贴或拖入图片">＋ 图片</button>
-          <span>支持粘贴 / 拖入，最多 6 张</span>
-          <input id="agent-image-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+          <button id="agent-image-pick" class="composer-plus-btn" type="button" data-tip="添加文件 / 引用资料" aria-label="添加文件或引用资料">＋</button>
+          <span id="composer-attach-count" class="composer-attach-count"></span>
+          <span class="composer-attach-hint">支持粘贴 / 拖入，也可添加任何文件、引用资料给 Agent</span>
+          <input id="agent-image-files" type="file" multiple hidden />
+          <div id="composer-attach-menu" class="attach-menu" hidden></div>
         </div>
         <!-- 排队消息：Agent 正在干活时你还能接着说话，说的先排在这儿，等它这一轮跑完再一条条发出去。
              放在输入框下面、按钮上面：它紧挨着你刚打的字，才看得出「这句没发出去、在等」 -->
@@ -462,11 +483,18 @@
           <button id="btn-open-quote" class="btn ghost accent-fill" title="引用某张卡（章节 / 角色 / 分镜 / 台词 / 图 / 视频 / 成片）：选好插进输入框，不替你发出去">引用</button>
           <button id="btn-open-task-center" class="btn ghost accent-fill" title="看阶段断点：哪些阶段做完了、断了从哪续、删掉不要的记录">任务中心</button>
           <button id="btn-open-flow-abilities" class="btn ghost accent-fill" title="本地动作：分镜检查、身份库、生成账、轨迹、Skill 包、图池、风格、情绪配音">能力清单</button>
-          <button id="btn-clear-chat" class="btn ghost accent-fill" title="删掉这个项目的对话记录（Agent 记过什么、聊过什么）。会先问一次，删了找不回来；分镜、图、视频都不动">删记录</button>
-          <!-- 暂停：只在 Agent 真的在跑的时候出现（平时藏起来，免得占着位置让人以为随时能点）。
-               它掐的是「正在等的那次模型请求」和「还没开始的下一步」，已经做完的事一概不动 -->
-          <button id="btn-stop" class="btn danger" type="button" title="停下这一轮。已经做好的章节、出好的图都留着，不会撤回去" hidden>暂停</button>
-          <button id="btn-send" class="btn primary accent-fill">交给 Agent</button>
+          <!-- 2026-12-24：四个动作改成纯图标，悬停才显示字（图标由 renderer/icons.js 注入） -->
+          <button id="btn-context-usage" class="composer-icon-btn context-ring" type="button" data-tip="查看上下文用量" aria-label="查看上下文用量"></button>
+          <button id="btn-clear-chat" class="composer-icon-btn" type="button" data-tip="删记录（只删当前会话的对话，项目产物不动）" aria-label="删记录"></button>
+          <!-- 语音输入（2026-12-25）：两个键各管一条路 —— 左：转文字；右：直接发语音。
+               模型能不能直接听语音由你自己判断（图标由 renderer/voice-input.js 注入） -->
+          <button id="btn-voice-text" class="composer-icon-btn voice" type="button" data-tip="语音转文字（点一下开始说话，再点一下结束；文字会填进输入框）" aria-label="语音转文字"></button>
+          <button id="btn-voice-audio" class="composer-icon-btn voice" type="button" data-tip="发送语音（录完先试听，确认后再发给支持音频输入的模型）" aria-label="发送语音"></button>
+          <!-- 增强提示词与暂停换过位置（2026-12-24）：✦ 在左、暂停在右，紧挨着发送 -->
+          <button id="btn-enhance-prompt" class="composer-icon-btn" type="button" data-tip="增强提示词（只改写，不替你发送）" aria-label="增强提示词"></button>
+          <!-- 暂停：只在 Agent 真的在跑的时候出现（平时藏起来，免得占着位置让人以为随时能点） -->
+          <button id="btn-stop" class="composer-icon-btn stop" type="button" data-tip="暂停这一轮（已经做好的章节、图都留着）" aria-label="暂停" hidden></button>
+          <button id="btn-send" class="composer-icon-btn send" type="button" data-tip="交给 Agent（Enter 发送）" aria-label="交给 Agent"></button>
         </div>
       </div>
     </section>
@@ -488,6 +516,8 @@
           <!-- 中栏双模式切换：资产库（原来的卡牌页）↔ 章板（这一章的画布）。
                放在标签页这一行的最右端，选中哪一章就进哪一章的板。 -->
           <button id="btn-board-mode" class="tab-mode" title="切换 资产库 / 章板画布">画布</button>
+          <!-- 剪辑工作台入口（2026-12-25）：和画布按钮同款，再点一下回到进入前那个视图。 -->
+          <button id="btn-cut-studio" class="tab-mode" title="切换 资产库 / 剪辑工作台：自己剪，或看剪辑师剪">剪辑台</button>
         </div>
       </header>
       <div class="tab-toolbar" id="tab-toolbar"></div>
@@ -530,6 +560,7 @@
           <button class="bbtn ghost" id="board-clean" title="把角色/台词/分镜卡从板上收走，只留生成卡（资产库里的不动）">收起素材</button>
           <button class="bbtn ghost" id="board-reseed" title="按当前项目重算初始卡，保留你摆过的位置">重新导入</button>
           <button class="bbtn ghost" id="board-fit" title="缩放到能看全">适应</button>
+          <button class="bbtn ghost" id="board-to-studio" title="切到剪辑工作台（自己剪 / 看剪辑师剪）">剪辑台</button>
           <button class="bbtn ghost" id="board-exit" title="切回资产库（卡片列表）">资产库</button>
         </div>
         <div class="board-canvas" id="board-canvas">
@@ -539,6 +570,124 @@
           </div>
         </div>
       </div>
+
+      <!-- 剪辑工作台（中栏第三视图，2026-12-25）：与 #cards / #board-pane 互斥，由 state.viewMode 统一显隐。
+           顶栏只放 P0 已真接线的按钮（撤销/重做/分割/删除/吸附/全宽/重新铺轨/画布/返回），
+           剪映导出与 MP4 直出等 P1/P2 才做的按钮不提前放（不留假按钮）。 -->
+      <section id="cut-studio" class="cut-studio" hidden aria-label="剪辑工作台">
+        <div class="cs-bar">
+          <span class="cs-title">剪辑工作台</span>
+          <span class="cs-proj" id="cs-proj">—</span>
+          <span class="cs-save" id="cs-save" data-state="empty">还没铺轨</span>
+          <span class="board-sep"></span>
+          <!-- 工具条按钮：纯图标（SVG 由 cut-studio.js 注入），悬停/聚焦由 data-tip 气泡显示文字 -->
+          <button class="cs-btn cs-iconbtn cs-tip" id="cs-undo" data-tip="撤销 (Ctrl+Z)" aria-label="撤销" disabled></button>
+          <button class="cs-btn cs-iconbtn cs-tip" id="cs-redo" data-tip="重做 (Ctrl+Y)" aria-label="重做" disabled></button>
+          <span class="board-sep"></span>
+          <button class="cs-btn cs-iconbtn cs-tip" id="cs-split" data-tip="在播放头处分割选中片段 (S)" aria-label="分割"></button>
+          <button class="cs-btn cs-iconbtn cs-tip" id="cs-del" data-tip="删除选中片段 (Delete)" aria-label="删除"></button>
+          <button class="cs-btn cs-iconbtn cs-toggle cs-tip" id="cs-snap" data-tip="吸附：拖动时贴齐片段边缘与播放头" aria-label="吸附"></button>
+          <span class="board-grow"></span>
+          <button class="cs-btn cs-iconbtn cs-primary cs-tip tip-left" id="cs-export" data-tip="导出剪映草稿：含转场 / 动效关键帧 / 字幕样式（调色等会在结果里注明未写入）" aria-label="导出剪映草稿"></button>
+          <button class="cs-btn cs-iconbtn cs-tip tip-left" id="cs-wide" data-tip="全宽：暂时收起右侧对话区" aria-label="全宽"></button>
+          <button class="cs-btn cs-iconbtn cs-primary cs-tip tip-left" id="cs-seed" data-tip="重新铺轨：按分镜 / 配音 / 字幕重新生成时间线（会先确认）" aria-label="重新铺轨"></button>
+          <button class="cs-btn cs-iconbtn ghost cs-tip tip-left" id="cs-btn-board" data-tip="切到章板画布" aria-label="画布"></button>
+          <button class="cs-btn cs-iconbtn ghost cs-tip tip-left" id="cs-btn-back" data-tip="返回进入前那个视图" aria-label="返回"></button>
+        </div>
+
+        <!-- 剪辑师操作胶囊（Step 4 接入事件后显示：正在改哪一段 + 可展开操作日志） -->
+        <div class="cs-agent" id="cs-agent" hidden>
+          <button class="cs-agent-pill" id="cs-agent-pill" title="看剪辑师最近做了什么">
+            <i class="cs-agent-dot"></i><span id="cs-agent-now">剪辑师待命</span><span class="cs-agent-caret">▾</span>
+          </button>
+          <label class="cs-follow" title="开启后播放头自动跳到剪辑师刚改的片段"><input type="checkbox" id="cs-follow" checked /> 跟随 Agent</label>
+          <button class="cs-btn" id="cs-agent-approve" title="批准剪辑师这一步（等它点头的 plan/gen 动作）" hidden>✓ 批准</button>
+          <button class="cs-btn ghost" id="cs-agent-skip" title="跳过这一步" hidden>跳过</button>
+          <div class="cs-agent-log" id="cs-agent-log" hidden></div>
+        </div>
+
+        <div class="cs-mid">
+          <aside class="cs-assets cs-lib" id="cs-assets" aria-label="素材与预设">
+            <div class="cs-lib-tabs" id="cs-lib-tabs" role="tablist">
+              <button class="cs-lib-tab on" data-cat="media" data-tip="剪辑（素材）" aria-label="素材" role="tab"></button>
+              <button class="cs-lib-tab" data-cat="audio" data-tip="音频（配音 / 音乐）" aria-label="音频" role="tab"></button>
+              <button class="cs-lib-tab" data-cat="text" data-tip="文本 / 字幕" aria-label="文本" role="tab"></button>
+              <button class="cs-lib-tab" data-cat="anim" data-tip="动效（入场 / 出场 / 运镜）" aria-label="动效" role="tab"></button>
+              <button class="cs-lib-tab" data-cat="trans" data-tip="转场" aria-label="转场" role="tab"></button>
+              <button class="cs-lib-tab" data-cat="filter" data-tip="滤镜（工作台预览）" aria-label="滤镜" role="tab"></button>
+              <button class="cs-lib-tab" data-cat="adjust" data-tip="调节（亮度 / 对比 / 饱和 / 色温）" aria-label="调节" role="tab"></button>
+            </div>
+            <div class="cs-assets-list cs-lib-body" id="cs-assets-list"></div>
+          </aside>
+
+          <div class="cs-split v" id="cs-split-lib" role="separator" aria-orientation="vertical" title="拖动调整素材栏宽度（双击复位）"></div>
+
+          <div class="cs-player">
+            <div class="cs-stage" id="cs-stage">
+              <video id="cs-video" playsinline preload="metadata"></video>
+              <div class="cs-fx-shade" id="cs-fx-shade" hidden></div>
+              <div class="cs-sub" id="cs-sub" hidden></div>
+              <div class="cs-empty" id="cs-empty" hidden>
+                <b>还没有剪辑工程</b>
+                <span id="cs-empty-sub">把这一章已经出好的镜头按分镜顺序铺进时间线，配音和台词一起带上。</span>
+                <button class="cs-btn cs-primary big" id="cs-autofill">从当前剧集/章节一键生成剪辑草稿</button>
+              </div>
+            </div>
+            <div class="cs-ctrl">
+              <button class="cs-ic cs-iconbtn cs-tip tip-up" id="cs-prev-frame" data-tip="上一帧 (←)" aria-label="上一帧"></button>
+              <button class="cs-ic cs-iconbtn cs-play cs-tip tip-up" id="cs-play" data-tip="播放 / 暂停 (空格)" aria-label="播放"></button>
+              <button class="cs-ic cs-iconbtn cs-tip tip-up" id="cs-next-frame" data-tip="下一帧 (→)" aria-label="下一帧"></button>
+              <span class="cs-time"><b id="cs-cur">00:00.00</b> / <span id="cs-dur">00:00.00</span></span>
+              <span class="board-grow"></span>
+              <button class="cs-ic cs-iconbtn cs-tip tip-up tip-left" id="cs-fit" data-tip="预览画面：适应窗口" aria-label="适应预览"></button>
+            </div>
+          </div>
+
+          <div class="cs-split v" id="cs-split-insp" role="separator" aria-orientation="vertical" title="拖动调整属性栏宽度（双击复位）"></div>
+
+          <aside class="cs-insp" id="cs-insp" aria-label="属性">
+            <div class="cs-insp-hint">点选时间线上的片段查看和修改属性。</div>
+          </aside>
+        </div>
+
+        <div class="cs-split h" id="cs-split-mid" role="separator" aria-orientation="horizontal" title="拖动调整预览/时间线高度（双击复位）"></div>
+
+        <div class="cs-tl-wrap">
+          <div class="cs-tl-tools">
+            <span class="cs-hint" id="cs-hint">拖动片段移动 · 拖边缘裁剪 · 空格播放 · S 分割 · Delete 删除 · Ctrl+Z 撤销</span>
+            <span class="board-grow"></span>
+            <button class="cs-ic cs-iconbtn cs-tip tip-up" id="cs-zoom-out" data-tip="缩小时间轴 (Ctrl+滚轮)" aria-label="缩小时间轴"></button>
+            <input type="range" id="cs-zoom" min="8" max="240" value="40" title="缩放" />
+            <button class="cs-ic cs-iconbtn cs-tip tip-up" id="cs-zoom-in" data-tip="放大时间轴 (Ctrl+滚轮)" aria-label="放大时间轴"></button>
+            <button class="cs-ic cs-iconbtn cs-tip tip-up tip-left" id="cs-zoom-fit" data-tip="整条时间线适应窗口" aria-label="时间线适应窗口"></button>
+          </div>
+          <div class="cs-tl" id="cs-tl" tabindex="0">
+            <div class="cs-heads" id="cs-heads"></div>
+            <div class="cs-scroll" id="cs-scroll">
+              <div class="cs-inner" id="cs-inner">
+                <div class="cs-ruler" id="cs-ruler"></div>
+                <div class="cs-lanes" id="cs-lanes"></div>
+                <div class="cs-snapline" id="cs-snapline" hidden></div>
+                <div class="cs-playhead" id="cs-playhead"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <!-- 右键菜单（素材卡 / 片段 / 轨道头 / 空白处共用同一个外壳，由 cut-studio.js 填充） -->
+        <div class="cs-menu" id="cs-menu" hidden role="menu"></div>
+        <!-- 导出剪映草稿的结果浮层（成功/警告清单/打开草稿文件夹） -->
+        <div class="cs-export-pop" id="cs-export-result" hidden>
+          <div class="cs-export-head">
+            <b>导出剪映草稿</b>
+            <button class="cs-ic cs-tip" id="cs-export-close" data-tip="关闭" aria-label="关闭">✕</button>
+          </div>
+          <div class="cs-export-body" id="cs-export-body"></div>
+          <div class="cs-export-actions">
+            <button class="cs-btn cs-primary" id="cs-export-open">打开草稿文件夹</button>
+            <button class="cs-btn" id="cs-export-again">再导一份</button>
+          </div>
+        </div>
+      </section>
     </section>
   </div>
 
@@ -795,6 +944,38 @@
             <div id="acct-list" class="quota-list"></div>
           </div>
         </div>
+
+        <!-- 语音输入（2026-12-25）：输入框下面那两个语音键的设置 -->
+        <div class="fold section-fold" data-fold="voicein">
+          <button class="fold-head" type="button" data-fold-toggle="voicein">
+            <span class="fold-arrow"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg></span>
+            <span class="fold-title">语音输入</span>
+            <span class="fold-sum" id="fold-sum-voicein"></span>
+          </button>
+          <div class="fold-body" id="fold-body-voicein">
+            <p class="hint" style="margin:0 0 10px">
+              输入框下面那两个语音键：<b>麦克风</b>＝录完转成文字填进输入框；<b>波形</b>＝录完先试听、
+              确认后把语音直接发给模型（只有原生支持音频输入的模型才该用，比如 gpt-4o-audio、qwen-omni）。
+              转写先走本地 faster-whisper（设置 → 开发者 → 本地服务 → 语音转录），本地没装才用下面这家云端。
+            </p>
+            <div class="sw-row">
+              <div class="sw-text"><b>转写完成后自动发送</b><span>关（默认）：只把文字填进输入框，你改完再按发送。</span></div>
+              <label class="tg"><input type="checkbox" id="cfg-asr-autosend" /><span></span></label>
+            </div>
+            <div class="sw-row">
+              <div class="sw-text"><b>录完直接发送（跳过试听）</b><span>开：按一下波形键，录完就把语音直接发给模型；关（默认）：先试听，确认后再发。</span></div>
+              <label class="tg"><input type="checkbox" id="cfg-asr-skippreview" /><span></span></label>
+            </div>
+            <div class="hint" id="cfg-asr-status" style="margin:2px 0 10px;white-space:pre-wrap">正在检查语音环境…</div>
+            <div class="row" style="margin:0 0 10px">
+              <button id="btn-asr-refresh" class="btn ghost mini" type="button">复查本地转写</button>
+              <span class="hint" style="margin:0">本地跑不起来时会自动用下面这家云端转写</span>
+            </div>
+            <label>云端转写 Base URL<input id="cfg-asr-cloud-base" placeholder="https://api.siliconflow.cn/v1" /></label>
+            <label>云端转写 API Key<input id="cfg-asr-cloud-key" type="password" placeholder="sk-...（硅基流动的 Key，可以和检索模型共用）" /></label>
+            <label>云端转写模型<input id="cfg-asr-cloud-model" placeholder="FunAudioLLM/SenseVoiceSmall" /></label>
+          </div>
+        </div>
       </section>
 
       <section class="settings-section" data-cat="media">
@@ -803,6 +984,15 @@
           <button class="btn ghost mini add-provider" type="button" data-add-provider="image" title="自己填名字 / Key / API 地址，加一家通道进来">+ 添加供应商</button>
         </div>
         <label>服务商<select id="cfg-image-provider"></select></label>
+        <!-- 纯文字模式（2026-12-23）：就在生图通道边上，避免分镜/角色卡自动带参考图让编辑类模型切成改图 -->
+        <div class="row ignore-refs-bar">
+          <label title="打开后，所有流程传来的参考图与底图都忽略，强制纯文字出图"><input type="checkbox" id="cfg-image-ignore-refs" /> 纯文字模式（忽略参考图）</label>
+          <select id="cfg-image-ignore-scope" title="作用范围">
+            <option value="all">整个通道</option>
+            <option value="model">仅当前模型</option>
+          </select>
+          <span class="hint">编辑类模型（MOSS / Qwen-Edit / FLUX.2 / Kontext…）带图会自动切改图；打开这项就不会了</span>
+        </div>
         <div id="image-provider-dots" class="provider-dots"></div>
         <div class="fold" data-fold="image">
           <button class="fold-head" type="button" data-fold-toggle="image">
@@ -823,6 +1013,18 @@
                    数字由 core/model-refcap.js 按模型名推断，新模型不用改代码。 -->
               <div id="cfg-image-refcap" class="refcap-line"></div>
               <label id="cfg-image-launch-row" style="display:none">ComfyUI 目录<input id="cfg-image-launch" placeholder="ComfyUI 安装目录（有 main.py 的那一层）" /></label>
+              <!-- 本地出图增强链（2026-12-23）：VAEDecode 之后 放大 → 修脸 → 修手。
+                   节点/权重：Impact Pack、IPAdapter_plus、UltimateSDUpscale、upscale_models。 -->
+              <div id="cfg-image-post-row" class="post-row" style="display:none">
+                <span class="post-title">本地出图增强</span>
+                <label><input type="checkbox" id="cfg-post-upscale" /> 高清放大</label>
+                <select id="cfg-post-upscale-by" title="放大倍数"><option value="1.5">1.5×</option><option value="2">2×</option></select>
+                <label><input type="checkbox" id="cfg-post-usdu" title="分块重绘放大：更大尺寸更稳，但慢"> USDU 重绘放大</label>
+                <label><input type="checkbox" id="cfg-post-face" title="Impact Pack FaceDetailer：检测人脸后局部重采样"> 修脸</label>
+                <label><input type="checkbox" id="cfg-post-hand" title="检测手部后局部重采样"> 修手</label>
+                <label title="SDXL 系：把角色参考图经 IPAdapter 挂到模型上锁身份"><input type="checkbox" id="cfg-post-ipadapter" /> 参考图 IPAdapter</label>
+                <span class="hint">顺序：放大 → 修脸 → 修手（勾 USDU 时优先走分块重绘；FLUX.2 / Qwen / MOSS 只支持放大）</span>
+              </div>
             </div>
             <!-- 出图账号选择：Loomy 这种「一个账号一份免费额度」的通道，多个号要能看见谁能用、并且能指定用哪个。
                  原来这里的选号逻辑只看"过期时间最晚"，结果永远选中余额为 0 的那个号，另一个号一次也用不上。 -->
@@ -952,6 +1154,36 @@
           <span id="tts-status" class="hint"></span>
         </div>
         <p class="hint">每个角色用哪个声音，在「音色」标签里做音色卡决定。</p>
+      </section>
+
+      <!-- 音乐通道（2026-12-21）：三家本机音乐模型。安装路径在 开发者 → 本地服务 里配。 -->
+      <section class="settings-section" data-cat="media">
+        <div class="section-head">
+          <h3>音乐通道</h3>
+          <button id="btn-music-refresh" class="btn ghost mini" type="button" title="重新探测三个本机音乐服务，并拉取各自的模型清单">刷新</button>
+        </div>
+        <label>服务商<select id="cfg-music-provider"></select></label>
+        <div id="music-provider-dots" class="provider-dots"></div>
+        <div class="fold" data-fold="music">
+          <button class="fold-head" type="button" data-fold-toggle="music">
+            <span class="fold-arrow"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg></span>
+            <span class="fold-title">参数与模型</span>
+            <span class="fold-sum" id="fold-sum-music"></span>
+          </button>
+          <div class="fold-body" id="fold-body-music">
+            <div id="music-provider-note" class="provider-note"></div>
+            <div class="image-provider-fields">
+              <label>模型<select id="cfg-music-model"></select></label>
+            </div>
+            <div class="row">
+              <button id="btn-test-music" class="btn ghost">测试当前通道</button>
+              <span id="music-status" class="hint"></span>
+            </div>
+            <p class="hint">安装目录和权重目录在「开发者 → 本地服务」的 ACE-Step 1.5 XL / YuE2-3B / MusicGen Large 卡片上设置。三家共用显存，一次只能启动一个。</p>
+          </div>
+        </div>
+        <label>默认时长（秒）<input id="cfg-music-duration" type="number" min="10" max="600" placeholder="30" /></label>
+        <p class="hint">生成入口在左栏「音乐」页；Agent 也能直接调用（music_generate）。</p>
       </section>
 
       <section class="settings-section" data-cat="media">

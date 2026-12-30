@@ -26,6 +26,16 @@ function dir(projectId) {
   return libraryDir(projectId)
 }
 
+// 资料变更监听：供向量索引自动增量同步挂钩（不反向 import embeddings，避免环）。
+let changeListener = null
+export function onChange(fn) {
+  changeListener = typeof fn === 'function' ? fn : null
+}
+function notifyChange(projectId) {
+  if (!changeListener) return
+  try { changeListener(String(projectId || '')) } catch { /* 索引同步失败不拖累存资料 */ }
+}
+
 function indexFile(projectId) {
   return path.join(dir(projectId), INDEX)
 }
@@ -97,6 +107,7 @@ export function addText(projectId, { title = '', text = '', source = '' } = {}) 
   }
   all.docs.push(doc)
   writeIndex(projectId, all)
+  notifyChange(projectId)
   return doc
 }
 
@@ -123,6 +134,7 @@ export function updateText(projectId, id, { title = '', text = '', source } = {}
   all.docs[at].chars = body.length
   chunkMem.delete(`${projectId}|${key}`)
   writeIndex(projectId, all)
+  notifyChange(projectId)
   return all.docs[at]
 }
 
@@ -169,6 +181,7 @@ export function removeDoc(projectId, id) {
   all.docs = all.docs.filter((d) => d.id !== id)
   chunkMem.delete(`${projectId}|${id}`)
   writeIndex(projectId, all)
+  notifyChange(projectId)
   try {
     fs.unlinkSync(docFile(projectId, id))
   } catch {

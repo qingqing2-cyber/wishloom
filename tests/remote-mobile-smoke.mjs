@@ -56,6 +56,41 @@ const agent = {
   ],
 }
 
+// 多会话（2026-12-21）：两条会话，各自一份历史
+const sessions = [
+  { id: 'main', title: '雾港来信的对话', createdAt: Date.now() - 120000, updatedAt: Date.now() - 58000, messageCount: 2, preview: '先帮我定一下这本书的基调', hasPending: false },
+  { id: 's2', title: '拆第三章分镜', createdAt: Date.now() - 90000, updatedAt: Date.now() - 30000, messageCount: 2, preview: '拆一下第三章的分镜', hasPending: false },
+]
+let activeSession = 'main'
+const histOf = {
+  main: agent.history,
+  s2: [
+    { role: 'user', text: '拆一下第三章的分镜', at: Date.now() - 40000 },
+    { role: 'assistant', text: '分镜拆好了：一共 6 个镜头。', at: Date.now() - 30000 },
+  ],
+}
+let sessionSeq = 2
+function sessionState() {
+  const cur = sessions.find((x) => x.id === activeSession)
+  return {
+    mode: agent.mode,
+    draftTarget: agent.draftTarget,
+    agentMode: 'novel',
+    modelLabel: 'gpt-5.2',
+    turns: 3,
+    pending: agent.pending,
+    progress: null,
+    progressText: '',
+    history: histOf[activeSession] || [],
+    limits: {},
+    sessionId: activeSession,
+    activeSessionId: activeSession,
+    sessionTitle: cur?.title || '新会话',
+    sessions: sessions.map((x) => ({ ...x, active: x.id === activeSession })),
+    running: [],
+  }
+}
+
 const projects = [
   { id: 'p-novel', title: '雾港来信', mode: 'novel', author: '青山', words: 52000, chapterCount: 20, shotCount: 0, updatedAt: new Date().toISOString() },
   { id: 'p-drama', title: '雾港来信·短剧', mode: 'drama', chapterCount: 2, shotCount: 2, aspectRatio: '9:16', updatedAt: new Date().toISOString() },
@@ -158,12 +193,43 @@ async function callChannel(channel, args) {
     case 'novel:listBooks':
       return { ok: true, data: [projects[0]] }
     case 'flow:agentState':
-      return { ok: true, data: { mode: agent.mode, draftTarget: agent.draftTarget, agentMode: 'novel', modelLabel: 'gpt-5.2', turns: 3, pending: agent.pending, progress: null, progressText: '', history: agent.history, limits: {} } }
+      return { ok: true, data: sessionState() }
     case 'flow:agentBusy':
-      return { ok: true, data: { busy: false } }
+      return { ok: true, data: { busy: false, running: [] } }
+    case 'flow:agentSessions':
+      return { ok: true, data: { activeId: activeSession, sessions: sessions.map((x) => ({ ...x, active: x.id === activeSession })), running: [] } }
+    case 'flow:agentSessionNew': {
+      sessionSeq += 1
+      const id = `s${sessionSeq}`
+      sessions.unshift({ id, title: '新会话', createdAt: Date.now(), updatedAt: Date.now(), messageCount: 0, preview: '', hasPending: false })
+      histOf[id] = []
+      activeSession = id
+      return { ok: true, data: sessionState() }
+    }
+    case 'flow:agentSessionSwitch': {
+      const sid = String(args[1] ?? '')
+      if (sessions.some((x) => x.id === sid)) activeSession = sid
+      return { ok: true, data: sessionState() }
+    }
+    case 'flow:agentSessionRename': {
+      const sid = String(args[1] ?? '')
+      const title = String(args[2] ?? '').trim()
+      const rec = sessions.find((x) => x.id === sid)
+      if (rec) rec.title = title || rec.title
+      return { ok: true, data: { ok: true, id: sid, title: rec?.title || title } }
+    }
+    case 'flow:agentSessionDelete': {
+      const sid = String(args[1] ?? '')
+      const at = sessions.findIndex((x) => x.id === sid)
+      if (at >= 0) sessions.splice(at, 1)
+      delete histOf[sid]
+      if (activeSession === sid) activeSession = sessions[0]?.id || 'main'
+      return { ok: true, data: sessionState() }
+    }
     case 'flow:agentSend': {
       const text = String(args[1] ?? '')
-      agent.history.push({ role: 'user', text, at: Date.now() })
+      if (!histOf[activeSession]) histOf[activeSession] = []
+      histOf[activeSession].push({ role: 'user', text, at: Date.now() })
       ;(async () => {
         await sleep(60)
         emit({ type: 'thinking', step: 1, maxSteps: 30 })
@@ -180,8 +246,9 @@ async function callChannel(channel, args) {
     case 'flow:agentApprove':
       agent.pending = null
       emit({ type: 'tool-done', tool: 'write_manuscript', ok: true, summary: '第 3 章写好了（约 3100 字）' })
-      agent.history.push({ role: 'tool', tool: 'write_manuscript', ok: true, text: '第 3 章写好了（约 3100 字）', at: Date.now() })
-      agent.history.push({ role: 'assistant', text: '第三章写好了，存在「第三章 灯下」里。接下来要我继续写第四章吗？', at: Date.now() })
+      if (!histOf[activeSession]) histOf[activeSession] = []
+      histOf[activeSession].push({ role: 'tool', tool: 'write_manuscript', ok: true, text: '第 3 章写好了（约 3100 字）', at: Date.now() })
+      histOf[activeSession].push({ role: 'assistant', text: '第三章写好了，存在「第三章 灯下」里。接下来要我继续写第四章吗？', at: Date.now() })
       emit({ type: 'reply', text: '第三章写好了' })
       emit({ type: 'idle' })
       return { ok: true, data: { action: 'reply' } }
@@ -208,6 +275,7 @@ async function callChannel(channel, args) {
             video: { kind: 'video', label: '生视频', active: 'vid-a', providers: [{ id: 'vid-a', label: '视频通道 A', model: 'v1', models: ['v1'] }] },
             tts: { kind: 'tts', label: '音频', active: 'tts-a', providers: [{ id: 'tts-a', label: '配音通道 A', model: 't1', models: ['t1'] }] },
             edit: { kind: 'edit', label: '剪辑', active: 'openrouter', providers: [{ id: 'openrouter', label: 'OpenRouter', model: 'claude-sonnet', models: ['claude-sonnet', 'gpt-4o'] }] },
+            music: { kind: 'music', label: '音乐', active: 'ace-step', providers: [{ id: 'ace-step', label: '本机 ACE-Step 1.5 XL', model: 'acestep-v15-xl-turbo-Q4_K_M.gguf', models: ['acestep-v15-xl-turbo-Q4_K_M.gguf'] }] },
           },
         },
       }
@@ -244,7 +312,7 @@ async function callChannel(channel, args) {
     case 'novelDoc:read':
       return { ok: true, data: doc }
     case 'flow:agentReset':
-      agent.history = []
+      histOf[activeSession] = []
       return { ok: true, data: { ok: true } }
     case 'flow:agentAbort':
       return { ok: true, data: { stopped: true } }
@@ -487,7 +555,7 @@ try {
   check('顶部模型按钮显示当前模型', await evaluate(`(() => { const b = document.querySelector('.chat-model.as-btn.pick'); return Boolean(b) && b.textContent.includes('main') && b.textContent.includes('▾') })()`))
   await click('.chat-model.as-btn.pick')
   await waitFor(`document.querySelector('.mp-search') && document.querySelectorAll('.mp-group-head').length >= 2`, '模型弹层打开')
-  check('模型弹层：五类通道 tab（文本/生图/生视频/音频/剪辑）', await evaluate(`[...document.querySelectorAll('.mp-tab')].map((b) => b.textContent.replace(/\\s*\\d+$/, '')).join(',') === '文本,生图,生视频,音频,剪辑'`))
+  check('模型弹层：六类通道 tab（文本/生图/生视频/音频/音乐/剪辑）', await evaluate(`[...document.querySelectorAll('.mp-tab')].map((b) => b.textContent.replace(/\\s*\\d+$/, '')).join(',') === '文本,生图,生视频,音频,音乐,剪辑'`))
   check('模型弹层：按通道分组、当前通道默认展开', await evaluate(`(() => { const cur = document.querySelector('.mp-group-head.cur'); return Boolean(cur) && cur.getAttribute('aria-expanded') === 'true' && document.querySelectorAll('.mp-item').length >= 2 })()`))
   await shot('model-picker')
   // 切到「生图」tab：列出 image 通道的模型，点一个写回电脑配置
@@ -508,17 +576,47 @@ try {
   await sleep(350)
   check('切文本模型调用了 remote:setChannelModel（llm）', calls.some((c) => c.channel === 'remote:setChannelModel' && c.args[0] === 'llm' && c.args[1] === 'openrouter' && c.args[2] === 'claude-sonnet'))
 
+  // 2.5) 多会话：头部会话条 → 弹层列表 → 切换 / 新建 / 改名 / 删除
+  check('对话页头部有会话条（当前会话标题 + 新建）', await evaluate(`(() => { const b = document.querySelector('.sess-btn'); const n = document.querySelector('.sess-new'); return Boolean(b) && b.textContent.includes('雾港来信的对话') && Boolean(n) && n.textContent.includes('新建') })()`))
+  await click('.sess-btn')
+  await waitFor(`document.querySelectorAll('.sess-item').length === 2`, '会话列表弹层')
+  check('会话弹层列出两条会话，当前会话高亮', await evaluate(`(() => { const items = [...document.querySelectorAll('.sess-item')]; return items.length === 2 && items[0].classList.contains('active') && items[0].textContent.includes('雾港来信的对话') && items[1].textContent.includes('拆第三章分镜') })()`))
+  await shot('session-sheet')
+  await evaluate(`(() => { const it = [...document.querySelectorAll('.sess-item')].find((x) => x.textContent.includes('拆第三章分镜')); it.querySelector('.sess-main').click(); return true })()`)
+  await waitFor(`document.querySelector('.chat-scroll').innerText.includes('分镜拆好了')`, '切到第二条会话')
+  check('切会话调用了 flow:agentSessionSwitch（s2）', calls.some((c) => c.channel === 'flow:agentSessionSwitch' && c.args[0] === 'p-novel' && c.args[1] === 's2'))
+  check('切换后头部会话条标题跟着换', await evaluate(`document.querySelector('.sess-btn').textContent.includes('拆第三章分镜')`))
+  await click('.sess-new')
+  await waitFor(`document.querySelector('.sess-btn').textContent.includes('新会话') && document.querySelector('.chat-empty')`, '新建空会话')
+  check('新建会话调用了 flow:agentSessionNew', calls.some((c) => c.channel === 'flow:agentSessionNew' && c.args[0] === 'p-novel'))
+  await click('.sess-btn')
+  await waitFor(`document.querySelectorAll('.sess-item').length === 3`, '三条会话')
+  await evaluate(`(() => { const it = [...document.querySelectorAll('.sess-item')].find((x) => x.textContent.includes('拆第三章分镜')); it.querySelector('.sess-act').click(); return true })()`)
+  await waitFor(`document.querySelector('.sheet-panel .inp')`, '改名输入框')
+  await evaluate(`(() => { const i = document.querySelector('.sheet-panel .inp'); i.value = '第三章分镜草案'; i.dispatchEvent(new Event('input', { bubbles: true })); [...document.querySelectorAll('.sheet-panel .btn.primary')].pop().click(); return true })()`)
+  await waitFor(`[...document.querySelectorAll('.sess-item')].some((x) => x.textContent.includes('第三章分镜草案'))`, '改名后列表刷新')
+  check('改名调用了 flow:agentSessionRename', calls.some((c) => c.channel === 'flow:agentSessionRename' && c.args[1] === 's2' && c.args[2] === '第三章分镜草案'))
+  await evaluate(`(() => { const it = [...document.querySelectorAll('.sess-item')].find((x) => x.textContent.includes('第三章分镜草案')); it.querySelector('.sess-act.danger').click(); return true })()`)
+  await waitFor(`document.querySelector('.sheet-panel .btn.danger')`, '删除确认')
+  await evaluate(`document.querySelector('.sheet-panel .btn.danger').click(); true`)
+  await waitFor(`document.querySelectorAll('.sess-item').length === 2`, '删除后剩两条')
+  check('删除调用了 flow:agentSessionDelete', calls.some((c) => c.channel === 'flow:agentSessionDelete' && c.args[1] === 's2'))
+  // 切回 main：后面的发消息 / 中继测试都基于这条会话的历史
+  await evaluate(`(() => { const it = [...document.querySelectorAll('.sess-item')].find((x) => x.textContent.includes('雾港来信的对话')); it.querySelector('.sess-main').click(); return true })()`)
+  await waitFor(`document.querySelector('.chat-scroll').innerText.includes('冷硬悬疑') && document.querySelector('.sess-btn').textContent.includes('雾港来信的对话')`, '切回主会话')
+  await shot('session-after')
+
   // 3) 发消息 → 实时过程 → 待确认卡片 → 点同意 → 回复
   await evaluate(`(() => { const ta = document.querySelector('.composer-input'); ta.value = '接着写第三章'; ta.dispatchEvent(new Event('input', { bubbles: true })); return true })()`)
   await click('.send-btn')
   await waitFor(`document.querySelector('.pending-card')`, '待确认卡片出现')
   const pendingText = await evaluate(`document.querySelector('.pending-card').innerText`)
   check('待确认卡片带动作名与按钮', pendingText.includes('写第三章') && pendingText.includes('同意执行'))
-  check('flow:agentSend 带上了项目 id 与文本', calls.some((c) => c.channel === 'flow:agentSend' && c.args[0] === 'p-novel' && c.args[1] === '接着写第三章'))
+  check('flow:agentSend 带上了项目 id、文本与当前会话 id', calls.some((c) => c.channel === 'flow:agentSend' && c.args[0] === 'p-novel' && c.args[1] === '接着写第三章' && c.args[3] === activeSession))
   await shot('chat-pending')
   await click('.pending-card .btn.primary')
   await waitFor(`document.querySelector('.chat-scroll').innerText.includes('第三章写好了')`, '同意后出现回复')
-  check('flow:agentApprove 带上 pendingId', calls.some((c) => c.channel === 'flow:agentApprove' && c.args[0] === 'p-novel' && c.args[1] === 'pd1'))
+  check('flow:agentApprove 带上 pendingId 与会话 id', calls.some((c) => c.channel === 'flow:agentApprove' && c.args[0] === 'p-novel' && c.args[1] === 'pd1' && c.args[2] === activeSession))
   await shot('chat-replied')
 
   // 4) 小说页：书架 → 书 → 章节 → 读正文 → 改字保存 → 大纲
@@ -684,6 +782,15 @@ try {
   await evaluate(`(() => { document.querySelector('.scan-close').click(); return true })()`)
   await waitFor(`!document.querySelector('.scan-mask')`, '关闭扫码面板', 5000)
   check('关掉扫码后回到配对页', await evaluate(`document.body.classList.contains('pairing') && Boolean(document.querySelector('.scan-btn'))`))
+
+  // iOS Safari：未装到主屏时出现「添加到主屏幕」提示（直接调导出的 iosTips 传 iPhone UA），能关掉并记住
+  await evaluate(`import('/app.js').then((m) => { m.iosTips('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X 10_15) ApleWebKit/605.1.15.15.29 Safari/604.1'); return true })`)
+  await waitFor(`Boolean(document.querySelector('.ios-tip'))`, 'iOS 提示条出现', 6000)
+  check('iOS Safari：未装主屏就给提示（http 地址下教走中继 https）', await evaluate(`(() => { const t = document.querySelector('.ios-tip'); return Boolean(t) && t.classList.contains('warn') && t.textContent.includes('中继') })()`))
+  await shot('ios-tip')
+  await evaluate(`(() => { document.querySelector('.ios-tip-close').click(); return true })()`)
+  await waitFor(`!document.querySelector('.ios-tip')`, '关掉 iOS 提示', 4000)
+  check('iOS 提示可关闭并记住', await evaluate(`localStorage.getItem('xyt.ios.tip.off') === '1'`))
 
   // 8) 没有未捕获异常
   check('整个过程没有未捕获的页面异常', exceptions.length === 0)

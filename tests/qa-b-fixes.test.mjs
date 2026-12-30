@@ -143,7 +143,9 @@ test('B4/A5: novelRefineFromReview 有 chapterInfo；三条线带 story-deslop �
   }
   const src = fs.readFileSync(path.join(REPO, 'core/novel-line.js'), 'utf8')
   assert.match(src, /chapterInfo: chapterInfo\(projectId, chapterId\)[\s\S]{0,400}wordNumber/s)
-  assert.match(src, /export const DESLOP_RULE = `【写完必须过 story-deslop 去味/)
+  assert.match(src, /export const DESLOP_RULE = `【去 AI 味写作要求/)
+  // 机检不再只是嘴上承诺：代码里真实调用 check-ai-patterns.js 并支持回炉
+  assert.ok(src.includes('runDeslopScan') && src.includes('check-ai-patterns.js') && src.includes('execFileAsync'), '文本线落盘后须真执行机检')
   // draft 的 builtin 不再只有 297 字符：必须带历史/风格/蓝图/去味
   const draftStart = src.indexOf('export async function draft')
   const draftEnd = src.indexOf('export async function check')

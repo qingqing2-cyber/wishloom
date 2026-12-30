@@ -15,7 +15,9 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8')
 
 test('agentSend 把用户消息写进历史后发 user-message 事件（且在 runLoop 之前）', () => {
   const src = read('core/agent/index.js')
-  const iPush = src.indexOf("st.history.push({ role: 'user'")
+  // 2026-12-25：语音消息也要进历史，push 的对象改成多行（多了 audio 字段），
+  // 这里按「role: 'user', text: historyText」定位，不再绑死单行写法。
+  const iPush = src.indexOf("role: 'user', text: historyText")
   assert.ok(iPush > 0, '找不到用户消息入历史那行')
   const iSave = src.indexOf('await saveAgentState(projectId, st)', iPush)
   const iEmit = src.indexOf("type: 'user-message'", iPush)
@@ -24,7 +26,7 @@ test('agentSend 把用户消息写进历史后发 user-message 事件（且在 r
   assert.ok(iEmit > iSave, '事件要在 saveAgentState 之后发（界面重读历史时才拿得到这条）')
   assert.ok(iLoop > iEmit, '事件要在 runLoop 之前发（先看见人说的话，再看见它在想）')
   // 隔离子任务（depth>0）的 userText 是任务指令，不是用户说的话，不能发
-  assert.match(src, /if \(!depth && \(text \|\| attachments\.length\)\)/)
+  assert.match(src, /if \(!depth && \(text \|\| attachments\.length(?: \|\| audioClip)?\)\)/)
 })
 
 test('电脑端小说模式：收到 user-message 重读历史重画消息', () => {

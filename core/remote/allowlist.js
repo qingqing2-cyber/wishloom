@@ -32,10 +32,17 @@ export const REMOTE_CHANNELS = {
   'flow:agentSetDraftTarget': 'write',
   'flow:agentReset': 'write',
   'flow:agentTruncate': 'write',
+  // 多会话（2026-12-21）：手机端看会话列表 / 切换 / 新建 / 改名 / 删除
+  'flow:agentSessions': 'read',
+  'flow:agentSessionNew': 'write',
+  'flow:agentSessionSwitch': 'write',
+  'flow:agentSessionRename': 'write',
+  'flow:agentSessionDelete': 'write',
   'agent:subtasks': 'read',
   'agent:subtaskDetail': 'read',
   'agent:subtaskCancel': 'write',
   'agent:subtaskResume': 'net',
+  'agent:subtasksClear': 'write',
   'agent:compactBlock': 'read',
   // 手机端选文本模型：只读清单 + 一个严格限定的写通道（只改 llm.active / 这一家的 model）
   'remote:models': 'read',
@@ -44,6 +51,7 @@ export const REMOTE_CHANNELS = {
   'expert:list': 'read',
   'expert:team': 'read',
   'expert:member': 'read',
+  'expert:abort': 'write',
   'usage:summary': 'read',
   // 侧栏「清单 / 用量」卡：只放 tool-todo 与 token-meter 两个能力（见下面守卫）
   'cap:call': 'write',
@@ -78,6 +86,10 @@ export const REMOTE_CHANNELS = {
   'flow:shotImage': 'net',
   'flow:shotVideo': 'net',
   'flow:shotAudio': 'net',
+  // 音乐通道（2026-12-21）：手机端看音乐资产 / 触发本机音乐模型
+  'music:list': 'read',
+  'music:generate': 'net',
+  'music:remove': 'write',
   'flow:images': 'net',
   'flow:videos': 'net',
   'flow:audios': 'net',

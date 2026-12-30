@@ -24,6 +24,7 @@ const TABS = [
   ['images', '图片'],
   ['videos', '视频'],
   ['films', '成片'],
+  ['music', '音乐'],
   ['plans', '建议'],
 ]
 
@@ -83,6 +84,7 @@ export function createDrama(ctx) {
       video: n((s) => Boolean(fileOf(s.video))),
       audio: n((s) => Boolean(fileOf(s.audio))),
       films: Array.isArray(p.films) ? p.films.length : 0,
+      music: Array.isArray(p.music) ? p.music.length : 0,
       plans: Array.isArray(p.editPlans) ? p.editPlans.length : 0,
     }
   }
@@ -247,7 +249,7 @@ export function createDrama(ctx) {
     const st = statsOf(project)
     const tabs = h('div', { class: 'seg-tabs' })
     for (const [key, label] of TABS) {
-      const badge = key === 'films' && st.films ? ` ${st.films}` : key === 'plans' && st.plans ? ` ${st.plans}` : ''
+      const badge = key === 'films' && st.films ? ` ${st.films}` : key === 'music' && st.music ? ` ${st.music}` : key === 'plans' && st.plans ? ` ${st.plans}` : ''
       tabs.appendChild(h('button', {
         class: `seg-tab${nav.tab === key ? ' on' : ''}`, type: 'button',
         onclick: () => { nav.tab = key; paint() },
@@ -262,6 +264,7 @@ export function createDrama(ctx) {
     else if (nav.tab === 'images') paintImages(body)
     else if (nav.tab === 'videos') paintVideos(body)
     else if (nav.tab === 'films') paintFilms(body)
+    else if (nav.tab === 'music') paintMusic(body)
     else paintPlans(body)
   }
 
@@ -476,6 +479,30 @@ export function createDrama(ctx) {
         h('span', { class: 'hint', text: [f.seconds ? fmtDur(f.seconds) : '', f.shots ? `${f.shots} 镜` : '', String(f.at || '').slice(0, 10)].filter(Boolean).join(' · ') }),
       ))
       if (rel) card.appendChild(U.mediaEl(p.id, rel, { class: 'shot-video' }))
+      body.appendChild(card)
+    }
+    U.fillMedia(body)
+  }
+
+  /** 音乐：项目 music/ 下已生成的曲子，手机上直接播放、看提示词。 */
+  function paintMusic(body) {
+    const p = project
+    const items = Array.isArray(p.music) ? [...p.music].sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)) : []
+    if (!items.length) {
+      emptyState(body, '还没有音乐', '在电脑上生成音乐后（左栏「音乐」页或让 Agent 生成），这里可以直接播放。')
+      return
+    }
+    const LABEL = { 'ace-step': 'ACE-Step', yue2: 'YuE2', musicgen: 'MusicGen' }
+    for (const m of items) {
+      const card = h('div', { class: 'card shot-card music-card' })
+      card.appendChild(h('div', { class: 'shot-head' },
+        h('span', { class: 'shot-name', text: m.title || '未命名音乐' }),
+        h('span', { class: 'spacer' }),
+        h('span', { class: 'hint', text: [LABEL[m.providerId] || m.providerId || '', m.duration ? `${m.duration}s` : ''].filter(Boolean).join(' · ') }),
+      ))
+      const rel = typeof m.file === 'string' ? m.file : ''
+      if (rel) card.appendChild(U.mediaEl(p.id, rel, { class: 'shot-audio' }))
+      if (m.prompt) card.appendChild(h('div', { class: 'hint', text: String(m.prompt).slice(0, 200) }))
       body.appendChild(card)
     }
     U.fillMedia(body)

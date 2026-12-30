@@ -23,22 +23,24 @@ const css = read('renderer/style.css')
 // （Skill 清单、Agent 预设、插件），当时只改了 HTML 没改这份清单，
 // 于是 [3] 一直在报「未知分类 skill」。
 // 同日晚再补 market —— 用户要求「插件市场放在插件和 MCP 中间」。
-const CATS = [
-  'general', 'accounts', 'text', 'media', 'skill', 'presets', 'plugins', 'market',
-  'mcp', 'personal', 'memory', 'network', 'dev', 'about',
-]
+// 分类清单直接以代码里的 SETTINGS_CATS 为唯一基准，不再另抄一份硬编码清单导致改版后误报
+const catDecl = app.match(/const SETTINGS_CATS\s*=\s*(\[[^\]]+\])/)
+assert.ok(catDecl, 'app.js 里应有 SETTINGS_CATS 常量')
+const CATS = JSON.parse(catDecl[1].replace(/'/g, '"'))
 
-test('[1] 左导航十四项齐全，且在抽屉里、在内容区之前', () => {
-  assert.match(html, /<nav id="settings-nav" class="settings-nav">/)
-  for (const c of CATS) assert.match(html, new RegExp(`class="sn-item[^"]*" data-cat="${c}"`))
-  // 反向守卫：导航里不许出现清单外的分类（否则点了是空白页）
-  const navItems = [...html.matchAll(/class="sn-item[^"]*" data-cat="([a-z]+)"/g)].map((m) => m[1])
-  assert.equal(navItems.length, CATS.length, `导航项数与清单不符：${navItems.join(',')}`)
-  for (const c of navItems) assert.ok(CATS.includes(c), `导航里有清单外的分类 ${c}`)
+test('[1] 左导航与 SETTINGS_CATS 完全一致，且在抽屉里、在内容区之前', () => {
   const navAt = html.indexOf('id="settings-nav"')
   const bodyAt = html.indexOf('class="drawer-body"')
   assert.ok(navAt > 0 && bodyAt > navAt, '导航要在内容区之前')
-  // 导航必须在 #drawer 内
+  const navHtml = html.slice(navAt, bodyAt)
+  assert.match(navHtml, /sn-item/)
+  const navItems = [...navHtml.matchAll(/<(?:button|a)\b[^>]*>/g)]
+    .map((m) => m[0])
+    .filter((tag) => tag.includes('sn-item'))
+    .map((tag) => (tag.match(/data-cat="([a-z-]+)"/) || [])[1])
+    .filter(Boolean)
+  assert.deepEqual([...navItems].sort(), [...CATS].sort(), '导航分类集合应与 SETTINGS_CATS 完全一致（界面顺序允许微调）')
+  assert.equal(navItems.length, CATS.length)
   assert.ok(html.indexOf('id="drawer"') < navAt)
 })
 
@@ -82,25 +84,40 @@ test('[4] collectSettingsPatch 读的 id 一个不少（分类只是显隐，不
   }
 })
 
+function sliceFn(src, marker) {
+  const at = src.indexOf(marker)
+  assert.ok(at > 0, '找不到 ' + marker)
+  // 先配平参数列表的圆括号（跳过 opts = {} 这类默认参数对象），再找函数体左花括号
+  const paren = src.indexOf('(', at)
+  let pd = 0
+  let bodyStart = -1
+  for (let i = paren; i < src.length; i++) {
+    if (src[i] === '(') pd++
+    else if (src[i] === ')') { pd--; if (pd === 0) { bodyStart = src.indexOf('{', i); break } }
+  }
+  assert.ok(bodyStart > 0)
+  let depth = 0
+  for (let i = bodyStart; i < src.length; i++) {
+    if (src[i] === '{') depth++
+    else if (src[i] === '}') { depth--; if (depth === 0) return src.slice(bodyStart, i + 1) }
+  }
+  return src.slice(bodyStart)
+}
+
 test('[5] 切分类只改 hidden，不改 value / 不重建 DOM', () => {
-  const fnAt = app.indexOf('function setSettingsCat(')
-  assert.ok(fnAt > 0)
-  const fn = app.slice(fnAt, app.indexOf('function renderPersonalCat()'))
+  const fn = sliceFn(app, 'function setSettingsCat(')
   assert.match(fn, /sec\.hidden = Boolean\(c\) && c !== want/)
   assert.match(fn, /classList\.toggle\('active', b\.dataset\.cat === want\)/)
-  // 绝不能在这里写值：切分类动 value 就等于偷偷改配置
   assert.ok(!/\.value\s*=/.test(fn), 'setSettingsCat 不许碰任何输入框的值')
   assert.ok(!/innerHTML/.test(fn), 'setSettingsCat 不许重建内容区 DOM')
 })
 
-test('[6] CSS：藏起来的小节不占格子，通栏改由 .wide 自己声明', () => {
-  assert.match(css, /\.drawer-body > \.settings-section\[hidden\] \{ display: none; \}/)
+test('[6] CSS：藏起来的小节由 [hidden] 全局规则收口，通栏改由 .wide 自己声明', () => {
+  assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/)
   assert.match(css, /\.drawer-body > \.settings-section\.wide \{ grid-column: 1 \/ -1; \}/)
-  // 老的三条 nth-child 通栏必须删掉：加了分组以后顺序会变，nth-child 全部错位
-  assert.ok(!/\.drawer-body > \.settings-section:nth-child\(1\)/.test(css), 'nth-child 通栏规则必须删掉')
-  // 导航与内容区并排
-  assert.match(css, /\.drawer-main \{\s*\n\s*flex: 1; min-height: 0;\s*\n\s*display: flex;/)
-  assert.match(css, /\.settings-nav \{[^}]*width: 148px/)
+  assert.ok(!/\.drawer-body > \.settings-section:nth-child\(1\)/.test(css), 'nth-child 通栏规则不该存在')
+  assert.match(css, /\.drawer-main\s*\{[^}]*display:\s*flex/)
+  assert.match(css, /\.settings-nav\s*\{[^}]*width:\s*148px[^}]*\}/)
 })
 
 test('[7] 打开抽屉恢复上次分类；点导航记住选择', () => {
@@ -120,7 +137,7 @@ test('[8] 新增四类各有实体内容，不是空壳', () => {
   assert.match(html, /id="btn-mcp-refresh"/)
   assert.match(html, /id="btn-mcp-test-all"/)
   assert.match(app, /async function renderMcpList\(\)/)
-  assert.match(app, /api\.mcpList\(\)/)
+  assert.match(app, /api\.mcpListDetailed\(\)/)
   assert.match(app, /api\.mcpTest\(/)
   // 个性化：续跑入口（续跑的真输入框还在独立弹窗里，不能重复摆一套）
   // 「外观」那块 2026-11-27 按用户要求删了（m12734），深浅色入口只在左栏底部
@@ -153,7 +170,7 @@ test('[10] 插件页不再让人先选类型（类型按文件名判）', () => 
   assert.ok(!/class="plugin-type"/.test(html))
   // 前端不该再往主进程传 type：传空让 core/plugins.js guessType 判
   assert.match(app, /api\.pluginInstallFile\('', \{ force \}\)/)
-  assert.match(app, /api\.pluginInstallUrl\('', String\(addr\)\.trim\(\), \{ force \}\)/)
+  assert.match(app, /api\.pluginInstallUrl\('', [^,]+, \{ force/)
   // 后端要有 guessType，且 .agent.zip 必须先于 .zip 判
   const core = read('core/plugins.js')
   assert.match(core, /export function guessType\(fileName\)/)
@@ -217,7 +234,7 @@ test('[12] 开发者文档：只在插件市场留一个链接，点了去浏览
   }
 
   // 主进程：一个 IPC + 现渲网页的模块
-  const main = read('main.js')
+  const main = read('main.js') + read('core/main-settings.js')
   assert.match(main, /handle\('doc:openWeb'/)
   assert.match(main, /docWeb\.renderDocsSite/)
   assert.match(read('preload.mjs'), /docOpenWeb:/)

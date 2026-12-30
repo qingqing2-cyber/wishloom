@@ -163,21 +163,26 @@ export function mountBoard(ctx) {
 
   // ------------------------------------------------------------ 模式切换
 
-  /** 画布模式 ↔ 资产库模式。两者共用中栏那块地方，用 hidden 互斥。 */
+  /** 中栏视图显隐（2026-12-25 起三态）：资产库 / 画布 / 剪辑工作台共用 state.viewMode 一个真相。 */
   function applyMode() {
-    const on = B.mode
+    // 兼容旧路径：state.viewMode 没初始化时退回家板自己的 B.mode
+    const vm = ctx.state?.viewMode || (B.mode ? 'board' : 'assets')
+    const on = vm === 'board'
+    const ed = vm === 'editor'
+    B.mode = on
     const cards = $('#cards')
     const pane = $('#board-pane')
     const bar = $('#tab-toolbar')
     const tabs = $('#tabs')
     const btn = $('#btn-board-mode')
-    if (cards) cards.hidden = on
+    // 工作台态下卡片同样要藏（两道 applyMode 都算上 editor，谁后调都不会让资产库冒出来）
+    if (cards) cards.hidden = on || ed
     if (pane) pane.hidden = !on
     // 画布模式下工具栏没意义（那些按钮都是给卡片列表用的），藏掉换更多画布空间
-    if (bar) bar.hidden = on
+    if (bar) bar.hidden = on || ed
     // 标签行也一样：不藏它，画布永远只能在它下面那一块里画，中栏一大半是白占的。
     // 「画布 / 资产库」这个切换键此时在工具条上有替身（#board-exit），不会丢入口。
-    if (tabs) tabs.hidden = on
+    if (tabs) tabs.hidden = on || ed
     if (btn) {
       btn.textContent = on ? '资产库' : '画布'
       btn.classList.toggle('on', on)
@@ -226,6 +231,11 @@ export function mountBoard(ctx) {
 
   async function toggle() {
     if (!ctx.state.project) return toast('先打开一个项目', 'warn')
+    // 2026-12-25：三态视图（资产库 / 画布 / 剪辑工作台）统一走 app.js 的协调器 viewCtl。
+    if (typeof ctx.setViewMode === 'function') {
+      await ctx.setViewMode(B.mode ? 'assets' : 'board')
+      return
+    }
     B.mode = !B.mode
     applyMode()
     if (B.mode) {

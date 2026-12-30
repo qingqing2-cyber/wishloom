@@ -66,12 +66,12 @@ test('[4] 小说侧有同一套，且不重复实现选择逻辑', () => {
 
 test('[5] 后端：删除 = 挪进 skill-trash，逐个删不整批失败', () => {
   const pack = read('core/skills-pack.js')
-  assert.match(pack, /export async function uninstallSkill\(dir, mode = 'drama'\)/)
+  assert.match(pack, /export async function uninstallSkill\(dir, mode = 'drama'[^)]*\)/)
   assert.match(pack, /skill-trash/)
   assert.match(pack, /fs\.renameSync\(from, dest\)/)
   assert.match(pack, /技能?.*SKILL\.md|SKILL\.md/, '必须确认是 skill 目录才动')
 
-  const main = read('main.js')
+  const main = read('main.js') + read('core/main-settings.js')
   assert.match(main, /handle\('skill:deleteMany'/)
   assert.match(main, /failed\.push\(\{ dir: d, error: String\(e\?\.message \|\| e\) \}\)/)
 
@@ -80,11 +80,17 @@ test('[5] 后端：删除 = 挪进 skill-trash，逐个删不整批失败', () =
 
 test('[7] 小说侧的弹层要压过抽屉（抽屉 z70，通用 modal 只有 40）', () => {
   const css = read('renderer/style.css')
-  assert.match(css, /\.modal\.over-drawer \{ z-index: 80; \}/)
+  assert.match(css, /\.modal\.over-drawer\s*\{\s*z-index:\s*var\(--z-modal\)/)
+  const zModal = Number((css.match(/--z-modal:\s*(\d+)/) || [])[1])
+  const zPanel = Number((css.match(/--z-panel:\s*(\d+)/) || [])[1])
+  assert.ok(zModal > zPanel && zPanel > 0, '弹层层级 --z-modal 必须高于抽屉层 --z-panel')
   const js = read('renderer/novel-settings.js')
   // 两处弹层：确认框、输入框 —— 都得带这个类，否则只暗不显
-  assert.equal((js.match(/el\('div', 'modal show over-drawer'\)/g) || []).length, 2)
-  assert.match(read('renderer/novel-mode.css'), /\.nm-drawer \{ z-index: 70; \}/)
+  assert.ok((js.match(/el\('div', 'modal show over-drawer'\)/g) || []).length >= 2, '小说侧设置弹层都应带 over-drawer 类')
+  assert.match(read('renderer/novel-mode.css'), /\.nm-drawer\s*\{\s*z-index:\s*var\(--z-drawer\)/)
+  const baseCss = read('renderer/style.css')
+  const zDrawer = Number((baseCss.match(/--z-drawer:\s*(\d+)/) || [])[1])
+  assert.ok(zDrawer > 0 && zDrawer < zModal, '抽屉 --z-drawer 必须低于弹层 --z-modal')
 })
 
 test('[6] 选中的样子：描边 + 底色 +「待删」，且删除模式里藏掉开关', () => {

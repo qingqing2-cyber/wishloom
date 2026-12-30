@@ -7,12 +7,12 @@
  * 业务接口（/api/*、/ws、/relay）一律不缓存、不拦截 —— 数据永远现取现算，
  * 也不希望中继或配对结果被 Service Worker 插一脚。
  */
-const CACHE = 'xyt-mobile-shell-v7'
+const CACHE = 'xyt-mobile-shell-v11'
 const SHELL = [
   '/',
   '/index.html',
-  '/style.css?v=20261220h',
-  '/app.js?v=20261220h',
+  '/style.css?v=20261224a',
+  '/app.js?v=20261224a',
   '/api.js',
   '/ui.js',
   '/chat.js',

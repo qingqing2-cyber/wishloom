@@ -228,23 +228,24 @@ export function installRemoteHandlers({ handle, callChannel, getVersion: gv } = 
     const TEXT_KINDS = new Set(['openai', 'anthropic', 'account', ''])
     const providers = Object.entries(llm.providers || {})
       .filter(([, p]) => TEXT_KINDS.has(String(p?.kind ?? '')))
-      .map(([id, p]) => providerView('llm', id, p, llm.model))
+      .map(([id, p]) => providerView('llm', id, p, llm.model, cfg))
     const channels = {
       llm: { kind: 'llm', label: '文本', active, providers },
-      image: { kind: 'image', label: '生图', active: String(cfg?.image?.active || ''), providers: channelProviders('image', cfg?.image) },
-      video: { kind: 'video', label: '生视频', active: String(cfg?.video?.active || ''), providers: channelProviders('video', cfg?.video) },
-      tts: { kind: 'tts', label: '音频', active: String(cfg?.tts?.active || ''), providers: channelProviders('tts', cfg?.tts) },
+      image: { kind: 'image', label: '生图', active: String(cfg?.image?.active || ''), providers: channelProviders('image', cfg?.image, cfg) },
+      video: { kind: 'video', label: '生视频', active: String(cfg?.video?.active || ''), providers: channelProviders('video', cfg?.video, cfg) },
+      tts: { kind: 'tts', label: '音频', active: String(cfg?.tts?.active || ''), providers: channelProviders('tts', cfg?.tts, cfg) },
       edit: editChannelView(cfg),
+      music: { kind: 'music', label: '音乐', active: String(cfg?.music?.active || ''), providers: channelProviders('music', cfg?.music, cfg) },
     }
     return { active, providers, channels }
   })
 
   /** 某一类通道（生图/生视频/音频）的供应商与模型清单。 */
-  function channelProviders(kind, bucket) {
-    return Object.entries(bucket?.providers || {}).map(([id, p]) => providerView(kind, id, p, ''))
+  function channelProviders(kind, bucket, cfg) {
+    return Object.entries(bucket?.providers || {}).map(([id, p]) => providerView(kind, id, p, '', cfg))
   }
 
-  function providerView(kind, id, p, fallbackModel) {
+  function providerView(kind, id, p, fallbackModel, cfg) {
     const cur = String(p?.model || fallbackModel || '')
     let built = []
     try {
@@ -255,11 +256,18 @@ export function installRemoteHandlers({ handle, callChannel, getVersion: gv } = 
     // 关键：聚合网关 / 自建通道的候选清单只在它自己的 models[] 里（内置表里没有），
     // 少了这一段手机端下拉就只剩「当前模型」一条，看着像选不了。
     const own = Array.isArray(p?.models) ? p.models.map((m) => String(m)) : []
+    // 2026-12-24：还要带上探活拿到的「服务商现在认哪些模型」—— 配置里的 models[]
+    // 是上次保存时的快照，网关加了路由 / 服务商上了新模型都不会自动进去
+    // （实测 qwen 165 vs 29、openrouter 446 vs 39、magpie 57 vs 45，手机端看着就是不全）。
+    const live = cfg?.modelLive?.[`${kind}:${id}`]
+    const liveIds = Array.isArray(live?.ids) ? live.ids.map((m) => String(m)) : []
+    const labels = live?.labels && typeof live.labels === 'object' ? live.labels : null
     return {
       id,
       label: String(p?.label || id),
       model: cur,
-      models: [...new Set([cur, ...own, ...built].filter(Boolean))].slice(0, 400),
+      models: [...new Set([cur, ...liveIds, ...own, ...built].filter(Boolean))].slice(0, 600),
+      ...(labels ? { labels } : {}),
     }
   }
 
@@ -296,7 +304,7 @@ export function installRemoteHandlers({ handle, callChannel, getVersion: gv } = 
     const k = String(kind || '')
     const pid = String(providerId || '').trim().slice(0, 80)
     const mid = String(modelId || '').trim().slice(0, 200)
-    if (!['llm', 'image', 'video', 'tts', 'edit'].includes(k)) throw new Error('不支持的通道类型')
+    if (!['llm', 'image', 'video', 'tts', 'edit', 'music'].includes(k)) throw new Error('不支持的通道类型')
     if (!pid || !mid || /[\u0000-\u001f]/.test(mid)) throw new Error('模型名不合法')
     const cfg = appStore.loadConfig()
     if (k === 'edit') {

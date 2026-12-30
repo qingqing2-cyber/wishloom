@@ -62,9 +62,14 @@ export function installExpertTeam({ api, aside, getProjectId } = {}) {
   const title = el('span', 'et-title', '专家成员')
   const gap = el('span', 'et-head-gap')
   const badge = el('span', 'et-badge')
+  // 在干活的成员给一个「暂停」按钮（2026-12-23），不用退回主对话去点暂停
+  const stopBtn = el('button', 'btn ghost mini et-stop', '暂停')
+  stopBtn.type = 'button'
+  stopBtn.hidden = true
+  stopBtn.title = '暂停这位成员这一轮（做到哪算哪，已写入的不撤回）'
   const refreshBtn = el('button', 'btn ghost mini', '刷新')
   refreshBtn.type = 'button'
-  head.append(back, title, gap, badge, refreshBtn)
+  head.append(back, title, gap, badge, stopBtn, refreshBtn)
   pane.appendChild(head)
 
   const body = el('div', 'et-body')
@@ -116,6 +121,7 @@ export function installExpertTeam({ api, aside, getProjectId } = {}) {
 
   function paint(d) {
     body.innerHTML = ''
+    stopBtn.hidden = true
     if (!d || d.ok === false) {
       body.appendChild(el('div', 'et-empty', d?.error || '读不到这位成员的状态'))
       badge.textContent = ''
@@ -127,6 +133,11 @@ export function installExpertTeam({ api, aside, getProjectId } = {}) {
     const st = String(d.status || 'idle')
     badge.textContent = STATE_TEXT[st] || st
     badge.className = `et-badge ${st}`
+    if (st === 'running' && typeof api.expertAbort === 'function') {
+      stopBtn.hidden = false
+      stopBtn.disabled = false
+      stopBtn.textContent = '暂停'
+    }
 
     // 当前任务
     const facts = el('div', 'et-facts')
@@ -193,6 +204,7 @@ export function installExpertTeam({ api, aside, getProjectId } = {}) {
     title.textContent = '专家成员'
     badge.textContent = ''
     badge.className = 'et-badge'
+    stopBtn.hidden = true
     body.innerHTML = ''
     body.appendChild(el('div', 'et-empty', '读取中…'))
     clearInterval(poller)
@@ -209,6 +221,20 @@ export function installExpertTeam({ api, aside, getProjectId } = {}) {
 
   back.onclick = close
   refreshBtn.onclick = () => loadAndPaint()
+  stopBtn.onclick = async () => {
+    const pid = String(getProjectId?.() || '')
+    if (!pid || !memberId) return
+    stopBtn.disabled = true
+    stopBtn.textContent = '暂停中…'
+    try {
+      await api.expertAbort(pid, memberId)
+    } catch {
+      stopBtn.disabled = false
+      stopBtn.textContent = '暂停'
+      return
+    }
+    await loadAndPaint()
+  }
 
   return {
     open,

@@ -18,7 +18,7 @@ test('上下文预算：bili 在场时发完整历史，不在场时本地预算
   assert.equal(agent.wireBudgetForTest(llm, true), 240000)
   const wire = agent.wireBudgetForTest(llm, false)
   const local = agent.localCompactBudgetForTest(llm, false)
-  assert.ok(wire <= 60000)
+  assert.ok(wire <= 120000, 'wire 预算不得超过 12 万字符（2026-12-26 从 6 万上调，容纳 28 章章纲级任务）')
   assert.equal(local, Math.floor(wire * 0.85))
 })
 

@@ -144,14 +144,41 @@ function normalizeOptions(raw) {
   return out
 }
 
-const NO_TOOL_INTERFACE_CLAIM = /(?:没有|未提供|未开放|未接入|缺少|无)\s*(?:(?:提供|实际|真正|任何)\s*)*(?:(?:可调用|可以调用|能调用|可用)(?:的)?\s*工具(?:接口|通道)?|工具(?:接口|通道))/i
+// 2026-12-25：成员模型的新说法（「运行环境未提供这些工具 / 被工具环境阻塞 /
+// 没有可调用的许愿台 JSON 动作接口 / 工具检索只返回了 AgentStop」）也要认出来，
+// 否则纠偏不触发，成员就把「我不会调」当成最终结论交回去了。
+const NO_TOOL_INTERFACE_CLAIM = new RegExp([
+  '(?:没有|未提供|未开放|未接入|缺少|无)\\s*(?:(?:提供|实际|真正|任何)\\s*)*(?:(?:可调用|可以调用|能调用|可用)(?:的)?\\s*工具(?:接口|通道)?|工具(?:接口|通道))',
+  '(?:当前|本)?\\s*(?:运行环境|会话|接口|工具环境)\\s*(?:未提供|没有提供|没有|缺少|阻塞|受限|检索不到|找不到).{0,150}(?:工具|接口|动作通道)',
+  '(?:没有|未提供|缺少|找不到).{0,12}(?:可调用|可以调用|可用)的.{0,80}(?:工具|接口|动作通道)',
+  '工具检索.{0,16}(?:只|仅).{0,8}(?:返回|有|找到)',
+  '(?:未|没有)(?:找到|检索到).{0,12}任务必需',
+].join('|'), 'i')
 const CANNOT_WRITE_CLAIM = /(?:无法|不能够|不能|没法)\s*(?:(?:直接|实际|执行|完成|进行|开展)\s*)*(?:写入|保存|覆盖|机检|体检|进度登记)|(?:未|尚未|没有)\s*(?:(?:实际|真正)\s*)?(?:执行|调用|写入|保存|改稿|修改|取回|读取|核验|核对|进度登记)/i
 
-/** 只纠正与实时工具表矛盾的「没有工具接口/通道、实际没执行」声明，最多重试一次。 */
-export function unavailableWriteClaimDisposition(text, writeToolAvailable, retryCount = 0) {
-  if (writeToolAvailable !== true) return 'none'
+/** 这段话是不是在同时声明「没有工具接口」和「没法写入/没执行」——纠偏只认这种组合。 */
+export function claimsWriteBlocked(text) {
   const raw = String(text || '')
-  if (!NO_TOOL_INTERFACE_CLAIM.test(raw) || !CANNOT_WRITE_CLAIM.test(raw)) return 'none'
+  return NO_TOOL_INTERFACE_CLAIM.test(raw) && CANNOT_WRITE_CLAIM.test(raw)
+}
+
+/**
+ * 只纠正与实时工具表矛盾的「没有工具接口/通道、实际没执行」声明，最多重试一次。
+ *
+ * 2026-12-25 实测事故（《神烦》C115）：成员已经 write_manuscript 成功、audit 也过了，
+ * 收尾时又复述了一句「本轮没有实际执行写入」——纠偏第二次命中，旧规则直接以
+ * 「本轮未执行写入」收工，主理人据此判「没落库、未验收」，而磁盘上早就是新稿了。
+ * 所以这里加一条硬前提：**本轮已经真写过正文就一律放行**，不再拿一句声明当结论。
+ */
+export function unavailableWriteClaimDisposition(
+  text,
+  writeToolAvailable,
+  retryCount = 0,
+  { wroteThisRun = false } = {},
+) {
+  if (writeToolAvailable !== true) return 'none'
+  if (wroteThisRun === true) return 'none'
+  if (!claimsWriteBlocked(text)) return 'none'
   return Number(retryCount) > 0 ? 'stop' : 'retry'
 }
 
@@ -161,10 +188,62 @@ export function unavailableWriteClaimDisposition(text, writeToolAvailable, retry
  *   ② set_progress / progress 这类内部动作转成「只记进度」，不喂给 toolByName
  *   ③ 保留 options —— 要人做选择时，把选项一起给出来，界面上就能真点
  */
+/**
+ * 动作里「工具名」可能用的字段。
+ *
+ * 2026-12-25 用户手机端报障：group 路由组里不同上游各有各的方言 ——
+ *   {"action":"read_manuscript","chapter":"C115"}
+ *   {"tool":"read_manuscript","parameters":{"chapter":"C115"}}
+ *   {"tool":"read_manuscript","params":{...}} / {"arguments":{...}}
+ * 旧解析只认 tool + args，结果工具名/参数被静默丢掉：read_manuscript 走「不传章节 =
+ * 第一章」的默认，成员读回来是 C03，以为工具没挂载就收工了。这里把方言收成一件事。
+ */
+const TOOL_FIELDS = ['tool', 'action', 'tool_name', 'toolName']
+const ARG_FIELDS = ['args', 'parameters', 'params', 'arguments', 'input']
+const ACTION_RESERVED = new Set([...TOOL_FIELDS, 'function', ...ARG_FIELDS, 'reply', 'thought', 'done', 'progress', 'options'])
+
+/** 从动作对象里取工具名（含 OpenAI 风格的 function.name）。 */
+function actionToolOf(obj) {
+  for (const k of TOOL_FIELDS) {
+    const v = obj?.[k]
+    if (v != null && s(v).trim()) return s(v).trim()
+  }
+  if (typeof obj?.function === 'string' && obj.function.trim()) return obj.function.trim()
+  const fn = obj?.function && typeof obj.function === 'object' && !Array.isArray(obj.function) ? obj.function : null
+  if (fn && s(fn.name).trim()) return s(fn.name).trim()
+  return ''
+}
+
+/** 取参数对象：args / parameters / params / arguments / input，以及顶层散参数。 */
+function actionArgsOf(obj) {
+  let raw = null
+  for (const k of ARG_FIELDS) {
+    if (obj?.[k] != null) { raw = obj[k]; break }
+  }
+  if (raw == null) {
+    const fn = obj?.function && typeof obj.function === 'object' && !Array.isArray(obj.function) ? obj.function : null
+    if (fn?.arguments != null) raw = fn.arguments
+  }
+  let args = {}
+  if (typeof raw === 'string') {
+    const parsed = looseJson(raw)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = { ...parsed }
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    args = { ...raw }
+  }
+  // 顶层散落的参数（模型常把 chapter/text 直接放在 action 旁边）：并进来，绝不静默丢
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (ACTION_RESERVED.has(k)) continue
+    if (args[k] === undefined) args[k] = v
+  }
+  return args
+}
+
 export function parseAgentAction(text) {
   const obj = looseJson(text)
   if (agentActionIssue(text)) return null
-  let tool = obj.tool ? s(obj.tool).trim() : ''
+  let tool = actionToolOf(obj)
+  const args = actionArgsOf(obj)
   const reply = typeof obj.reply === 'string' ? obj.reply : ''
   const thought = typeof obj.thought === 'string' ? obj.thought : ''
   const done = Boolean(obj.done)
@@ -172,14 +251,14 @@ export function parseAgentAction(text) {
   const options = normalizeOptions(obj.options)
 
   if (['set_progress', 'progress', 'record_progress'].includes(tool)) {
-    if (obj.args && typeof obj.args === 'object' && !Array.isArray(obj.args)) progress = { ...obj.args }
+    progress = { ...args }
     tool = ''
   }
   // 只有选项、没有话，也算一次有效回复：界面会照着画按钮。
   if (!tool && !reply && !thought && !done && progress == null && !options.length) return null
   return {
     tool,
-    args: obj.args && typeof obj.args === 'object' && !Array.isArray(obj.args) ? obj.args : {},
+    args,
     reply,
     thought,
     done,
@@ -192,12 +271,19 @@ export function agentActionIssue(text) {
   const obj = looseJson(text)
   if (obj == null) return { code: 'invalid_json', message: 'JSON 语法不完整或引号、逗号写错', hint: '下一条只输出一个完整 JSON 对象；长内容拆成多次工具调用。' }
   if (typeof obj !== 'object' || Array.isArray(obj)) return { code: 'invalid_object', message: '动作必须是 JSON 对象', hint: '不要输出数组或字符串作为整个动作。' }
-  for (const field of ['tool', 'reply', 'thought']) {
+  for (const field of [...TOOL_FIELDS, 'reply', 'thought']) {
     if (obj[field] != null && typeof obj[field] !== 'string') return { code: 'invalid_field', message: `${field} 必须是字符串`, hint: `把 ${field} 改成字符串，并仅保留本次动作需要的字段。` }
   }
-  if (obj.args != null && (typeof obj.args !== 'object' || Array.isArray(obj.args))) return { code: 'invalid_args', message: 'args 必须是 JSON 对象', hint: '把参数直接放在 args 对象里，不要再编码成字符串或数组。' }
+  for (const field of ARG_FIELDS) {
+    if (obj[field] == null) continue
+    // arguments 允许是 JSON 字符串（OpenAI 风格），其余必须是对象
+    if (field === 'arguments' && typeof obj[field] === 'string') continue
+    if (typeof obj[field] !== 'object' || Array.isArray(obj[field])) {
+      return { code: 'invalid_args', message: `${field} 必须是 JSON 对象`, hint: '把参数直接放在 args 对象里，不要再编码成字符串或数组。' }
+    }
+  }
   if (obj.done != null && typeof obj.done !== 'boolean') return { code: 'invalid_done', message: 'done 必须是 true 或 false', hint: '不要把布尔值放在引号里。' }
-  if (!s(obj.tool).trim() && !s(obj.reply).trim() && !s(obj.thought).trim() && !obj.done && obj.progress == null && !normalizeOptions(obj.options).length) {
+  if (!actionToolOf(obj) && !s(obj.reply).trim() && !s(obj.thought).trim() && !obj.done && obj.progress == null && !normalizeOptions(obj.options).length) {
     return { code: 'missing_action', message: 'JSON 合法，但没有工具动作、回复或进度', hint: '要执行工具就填写 tool 和 args；要回复就填写 reply。' }
   }
   return null

@@ -150,6 +150,21 @@ function guarded(abs) {
   return ''
 }
 
+/**
+ * 这条命令是不是 PowerShell 语法（2026-12-26 实测：模型在 Windows 上直接写
+ * `Get-ChildItem … | Where-Object { $_.Name … }`，交给 cmd.exe 会报「不是内部或外部命令」
+ * 或直接退出码 5 且 stderr 为空 —— 模型看不到原因只会反复重试）。
+ * 认出来就改用 powershell.exe 执行，并带 UTF-8 输出前缀避免中文乱码。
+ */
+export function looksPowerShellCommand(cmd) {
+  const s = String(cmd || '').trim()
+  if (!s) return false
+  if (/^(Get|Set|New|Remove|Test|Join|Split|Select|Where|ForEach|Start|Stop|Copy|Move|Rename|Write|Out|Import|Export|Invoke|Measure|Sort|Group|ConvertTo|ConvertFrom)-/i.test(s)) return true
+  if (/\|\s*(Where-Object|ForEach-Object|Select-Object|Sort-Object|Measure-Object)\b/i.test(s)) return true
+  if (/\$_\.|\$env:[A-Za-z_]|-ErrorAction\b|-Recurse\b|-Path\b|-Directory\b/i.test(s)) return true
+  return false
+}
+
 /** 跑一条命令。异步 spawn —— 同步会把这个 Electron 主进程卡死。 */
 function run(cmd, args, { cwd, timeoutMs = 120000, env, shell } = {}) {
   return new Promise((resolve) => {
@@ -321,8 +336,23 @@ export const FS_TOOLS = [
       if (g) return bad(`${file} 落在受保护的位置（${g}），不能直接写。换一个具体一点的路径。`)
       try {
         await fsp.mkdir(path.dirname(file), { recursive: true })
-        if (a?.append === true) await fsp.appendFile(file, text, 'utf8')
-        else await fsp.writeFile(file, text, 'utf8')
+        // Windows PowerShell 5.1 对「没有 BOM 的 .ps1」按系统 ANSI（GBK）解析 —— UTF-8 中文路径/人名全乱码报错，
+        // 模型看不到 stderr 以为脚本能用而白耗步骤（2026-12-26 实测）。写/追加 .ps1 自动确保开头只有一个 UTF-8 BOM。
+        const isPs1 = /\.ps1$/i.test(file)
+        if (a?.append === true) {
+          let needBom = false
+          if (isPs1) {
+            try {
+              const ex = await fsp.readFile(file)
+              needBom = ex.length === 0 || !(ex[0] === 0xEF && ex[1] === 0xBB && ex[2] === 0xBF)
+            } catch { needBom = true }
+          }
+          const payload = needBom && !text.startsWith('﻿') ? `﻿${text}` : text
+          await fsp.appendFile(file, payload, 'utf8')
+        } else {
+          const payload = isPs1 && !text.startsWith('﻿') ? `﻿${text}` : text
+          await fsp.writeFile(file, payload, 'utf8')
+        }
         const st = await fsp.stat(file)
         return ok(`${a?.append === true ? '追加' : '写入'} ${text.length} 字到 ${file}（现在 ${st.size} 字节）`, { file, bytes: st.size })
       } catch (e) {
@@ -422,7 +452,7 @@ export const FS_TOOLS = [
     name: 'run_command',
     kind: 'write',
     label: '跑一条命令',
-    desc: '在指定目录跑一条 shell 命令，把 stdout / stderr 收回来（各留最后 6000 字）。默认超时 120 秒。**这是真执行**：装依赖、跑脚本、git 都靠它；也能删东西，所以动手前把命令原样念给用户听。',
+    desc: '在指定目录跑一条命令，把 stdout / stderr 收回来（各留最后 6000 字）。默认超时 120 秒。Windows 下可以直接写 PowerShell 命令（Get-ChildItem / Where-Object / $_ 这类会自动改用 PowerShell 执行，中文输出不乱码）；node / npm / git 等普通命令照常。**这是真执行**：装依赖、跑脚本、git 都靠它；也能删东西，所以动手前把命令原样念给用户听。',
     params: {
       command: '要跑的命令（整条，例如 npm install -g foo）',
       cwd: '在哪个目录跑，不填项目目录',
@@ -439,9 +469,24 @@ export const FS_TOOLS = [
       } catch {
         return bad(`工作目录不存在：${cwd}`)
       }
-      const r = await run(cmd, [], { cwd, timeoutMs })
+      // Windows：PowerShell 语法自动换 powershell.exe 跑（cmd.exe 不认这些 cmdlet）；
+      // 输出前缀把控制台编码切成 UTF-8，中文不再乱码。普通命令仍走 cmd（node/npm/git 的 PATH 行为不变）。
+      const win = process.platform === 'win32'
+      const usePs = win && looksPowerShellCommand(cmd)
+      const psCmd = `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ${cmd}`
+      const psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd]
+      let r = usePs
+        ? await run('powershell.exe', psArgs, { cwd, timeoutMs, shell: false })
+        : await run(cmd, [], { cwd, timeoutMs })
+      let via = usePs ? '（按 PowerShell 执行）' : ''
+      // Electron 里 cmd.exe 偶发「退出码 5 + stdout/stderr 全空」：同一句改用 PowerShell 再试一次，
+      // 宁可多一跳，也别让模型对着空错误瞎猜。
+      if (!usePs && win && r.code === 5 && !r.out && !r.err) {
+        const r2 = await run('powershell.exe', psArgs, { cwd, timeoutMs: Math.min(timeoutMs, 90000), shell: false })
+        if (r2.code === 0 || r2.out || r2.err) { r = r2; via = '（cmd 起不来，已改用 PowerShell）' }
+      }
       const okRun = r.code === 0
-      const head = okRun ? `跑完了（退出码 0）` : `没跑成（退出码 ${r.code}${r.note ? '，' + r.note : ''}）`
+      const head = okRun ? `跑完了（退出码 0）${via}` : `没跑成（退出码 ${r.code}${r.note ? '，' + r.note : ''}）${via}`
       return {
         ok: okRun,
         summary: `${head}：${cmd.slice(0, 80)}`,

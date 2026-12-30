@@ -60,17 +60,26 @@ function sleep(ms, signal) {
 function conf() {
   const cfg = loadConfig()
   const p = cfg?.video?.providers?.['comfyui-video'] ?? {}
+  // FastWan 加速 LoRA（2026-12-23，社区 Wan 2.2 5B 10 步方案）：
+  // 填了 lora 名就挂 LoraLoaderModelOnly，默认 10 步 / CFG 1 / euler / simple；
+  // 留空 = 原来的 20 步 / CFG 5。权重在 ComfyUI 的 loras/wan5b/ 下。
+  const fastLora = String(p.fastLora || '').trim()
+  const fastOn = Boolean(fastLora)
   return {
     baseUrl: (p.baseUrl || 'http://127.0.0.1:8188').replace(/\/+$/, ''),
     unet: p.unet || 'Wan2.2-TI2V-5B-Q4_K_M.gguf',
     clip: p.clip || 'umt5_xxl_fp8_e4m3fn_scaled.safetensors',
     vae: p.vae || 'wan2.2_vae.safetensors',
-    steps: Number(p.steps ?? 20),
-    cfg: Number(p.cfg ?? 5),
+    fastLora,
+    fastOn,
+    // 开了 FastWan 就整套走 10 步 / CFG 1 的蒸馏档（旧配置里存的 20 步 / CFG 5 不再沿用）；
+    // 想自己调就写 fastSteps / fastCfg。
+    steps: fastOn ? Number(p.fastSteps ?? 10) : Number(p.steps ?? 20),
+    cfg: fastOn ? Number(p.fastCfg ?? 1) : Number(p.cfg ?? 5),
     shift: Number(p.shift ?? 8),
     fps: Number(p.fps ?? 16),
-    sampler: p.sampler || 'euler',
-    scheduler: p.scheduler || 'simple',
+    sampler: fastOn ? 'euler' : p.sampler || 'euler',
+    scheduler: fastOn ? 'simple' : p.scheduler || 'simple',
     // 8G 显存的画面上限：超过就等比缩小，否则必爆
     maxPixels: Number(p.maxPixels ?? 590000),
     // 输入/输出目录跟 ComfyUI 安装目录走（设置 → 开发者 → 本地服务 → ComfyUI）。
@@ -211,26 +220,11 @@ export async function generateLocalVideo(p, opts) {
   return generateWanVideo(p, opts)
 }
 
-/** Wan2.2 TI2V-5B GGUF 那条（原来的实现）。 */
-async function generateWanVideo(p, opts) {
-  const { prompt, imageFile, outPath, width, height, duration, signal, onProgress } = opts
-  const c = conf()
-  const baseUrl = (p?.baseUrl || c.baseUrl).replace(/\/+$/, '')
-
-  const st = await getComfyStatus(baseUrl)
-  if (!st.online) {
-    throw new Error('ComfyUI 没在运行。到「设置 → 生图通道」点「启动 ComfyUI」，等它变绿再来。')
-  }
-
-  const frames = framesFor(duration, c.fps)
-  const size = fitVideoSize(width, height, c.maxPixels)
-  const negative =
-    'overexposed, static, blurry, low quality, watermark, text, subtitles, worst quality, deformed, extra limbs'
-
-  onProgress?.({ stage: '准备图与参数', pct: 5 })
-
-  const imageName = imageFile && existsSync(imageFile) ? stageInput(baseUrl, imageFile) : ''
-
+/**
+ * Wan2.2 TI2V-5B 的图（纯函数，方便单测）。
+ * 模型链：UnetLoaderGGUF → [FastWan LoRA] → ModelSamplingSD3 → KSampler。
+ */
+export function buildWanGraph({ prompt, negative, imageName = '', size, frames, seed, c }) {
   const graph = {
     1: { class_type: 'UnetLoaderGGUF', inputs: { unet_name: c.unet } },
     2: { class_type: 'CLIPLoader', inputs: { clip_name: c.clip, type: 'wan' } },
@@ -253,7 +247,7 @@ async function generateWanVideo(p, opts) {
       class_type: 'KSampler',
       inputs: {
         model: ['6', 0],
-        seed: Number(opts.seed ?? Math.floor(Math.random() * 1e9)),
+        seed,
         steps: c.steps,
         cfg: c.cfg,
         sampler_name: c.sampler,
@@ -272,8 +266,40 @@ async function generateWanVideo(p, opts) {
     },
   }
   if (imageName) graph[8] = { class_type: 'LoadImage', inputs: { image: imageName } }
+  if (c.fastOn && c.fastLora) {
+    // FastWan LoRA 挂在主模型之后、ModelSampling 之前（LoRA 强度 0.70 是社区默认）
+    graph[20] = {
+      class_type: 'LoraLoaderModelOnly',
+      inputs: { model: ['1', 0], lora_name: c.fastLora, strength_model: Number(c.fastStrength ?? 0.7) },
+    }
+    graph[6].inputs.model = ['20', 0]
+  }
+  return graph
+}
 
-  onProgress?.({ stage: `提交（${size.width}×${size.height} / ${frames} 帧 ≈ ${secondsFor(frames, c.fps)} 秒）`, pct: 8 })
+/** Wan2.2 TI2V-5B GGUF 那条（原来的实现）。 */
+async function generateWanVideo(p, opts) {
+  const { prompt, imageFile, outPath, width, height, duration, signal, onProgress } = opts
+  const c = conf()
+  const baseUrl = (p?.baseUrl || c.baseUrl).replace(/\/+$/, '')
+
+  const st = await getComfyStatus(baseUrl)
+  if (!st.online) {
+    throw new Error('ComfyUI 没在运行。到「设置 → 生图通道」点「启动 ComfyUI」，等它变绿再来。')
+  }
+
+  const frames = framesFor(duration, c.fps)
+  const size = fitVideoSize(width, height, c.maxPixels)
+  const negative =
+    'overexposed, static, blurry, low quality, watermark, text, subtitles, worst quality, deformed, extra limbs'
+
+  onProgress?.({ stage: '准备图与参数', pct: 5 })
+
+  const imageName = imageFile && existsSync(imageFile) ? stageInput(baseUrl, imageFile) : ''
+  const seed = Number(opts.seed ?? Math.floor(Math.random() * 1e9))
+  const graph = buildWanGraph({ prompt, negative, imageName, size, frames, seed, c })
+
+  onProgress?.({ stage: `提交（${size.width}×${size.height} / ${frames} 帧 ≈ ${secondsFor(frames, c.fps)} 秒${c.fastOn ? ' · FastWan 加速' : ''}）`, pct: 8 })
 
   const sub = await fetch(`${baseUrl}/prompt`, {
     method: 'POST',

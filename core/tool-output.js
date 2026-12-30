@@ -137,11 +137,19 @@ export function clear(projectId) {
  *
  * 返回 `{ feed, spill }`；spill 为 null 表示没折。
  */
-export function feedOf(projectId, toolName, summary, detail, { limit = TOOL_SPILL_CHARS } = {}) {
+export function feedOf(projectId, toolName, summary, detail, { limit = TOOL_SPILL_CHARS, noSpill = false } = {}) {
   const head = summary || '（没给结果）'
   const json = detail && Object.keys(detail).length ? JSON.stringify(detail) : ''
   if (!json) return { feed: head, spill: null }
   if (json.length <= limit) return { feed: `${head}\n明细：${json}`, spill: null }
+  // 取回类工具（tool_read / context_expand）本来就替模型取存档原文：**绝不能再存一次**，
+  // 否则 feed 又只剩 2400 字预览 + 新 id，模型只好再 tool_read 新 id …… 无限套娃（2026-12-26 实测）。
+  // 直通时一次给全（上限 8 万字，防单条爆炸），超了只截一次并明说。
+  if (noSpill) {
+    const FULL_CAP = 80000
+    const body = json.length > FULL_CAP ? `${json.slice(0, FULL_CAP)}…（明细共 ${json.length} 字符，本条只带前 ${FULL_CAP} 字）` : json
+    return { feed: `${head}\n明细：${body}`, spill: null }
+  }
 
   const id = save(projectId, toolName, json)
   const preview = json.slice(0, TOOL_PREVIEW_CHARS)

@@ -23,11 +23,10 @@ test('[1] 左栏有章节树容器，且默认隐藏', () => {
   assert.match(html, /<div id="rail-tree-wrap"[^>]*hidden/)
   assert.match(html, /<div id="chapter-tree"/)
   assert.match(html, /id="btn-toggle-tree"/)
-  // 必须落在 #rail 里，不能跑到中栏
-  const railStart = html.indexOf('id="rail"')
-  const railEnd = html.indexOf('id="rail-resizer"')
+  // 2026-12-04 改版后收进「章节」标签页（in-chapters），不再夹在旧 #rail 与 #rail-resizer 之间
+  assert.match(html, /id="rail-tree-wrap" class="[^"]*in-chapters[^"]*"/)
   const treeAt = html.indexOf('id="rail-tree-wrap"')
-  assert.ok(railStart > 0 && treeAt > railStart && treeAt < railEnd, '章节树必须夹在 #rail 与 #rail-resizer 之间')
+  assert.ok(treeAt > 0 && html.indexOf('id="btn-board-mode"') < treeAt, '章节树应收在章节标签页工具条下方')
 })
 
 test('[2] renderChapterTree 的骨架：读当前章、只画这一章的镜头', () => {

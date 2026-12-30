@@ -61,11 +61,26 @@ function fileOf(projectId) {
 }
 
 /** 读压缩块。文件坏了当空 —— 压缩记录丢了不该让 Agent 起不来。 */
+/**
+ * 压缩块缓存。
+ *
+ * 2026-12-26 实测：老书的 `.agent-compact.json` 已经 38.5MB / 360 块，而每次模型调用都会
+ * 走到 `blocks()` 两三次（repairDigests、prev、状态）—— 同步读盘 + JSON.parse 38MB，
+ * 主进程每一轮都被拖住几百毫秒。这里按 mtime+size 失效做内存缓存，写盘后主动更新。
+ */
+const blocksCache = new Map() // projectId -> { mtimeMs, size, list }
+
 export function blocks(projectId) {
+  const f = fileOf(projectId)
   try {
-    const raw = fs.readFileSync(fileOf(projectId), 'utf8')
+    const st = fs.statSync(f)
+    const hit = blocksCache.get(projectId)
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.list
+    const raw = fs.readFileSync(f, 'utf8')
     const j = JSON.parse(raw)
-    return Array.isArray(j?.blocks) ? j.blocks : []
+    const list = Array.isArray(j?.blocks) ? j.blocks : []
+    blocksCache.set(projectId, { mtimeMs: st.mtimeMs, size: st.size, list })
+    return list
   } catch {
     return []
   }
@@ -118,8 +133,16 @@ function writeBlocks(projectId, list) {
   try {
     fs.writeFileSync(tmp, JSON.stringify({ version: 1, blocks: keep }, null, 1), 'utf8')
     fs.renameSync(tmp, dest)
+    // 写完立刻把缓存换成新的（stat 取新文件），下一轮不用再重读几十 MB。
+    try {
+      const st = fs.statSync(dest)
+      blocksCache.set(projectId, { mtimeMs: st.mtimeMs, size: st.size, list: keep })
+    } catch {
+      blocksCache.delete(projectId)
+    }
   } catch (e) {
     try { fs.rmSync(tmp, { force: true }) } catch { /* ignore */ }
+    blocksCache.delete(projectId)
     throw e
   }
   return keep
@@ -132,6 +155,8 @@ const plain = (s) =>
     .replace(/<\/?｜[^>]*>/g, ' ')
     .replace(/<\|[^>]*\|>/g, ' ')
     .replace(/placeholder_ignore/gi, ' ')
+    // 工具调用 XML 标记（<call name="compress"> / <param name="content"> / </call>）不许进摘要和界面。
+    .replace(/<\/?\s*(?:call|param|invoke|function_calls?|tool_call|tool_use)\b[^>]*>/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim()
 const cut = (s, n) => {
@@ -260,25 +285,134 @@ function digestOf(items) {
 const CARRY_MAX_LINES = 8
 const CARRY_MAX_CHARS = 120
 function carryFacts(list) {
-  const heads = (Array.isArray(list) ? list : []).filter((m) => m && m.role === 'compact')
+  // 2026-12-26 修复摘要「前缀叠罗汉、老行挤掉新事实」：
+  // 新格式把 carry 段写成独立标题行「【之前定下的】」+ 短横列表 + 空行分隔（与 fresh 段彻底分开）：
+  //   1. 先收 carry 段里的既有事实（保住最早约定代代相传）；
+  //   2. 名额没满 8 行再用最新摘要的 fresh 短横行补齐（新结论进得来）。
+  // 旧格式（标题和内容挤同一行）也兼容：剥掉「【之前定下的】」前缀当普通候选行。
+  const heads = (Array.isArray(list) ? list : [])
+    .filter((m) => m && m.role === 'compact')
+    .sort((a, b) => Number(b.at || 0) - Number(a.at || 0))
+  const carryPool = []
+  const freshPool = []
+  const cleanLine = (raw) => {
+    const line = String(raw || '').replace(/^\s*[-*·]\s*/, '').trim()
+    if (!line || /^【[^】]+】$/.test(line)) return ''
+    if (/已压缩成摘要|context_expand|前面\s*\d+\s*条略|已经做过的读取/.test(line)) return ''
+    // 这些行是每次压缩都会产出的系统噪声（格式错误提示、压缩统计），不该占「之前定下的」8 行名额。
+    if (/^失败：系统\b|^做完了：context_status\b/.test(line)) return ''
+    return line
+  }
+  for (const h of heads) {
+    const lines = String(h.text ?? '').split(/\r?\n/)
+    let inCarry = false
+    for (const raw of lines) {
+      const trimmed = String(raw || '').trim()
+      if (/^【之前定下的】$/.test(trimmed)) { inCarry = true; continue }
+      if (inCarry && (!trimmed || !/^[-*·]/.test(trimmed))) inCarry = false
+      if (/^【[^】]+】\s*\S/.test(trimmed) && !/^【之前定下的】/.test(trimmed)) inCarry = false
+      const c = cleanLine(raw.replace(/^【之前定下的】\s*/, ''))
+      if (!c) continue
+      if (inCarry || /^【之前定下的】/.test(trimmed)) carryPool.push(c)
+      else freshPool.push(c)
+    }
+  }
   const out = []
   const seen = new Set()
-  for (const h of heads) {
-    for (const raw of String(h.text ?? '').split(/\r?\n/)) {
-      const line = raw.replace(/^\s*[-*·]\s*/, '').trim()
-      if (!line) continue
-      // 元信息行：它描述的是「这是一份摘要」，不是事实本身
-      if (/已压缩成摘要|context_expand|前面\s*\d+\s*条略/.test(line)) continue
-      const cut = line.length > CARRY_MAX_CHARS ? line.slice(0, CARRY_MAX_CHARS) : line
-      const key = cut.slice(0, 40)
-      if (seen.has(key)) continue
-      seen.add(key)
-      out.push(cut)
-      if (out.length >= CARRY_MAX_LINES) break
-    }
+  for (const c of [...carryPool, ...freshPool]) {
+    const cut = c.length > CARRY_MAX_CHARS ? c.slice(0, CARRY_MAX_CHARS) : c
+    const key = cut.slice(0, 40)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(cut)
     if (out.length >= CARRY_MAX_LINES) break
   }
   return out.length ? out.join('\n') : ''
+}
+
+/** 这一条消息的「模型实际可见字符数」：跟 index.js 的 realChars / buildWireMessages 同口径（feed 优先，text 兜底）。 */
+const wireLen = (m) => String(m?.feed || m?.text || '').length
+
+/**
+ * 折叠段里已经做过的读操作清单 —— 写进摘要随压缩头喂给模型。
+ * 治「刚读过的 skill / 列表被折掉后模型以为没读过、又重查一遍」：摘要里直接告诉它已经读过、要去哪取原文。
+ */
+/**
+ * 折叠段里读过的章纲/章节清单 —— 写进摘要。
+ * 治「读完 28 章章纲被压缩折走 → 以为没读过 → 从第 1 章重读」：摘要里直接列已读过的章名，
+ * 模型可以只补没读的，而不是整段重读。
+ */
+const CHAPTER_READ_TOOLS = ['read_doc_entry', 'chapter_brief', 'read_manuscript', 'read_blueprint']
+
+/** 从一批消息里挑出读过的章纲/章节名。 */
+function chaptersOfItems(items) {
+  const names = new Set()
+  for (const m of Array.isArray(items) ? items : []) {
+    if (!m || m.role !== 'tool') continue
+    if (!CHAPTER_READ_TOOLS.includes(String(m.tool))) continue
+    const s = String(m.text || '')
+    const mt = /章纲｜「([^」]{1,20})」/.exec(s) || /「(第[^」]{1,12}章)」/.exec(s)
+    if (mt) names.add(mt[1])
+  }
+  return names
+}
+
+/**
+ * 本车道此前所有压缩块里读过的章 —— 累计账本。
+ *
+ * 2026-12-26 18:31–18:37 实测：车道 avl4iyxj 每次压完，摘要只列「这一次折进来的」章，
+ * 模型看到「未做：第1~23章章纲未读」就把 24–28 章重读到第 5 遍、34 分钟零落库。
+ * 所以账本必须跨块累计：优先读块上落的 readChapters（原文被降级也还在），没有就扫 original。
+ */
+function priorReadChapters(prevBlocks) {
+  const names = new Set()
+  for (const b of Array.isArray(prevBlocks) ? prevBlocks : []) {
+    if (Array.isArray(b?.readChapters)) {
+      for (const n of b.readChapters) if (n) names.add(String(n))
+      continue
+    }
+    for (const n of chaptersOfItems(b?.original)) names.add(n)
+  }
+  return names
+}
+
+/**
+ * 累计已读章纲/章节清单 —— 写进摘要随压缩头喂给模型。
+ * 治「读完 28 章章纲被压缩折走 → 以为没读过 → 从第一章重读」：摘要里直接列已读过的章名，
+ * 模型可以只补没读的，而不是整段重读。
+ */
+function chaptersReadLine(names) {
+  const set = names instanceof Set ? names : new Set(Array.isArray(names) ? names : [])
+  if (!set.size) return ''
+  const all = [...set]
+  const list = all.slice(0, 36)
+  return `【已读章纲/章节】${list.join('、')}${all.length > list.length ? ` 等 ${all.length} 个` : ''}。这些原文已折叠，需要细节用 context_expand 调回；只要补没读过的，不要从第一章重读。`
+}
+
+function recallLineOf(oldItems, blockId) {
+  const toolItems = (Array.isArray(oldItems) ? oldItems : []).filter((m) => m && m.role === 'tool' && m.tool)
+  if (!toolItems.length) return ''
+  const counts = new Map()
+  const skills = new Set()
+  const chapters = new Set()
+  for (const m of toolItems) {
+    const k = String(m.tool)
+    counts.set(k, (counts.get(k) || 0) + 1)
+    const a = m.args && typeof m.args === 'object' ? m.args : {}
+    if (k === 'read_skill' && (a.name || a.skill)) skills.add(String(a.name || a.skill))
+    if (['read_manuscript', 'chapter_brief', 'read_blueprint'].includes(k) && a.chapter) chapters.add(String(a.chapter))
+  }
+  const top = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([k, n]) => (n > 1 ? `${k}×${n}` : k))
+    .join('、')
+  const extra = []
+  if (skills.size) extra.push(`已读技能：${[...skills].slice(0, 10).join('、')}`)
+  if (chapters.size) extra.push(`已读章节：${[...chapters].slice(0, 10).join('、')}`)
+  let line = `【已经做过的读取】这一段里已经调过：${top}${extra.length ? `；${extra.join('；')}` : ''}。要看具体原文调 context_expand({id:"${blockId}"})，别再把同样的技能/清单原样查一遍。`
+  if (line.length > 420) line = `${line.slice(0, 420)}…`
+  return line
 }
 
 function toolLines(s) {
@@ -292,9 +426,12 @@ function toolLines(s) {
  * 只给每条的确定性一行，让它把这些行组织成叙事：它要做的是「理出一条线索」，
  * 不是「重新读一遍」。
  */
-export async function modelDigest(items, { llm, signal, chat }) {
+export async function modelDigest(items, { llm, signal, chat, known = [] } = {}) {
   if (typeof chat !== 'function') return ''
-  const outline = items.map(lineOf).join('\n')
+  // 本车道此前已读过的章必须摆在摘要员眼前 —— 否则它只看得见这一块折进来的几条，
+  // 会把早读过 10 分钟的章写成「未读」，模型照着摘要又回去重读（实测 24–28 章被读 5 遍）。
+  const knownLine = Array.isArray(known) && known.length ? `【此前已读过（已折叠，不要再写成「未读」）】${known.slice(0, 36).join('、')}\n` : ''
+  const outline = knownLine + items.map(lineOf).join('\n')
   if (outline.length < 200) return ''
   try {
     const res = await chat({
@@ -306,7 +443,8 @@ export async function modelDigest(items, { llm, signal, chat }) {
             '① 只写发生过什么、决定了什么、还没做什么；' +
             '② 不评价、不总结方法论、不写「通过这次实践我认识到」；' +
             '③ 保留具体的东西（章号、镜号、人物名、失败原因），删掉客套与重复；' +
-            '④ 300 字以内，用短句分行，每条一行，行首用「- 」。',
+            '④ 300 字以内，用短句分行，每条一行，行首用「- 」；' +
+            '⑤ 标了「此前已读过」的章节算已读，绝不能再写成「未读」或列进未做。',
         },
         { role: 'user', content: outline.slice(0, 20000) },
       ],
@@ -340,6 +478,9 @@ function looksDegenerate(text) {
   const s = String(text || '')
   if (!s.trim()) return true
   if (/<｜|DSML|placeholder_ignore|invoke name=/i.test(s)) return true
+  // 2026-12-26 实测（块 cmy3bbnz7）：模型把 `&lt;call name="compress"&gt;&lt;param name="content"&gt;…` 这种
+  // 工具调用 XML 当摘要吐了回来。它比没摘要更糟：标记占满正文，模型读不懂还把标记一代代抄下去。
+  if (/<\s*\/?\s*(call|param|invoke|function_calls?|tool_call|tool_use)\b/i.test(s)) return true
   // 正常摘要一定有中文；整段没有汉字（全符号/全英文标记）也当坏的。
   if (!/[\u4e00-\u9fa5]/.test(s)) return true
   return false
@@ -393,42 +534,64 @@ export async function maybeCompact(projectId, history, { budget = DEFAULT_BUDGET
   // 40 个块压下来，正文只剩一句「做完了：系统 ——（前面 125 条历史已压缩成摘要…）」，
   // 重启后说「继续」，模型当然像全忘了（m39954）。
   const real = list.filter((m) => m && m.role !== 'compact' && !m.wireSkip)
-  const realChars = real.reduce((n, m) => n + String(m?.feed || m?.text || '').length, 0)
+  const realChars = real.reduce((n, m) => n + wireLen(m), 0)
   if (real.length < 8) return { history: list, block: null }
 
   // 两层触发（对齐 billion-context）：
-  //   压力层 total > budget —— 快到窗口了，立刻压；
+  //   压力层 realChars > budget —— 快到窗口了，立刻压；
   //   增长层 距上次压缩涨了 growth 字符 —— 没到窗口也压一次，摊薄成本。
   // growth 为 0 时退回老行为（只看 budget），测试和不传 llm 的路径都走这条。
   const prev = blocks(projectId).filter((b) => String(b?.lane || '') === laneKey)
   const last = prev[prev.length - 1]
-  // 增量必须按**真实可压内容**算，不能按 total。
-  //
-  // total 里含着一大批 wireSkip 的旧原文（它们本来就留在 history 里给界面展开）。
-  // 用它做差，等于「压过一次之后 total 永远比 afterChars 大几万」，于是每一轮
-  // 都被判成「涨了」——实测 realChars 只有 1640 也照压，白调一次模型，
-  // 还多产一份只概括了 4 条的摘要。
+  const pressure = realChars > budget
   const grew = growth > 0 && last ? realChars - (last.afterChars || 0) : 0
-  // growth 为 0 时只看 budget（老行为）。原来的 `grew < growth` 在 growth=0 时
-  // 恒为 false，导致「只给 budget」的调用也照压 —— 修摘要那次就误压了一次。
-  if (realChars <= budget && (growth <= 0 || grew < growth)) return { history: list, block: null }
+  if (!pressure && (growth <= 0 || grew < growth)) return { history: list, block: null }
 
-  // 压掉前面这部分，留下的条数不超过 KEEP_RECENT。
-  const keep = Math.min(KEEP_RECENT, Math.max(4, Math.floor(real.length / 3)))
-  const cutAt = real.length - keep
   // 最新一条用户消息（尤其是新指令）绝不折进摘要：折进去只剩二手转述，
-  // 压缩后模型容易沿着摘要里的旧任务继续跑（item 31）。把它钉在最近区开头，原样发给模型。
-  let pinned = null
-  for (let i = cutAt - 1; i >= 0; i -= 1) {
+  // 压缩后模型容易沿着摘要里的旧任务继续跑（item 31）。它留在原文里且保持原顺序。
+  let pinnedIdx = -1
+  for (let i = real.length - 1; i >= 0; i -= 1) {
     const m = real[i]
     if (m && m.role === 'user' && (String(m.text || '').trim() || (Array.isArray(m.images) && m.images.length))) {
-      pinned = m
+      pinnedIdx = i
       break
     }
   }
-  const oldItems = pinned ? real.slice(0, cutAt).filter((m) => m !== pinned) : real.slice(0, cutAt)
-  const recent = pinned ? [pinned, ...real.slice(cutAt)] : real.slice(cutAt)
+
+  // 2026-12-26 修复「压完体积仍超预算 → 下一轮又压」与「一次只压 3–5 条的微压缩螺旋」：
+  //   压力层：从新往旧按**字节体积**挑保留尾部，目标留在 budget*0.5 以内（保底留最新 2 条 + 钉住的用户指令），
+  //           保证压完后真实可见体积降到预算之下，不再下一轮立刻超预算。
+  //   增长层：至少留最近 KEEP_RECENT(12) 条原文，且至少折 6 条、距上次压缩新增真实消息 ≥8 条才压 ——
+  //           模型刚读的一两个大 skill/清单绝不 2 条就折掉。
+  const keepSet = new Set()
+  const maxKeep = Math.min(KEEP_RECENT, real.length)
+  if (pressure) {
+    const targetKeep = Math.max(500, Math.floor(budget * 0.5))
+    let acc = 0
+    let count = 0
+    for (let i = real.length - 1; i >= 0 && count < maxKeep; i -= 1) {
+      if (i === pinnedIdx) continue
+      const size = wireLen(real[i])
+      if (count >= 2 && acc + size > targetKeep) break
+      keepSet.add(i)
+      acc += size
+      count += 1
+    }
+    if (pinnedIdx >= 0) keepSet.add(pinnedIdx)
+  } else {
+    for (let i = Math.max(0, real.length - maxKeep); i < real.length; i += 1) keepSet.add(i)
+    if (pinnedIdx >= 0) keepSet.add(pinnedIdx)
+  }
+
+  const oldItems = real.filter((_, i) => !keepSet.has(i))
+  const recent = real.filter((_, i) => keepSet.has(i))
   if (oldItems.length < 2) return { history: list, block: null }
+  if (!pressure) {
+    const lastKept = Number.isFinite(last?.keptCount) ? last.keptCount : KEEP_RECENT + 1
+    const newCount = real.length - lastKept
+    if (oldItems.length < 6 || newCount < 8) return { history: list, block: null }
+  }
+  const pinned = pinnedIdx >= 0 ? real[pinnedIdx] : null
 
   // 上一份摘要必须**带过去**。
   //
@@ -451,23 +614,34 @@ export async function maybeCompact(projectId, history, { budget = DEFAULT_BUDGET
   // 钉住的最新用户指令虽然不折进原文块，但摘要里必须站得住（它是当前任务），
   // 否则压完只剩旧任务的二手转述 —— 模型又会被拽回旧任务。
   const digestItems = pinned ? [pinned, ...oldItems] : oldItems
-  const byModelRaw = await modelDigest(digestItems, { llm, signal, chat })
+  // 累计已读账本：本车道历史块 ∪ 本次折走的 —— 摘要、提示、落块都用这一份（不再每次归零）。
+  const priorRead = priorReadChapters(prev)
+  const foldedRead = chaptersOfItems(oldItems)
+  const allRead = new Set([...priorRead, ...foldedRead])
+  const byModelRaw = await modelDigest(digestItems, { llm, signal, chat, known: [...allRead] })
   // 退化响应（工具标记泄漏、空正文）不能当摘要用：退回确定性摘要。
   const byModel = byModelRaw && !looksDegenerate(byModelRaw) ? byModelRaw : ''
   if (byModelRaw && !byModel) console.error('[compact] 模型摘要像退化响应，改用规则摘要')
   const fresh = byModel || digestOf(digestItems)
-  const summary = [carry ? `【之前定下的】${carry}` : '', fresh].filter(Boolean).join('\n')
+  const id = `c${Date.now().toString(36)}`
+  const recall = recallLineOf(oldItems, id)
+  const chaptersLine = chaptersReadLine(allRead)
+  const carryBlock = carry ? `【之前定下的】\n${carry.split('\n').map((l) => `- ${l}`).join('\n')}` : ''
+  const summary = [carryBlock, fresh, chaptersLine, recall].filter(Boolean).join('\n\n')
   const block = {
-    id: `c${Date.now().toString(36)}`,
+    id,
     at: Date.now(),
     items: oldItems.length,
-    // 只统计真正压掉的真实对话（不含 wireSkip 旧原文 / 旧摘要），否则 savedChars 越滚越虚高（A9）。
+    // 压前真实可见内容总字符（不含 wireSkip 旧原文，A9 契约保持不动）。
     chars: realChars,
     // 车道标识：主对话为空串，子任务车道是它的 lane 名（A4）。老数据没有这个字段 = 主对话。
     lane: laneKey,
     by: byModel ? 'model' : 'rule',
     summary,
+    // 累计已读章账本（跨块累计，原文降级后也还在）：下一次压缩接着往下记，不归零。
+    readChapters: [...allRead],
     original: oldItems,
+    keptCount: recent.length,
   }
 
   // 折叠区间（对齐 DSH 的 m00150–m00220）：模型能看见「哪一段被折了」，界面也能显示。
@@ -485,8 +659,9 @@ export async function maybeCompact(projectId, history, { budget = DEFAULT_BUDGET
   }
   block.foldFrom = foldFrom
   block.foldTo = foldTo
-  // 压完之后的实际大小：增长层下次从这里算增量，不是从压缩前的 total。
-  block.afterChars = [head, ...recent].reduce((n, m) => n + String(m?.text || m?.feed || '').length, 0)
+  // 压完之后的真实可见字符数（跟 realChars 同口径、只算非 compact 非 wireSkip 的 recent）：
+  // 增长层下次用 realChars - afterChars 算净增量 —— 不一致会导致每轮都假性暴涨（2026-12-26 实测死循环根因）。
+  block.afterChars = recent.reduce((n, m) => n + wireLen(m), 0)
 
   let all = []
   try {

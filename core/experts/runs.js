@@ -17,6 +17,17 @@ const FILE = '.expert-runs.json'
 const KEEP = 60
 const ACTIVE = new Map() // projectId -> runId（当前这个项目里正在跑的成员任务）
 
+/**
+ * 在跑派活的取消控制器：`<projectId>|<runId>` -> AbortController（2026-12-23）。
+ *
+ * 为什么要它：界面上要能单独停某一位成员（专家团队卡 / 成员面板上的「暂停」），
+ * 而工具层拿到的是主对话那条 signal —— 两者不是一回事：
+ *   · 父 signal abort（点右下角「暂停」）→ 这里联动 abort，成员跟着停；
+ *   · 只停某一位成员（点他那一行的「暂停」）→ 主对话那一轮继续，成员把「被暂停」当结论交回。
+ */
+const CTRL = new Map()
+const keyOf = (projectId, id) => `${String(projectId || '')}|${String(id || '')}`
+
 const clip = (s, n) => {
   const t = String(s ?? '').trim()
   return t.length > n ? `${t.slice(0, n)}…` : t
@@ -102,6 +113,12 @@ export function endRun(projectId, id, { state, summary, steps } = {}) {
   const rid = String(id || '').trim()
   if (!pid || !rid) return
   if (ACTIVE.get(pid) === rid) ACTIVE.delete(pid)
+  // 跑完了就把取消控制器摘掉：留着的话下一轮同 id 会捡到一条已 abort 的记录
+  const rec = CTRL.get(keyOf(pid, rid))
+  if (rec) {
+    try { rec.off?.() } catch { /* 摘监听失败不影响 */ }
+    CTRL.delete(keyOf(pid, rid))
+  }
   const rows = readAll(pid)
   const i = rows.findIndex((r) => r.id === rid)
   if (i < 0) return
@@ -115,10 +132,83 @@ export function endRun(projectId, id, { state, summary, steps } = {}) {
   writeAll(pid, rows)
 }
 
+/**
+ * 给一次派活登记取消控制器，返回它的 signal（2026-12-23）。
+ *
+ * 派活工具拿到这个 signal 后传进 runIsolated：
+ *   · 界面上点这位成员的「暂停」→ abortRun 掐它；
+ *   · 父 signal（右下角「暂停」/ 整轮 abort）断了 → 联动掐它，成员不会跑完 944 章。
+ * 重复 bind 同一个 id 时复用已有的控制器（别把已经 abort 的丢掉又新建一个，那样停不下来）。
+ */
+export function bindRun(projectId, id, parentSignal = null) {
+  const pid = String(projectId || '').trim()
+  const rid = String(id || '').trim()
+  if (!pid || !rid) return parentSignal || null
+  const key = keyOf(pid, rid)
+  let rec = CTRL.get(key)
+  if (!rec) {
+    const ac = new AbortController()
+    rec = { ac, off: null }
+    CTRL.set(key, rec)
+  }
+  if (parentSignal && rec.ac.signal !== parentSignal && !rec.off) {
+    const onAbort = () => {
+      try { rec.ac.abort() } catch { /* 已经停过 */ }
+    }
+    if (parentSignal.aborted) onAbort()
+    else {
+      try { parentSignal.addEventListener?.('abort', onAbort, { once: true }) } catch { /* 老环境没有 addEventListener */ }
+      rec.off = () => { try { parentSignal.removeEventListener?.('abort', onAbort) } catch { /* 同上 */ } }
+    }
+  }
+  return rec.ac.signal
+}
+
+/**
+ * 暂停派活：`{ id }` 停一条；`{ member }` 停这位成员在跑的；都不给 = 停这个项目所有在跑的。
+ * 返回 `{ stopped, ids }`（ids 是运行 id，界面上要拿它去把状态刷成「已中断」）。
+ */
+export function abortRun(projectId, { id = '', member = '' } = {}) {
+  const pid = String(projectId || '').trim()
+  if (!pid) return { stopped: 0, ids: [] }
+  const wantId = String(id || '').trim()
+  const wantMember = String(member || '').trim()
+  const ids = []
+  for (const [key, rec] of [...CTRL.entries()]) {
+    if (!key.startsWith(`${pid}|`)) continue
+    const rid = key.slice(pid.length + 1)
+    if (wantId && rid !== wantId) continue
+    if (wantMember) {
+      // 目标既可以是成员 id（界面上传的），也可以是运行 id（排障/内部调用）
+      const rows = readAll(pid)
+      const row = rows.find((r) => r && r.id === rid)
+      if (rid !== wantMember && (!row || String(row.member || '') !== wantMember)) continue
+    }
+    try { rec.ac.abort() } catch { /* 已经停过 */ }
+    try { rec.off?.() } catch { /* 摘监听失败不影响 */ }
+    CTRL.delete(key)
+    ids.push(rid)
+  }
+  return { stopped: ids.length, ids }
+}
+
+/** 现在这个项目里有哪些派活挂着自己的控制器（给界面/排障用）。 */
+export function runningIds(projectId) {
+  const pid = String(projectId || '').trim()
+  if (!pid) return []
+  return [...CTRL.keys()].filter((k) => k.startsWith(`${pid}|`)).map((k) => k.slice(pid.length + 1))
+}
+
 /** 测试/清理用：把内存里的「正在跑」标记清掉。 */
 export function resetActiveForTest(projectId) {
-  if (projectId == null) ACTIVE.clear()
-  else ACTIVE.delete(String(projectId))
+  if (projectId == null) {
+    ACTIVE.clear()
+    CTRL.clear()
+    return
+  }
+  const pid = String(projectId)
+  ACTIVE.delete(pid)
+  for (const key of [...CTRL.keys()]) if (key.startsWith(`${pid}|`)) CTRL.delete(key)
 }
 
 function laneHistoryOf(project, laneKey) {

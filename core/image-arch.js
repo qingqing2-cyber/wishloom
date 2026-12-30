@@ -239,7 +239,8 @@ export const ARCHITECTURES = {
     sampling: null, // supported_models 里 shift=3 走默认
     steps: 30,
     cfg: 4,
-    sampler: 'euler',
+    // 官方模板（image_anima_base_v1.json）采样器/调度器固定 er_sde + simple
+    sampler: 'er_sde',
     scheduler: 'simple',
     negative: true,
     maxRefs: 0,
@@ -515,4 +516,27 @@ export function archCapabilities(arch) {
 /** 这个架构是否走 SamplerCustomAdvanced（FLUX.2 专用）。 */
 export function usesCustomSampler(arch) {
   return Boolean(archDef(arch).customAdvanced)
+}
+
+/**
+ * 单文件 checkpoint 的参数模板（2026-12-23，社区常用起点）。
+ *
+ * 以前 SDXL 全家共用配置里的 28 步 / CFG 5 / euler_ancestral，
+ * 但写实（Juggernaut 要 DPM++ 2M Karras、CFG 4-6）、Pony（CFG 7 + score_9 触发词）、
+ * 动漫系（clip skip 2）各自的最优起点完全不同。表里只写「和默认不一样」的项，
+ * 显式传入的 steps/cfg/sampler 仍然优先（手动调参不被覆盖）。
+ */
+export const CHECKPOINT_TUNING = {
+  'Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors': { steps: 30, cfg: 5, sampler: 'dpmpp_2m', scheduler: 'karras' },
+  'GuoFeng4_XL_2.5D.safetensors': { steps: 28, cfg: 6, sampler: 'euler_ancestral', scheduler: 'normal', clipSkip: 2 },
+  'NoobAI-XL-v1.1.safetensors': { steps: 28, cfg: 6, sampler: 'euler_ancestral', scheduler: 'normal', clipSkip: 2 },
+  'animagine-xl-4.0-opt.safetensors': { steps: 28, cfg: 6, sampler: 'euler_ancestral', scheduler: 'normal', clipSkip: 2 },
+  'ponyDiffusionV6XL_v6.safetensors': { steps: 25, cfg: 7, sampler: 'euler_ancestral', scheduler: 'normal', clipSkip: 2 },
+  'playground-v2.5-1024px-aesthetic-fp16.safetensors': { steps: 28, cfg: 3, sampler: 'euler_ancestral', scheduler: 'normal', clipSkip: 2 },
+}
+
+/** 按模型文件名取 checkpoint 模板；没有就返回 null。 */
+export function checkpointTuning(file) {
+  const name = String(file || '').split(/[\\/]/).pop()
+  return CHECKPOINT_TUNING[name] || null
 }

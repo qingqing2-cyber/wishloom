@@ -1,0 +1,148 @@
+<!doctype html>
+<!--
+  剪辑工作台 · 真 Chromium 渲染探针页（2026-12-25）
+  给 core/timeline/render.e2e.mjs 用：加载真 style.css + 真 cut-studio.js（ES module）+ #cut-studio 的 DOM，
+  在真浏览器里验证渲染/选中/键盘/Agent 事件/预览——假 DOM 单测抓不到的样式与事件问题靠它守。
+-->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>剪辑工作台渲染探针</title>
+  <link rel="stylesheet" href="../../renderer/style.css" />
+  <style>
+    html, body { height: 100%; margin: 0; }
+    #app { width: 940px; height: 720px; display: flex; flex-direction: column; }
+  </style>
+</head>
+<body>
+<div id="app">
+  <header class="tabs" id="tabs">
+    <div class="tab-right">
+      <button id="btn-board-mode" class="tab-mode">画布</button>
+      <button id="btn-cut-studio" class="tab-mode">剪辑台</button>
+    </div>
+  </header>
+  <div class="tab-toolbar" id="tab-toolbar"></div>
+  <div id="cards"></div>
+  <div id="board-pane" hidden></div>
+
+  <section id="cut-studio" class="cut-studio" hidden aria-label="剪辑工作台">
+        <div class="cs-bar">
+          <span class="cs-title">剪辑工作台</span>
+          <span class="cs-proj" id="cs-proj">—</span>
+          <span class="cs-save" id="cs-save" data-state="empty">还没铺轨</span>
+          <span class="board-sep"></span>
+          <!-- 工具条按钮：纯图标（SVG 由 cut-studio.js 注入），悬停/聚焦由 data-tip 气泡显示文字 -->
+          <button class="cs-btn cs-iconbtn cs-tip" id="cs-undo" data-tip="撤销 (Ctrl+Z)" aria-label="撤销" disabled></button>
+          <button class="cs-btn cs-iconbtn cs-tip" id="cs-redo" data-tip="重做 (Ctrl+Y)" aria-label="重做" disabled></button>
+          <span class="board-sep"></span>
+          <button class="cs-btn cs-iconbtn cs-tip" id="cs-split" data-tip="在播放头处分割选中片段 (S)" aria-label="分割"></button>
+          <button class="cs-btn cs-iconbtn cs-tip" id="cs-del" data-tip="删除选中片段 (Delete)" aria-label="删除"></button>
+          <button class="cs-btn cs-iconbtn cs-toggle cs-tip" id="cs-snap" data-tip="吸附：拖动时贴齐片段边缘与播放头" aria-label="吸附"></button>
+          <span class="board-grow"></span>
+          <button class="cs-btn cs-iconbtn cs-primary cs-tip tip-left" id="cs-export" data-tip="导出剪映草稿：含转场 / 动效关键帧 / 字幕样式（调色等会在结果里注明未写入）" aria-label="导出剪映草稿"></button>
+          <button class="cs-btn cs-iconbtn cs-tip tip-left" id="cs-wide" data-tip="全宽：暂时收起右侧对话区" aria-label="全宽"></button>
+          <button class="cs-btn cs-iconbtn cs-primary cs-tip tip-left" id="cs-seed" data-tip="重新铺轨：按分镜 / 配音 / 字幕重新生成时间线（会先确认）" aria-label="重新铺轨"></button>
+          <button class="cs-btn cs-iconbtn ghost cs-tip tip-left" id="cs-btn-board" data-tip="切到章板画布" aria-label="画布"></button>
+          <button class="cs-btn cs-iconbtn ghost cs-tip tip-left" id="cs-btn-back" data-tip="返回进入前那个视图" aria-label="返回"></button>
+        </div>
+
+        <!-- 剪辑师操作胶囊（Step 4 接入事件后显示：正在改哪一段 + 可展开操作日志） -->
+        <div class="cs-agent" id="cs-agent" hidden>
+          <button class="cs-agent-pill" id="cs-agent-pill" title="看剪辑师最近做了什么">
+            <i class="cs-agent-dot"></i><span id="cs-agent-now">剪辑师待命</span><span class="cs-agent-caret">▾</span>
+          </button>
+          <label class="cs-follow" title="开启后播放头自动跳到剪辑师刚改的片段"><input type="checkbox" id="cs-follow" checked /> 跟随 Agent</label>
+          <button class="cs-btn" id="cs-agent-approve" title="批准剪辑师这一步（等它点头的 plan/gen 动作）" hidden>✓ 批准</button>
+          <button class="cs-btn ghost" id="cs-agent-skip" title="跳过这一步" hidden>跳过</button>
+          <div class="cs-agent-log" id="cs-agent-log" hidden></div>
+        </div>
+
+        <div class="cs-mid">
+          <aside class="cs-assets cs-lib" id="cs-assets" aria-label="素材与预设">
+            <div class="cs-lib-tabs" id="cs-lib-tabs" role="tablist">
+              <button class="cs-lib-tab on" data-cat="media" data-tip="剪辑（素材）" aria-label="素材" role="tab"></button>
+              <button class="cs-lib-tab" data-cat="audio" data-tip="音频（配音 / 音乐）" aria-label="音频" role="tab"></button>
+              <button class="cs-lib-tab" data-cat="text" data-tip="文本 / 字幕" aria-label="文本" role="tab"></button>
+              <button class="cs-lib-tab" data-cat="anim" data-tip="动效（入场 / 出场 / 运镜）" aria-label="动效" role="tab"></button>
+              <button class="cs-lib-tab" data-cat="trans" data-tip="转场" aria-label="转场" role="tab"></button>
+              <button class="cs-lib-tab" data-cat="filter" data-tip="滤镜（工作台预览）" aria-label="滤镜" role="tab"></button>
+              <button class="cs-lib-tab" data-cat="adjust" data-tip="调节（亮度 / 对比 / 饱和 / 色温）" aria-label="调节" role="tab"></button>
+            </div>
+            <div class="cs-assets-list cs-lib-body" id="cs-assets-list"></div>
+          </aside>
+
+          <div class="cs-split v" id="cs-split-lib" role="separator" aria-orientation="vertical" title="拖动调整素材栏宽度（双击复位）"></div>
+
+          <div class="cs-player">
+            <div class="cs-stage" id="cs-stage">
+              <video id="cs-video" playsinline preload="metadata"></video>
+              <div class="cs-fx-shade" id="cs-fx-shade" hidden></div>
+              <div class="cs-sub" id="cs-sub" hidden></div>
+              <div class="cs-empty" id="cs-empty" hidden>
+                <b>还没有剪辑工程</b>
+                <span id="cs-empty-sub">把这一章已经出好的镜头按分镜顺序铺进时间线，配音和台词一起带上。</span>
+                <button class="cs-btn cs-primary big" id="cs-autofill">从当前剧集/章节一键生成剪辑草稿</button>
+              </div>
+            </div>
+            <div class="cs-ctrl">
+              <button class="cs-ic cs-iconbtn cs-tip tip-up" id="cs-prev-frame" data-tip="上一帧 (←)" aria-label="上一帧"></button>
+              <button class="cs-ic cs-iconbtn cs-play cs-tip tip-up" id="cs-play" data-tip="播放 / 暂停 (空格)" aria-label="播放"></button>
+              <button class="cs-ic cs-iconbtn cs-tip tip-up" id="cs-next-frame" data-tip="下一帧 (→)" aria-label="下一帧"></button>
+              <span class="cs-time"><b id="cs-cur">00:00.00</b> / <span id="cs-dur">00:00.00</span></span>
+              <span class="board-grow"></span>
+              <button class="cs-ic cs-iconbtn cs-tip tip-up tip-left" id="cs-fit" data-tip="预览画面：适应窗口" aria-label="适应预览"></button>
+            </div>
+          </div>
+
+          <div class="cs-split v" id="cs-split-insp" role="separator" aria-orientation="vertical" title="拖动调整属性栏宽度（双击复位）"></div>
+
+          <aside class="cs-insp" id="cs-insp" aria-label="属性">
+            <div class="cs-insp-hint">点选时间线上的片段查看和修改属性。</div>
+          </aside>
+        </div>
+
+        <div class="cs-split h" id="cs-split-mid" role="separator" aria-orientation="horizontal" title="拖动调整预览/时间线高度（双击复位）"></div>
+
+        <div class="cs-tl-wrap">
+          <div class="cs-tl-tools">
+            <span class="cs-hint" id="cs-hint">拖动片段移动 · 拖边缘裁剪 · 空格播放 · S 分割 · Delete 删除 · Ctrl+Z 撤销</span>
+            <span class="board-grow"></span>
+            <button class="cs-ic cs-iconbtn cs-tip tip-up" id="cs-zoom-out" data-tip="缩小时间轴 (Ctrl+滚轮)" aria-label="缩小时间轴"></button>
+            <input type="range" id="cs-zoom" min="8" max="240" value="40" title="缩放" />
+            <button class="cs-ic cs-iconbtn cs-tip tip-up" id="cs-zoom-in" data-tip="放大时间轴 (Ctrl+滚轮)" aria-label="放大时间轴"></button>
+            <button class="cs-ic cs-iconbtn cs-tip tip-up tip-left" id="cs-zoom-fit" data-tip="整条时间线适应窗口" aria-label="时间线适应窗口"></button>
+          </div>
+          <div class="cs-tl" id="cs-tl" tabindex="0">
+            <div class="cs-heads" id="cs-heads"></div>
+            <div class="cs-scroll" id="cs-scroll">
+              <div class="cs-inner" id="cs-inner">
+                <div class="cs-ruler" id="cs-ruler"></div>
+                <div class="cs-lanes" id="cs-lanes"></div>
+                <div class="cs-snapline" id="cs-snapline" hidden></div>
+                <div class="cs-playhead" id="cs-playhead"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <!-- 右键菜单（素材卡 / 片段 / 轨道头 / 空白处共用同一个外壳，由 cut-studio.js 填充） -->
+        <div class="cs-menu" id="cs-menu" hidden role="menu"></div>
+        <!-- 导出剪映草稿的结果浮层（成功/警告清单/打开草稿文件夹） -->
+        <div class="cs-export-pop" id="cs-export-result" hidden>
+          <div class="cs-export-head">
+            <b>导出剪映草稿</b>
+            <button class="cs-ic cs-tip" id="cs-export-close" data-tip="关闭" aria-label="关闭">✕</button>
+          </div>
+          <div class="cs-export-body" id="cs-export-body"></div>
+          <div class="cs-export-actions">
+            <button class="cs-btn cs-primary" id="cs-export-open">打开草稿文件夹</button>
+            <button class="cs-btn" id="cs-export-again">再导一份</button>
+          </div>
+        </div>
+      </section>
+</div>
+<script type="module">
+  window.__modReady = import('../../renderer/cut-studio.js')
+</script>
+</body>
+</html>

@@ -33,7 +33,7 @@ test('[2] 服务列表与额外路径都走卡片网格', () => {
   assert.match(css, /\.ls-card \{/)
   assert.match(css, /\.ls-card\.on \{ border-color: var\(--ok-line\); \}/)
   // 路径胶囊不再硬限 260px（卡片够宽时要能多看两段）
-  assert.ok(!css.includes('max-width: 260px;'), '胶囊还钉在 260px，路径会被截成两段')
+  assert.ok(!/\.ls-[^{]*\{[^}]*max-width:\s*260px/.test(css), '本地服务路径胶囊还钉在 260px，路径会被截成两段')
 })
 
 test('[3] 一个服务一张卡：启停、说明、路径、脚部动作都在', () => {
@@ -42,7 +42,7 @@ test('[3] 一个服务一张卡：启停、说明、路径、脚部动作都在'
   assert.match(app, /function pathChips\(s\) \{/)
   assert.match(app, /function openModelForm\(card, s\) \{/)
   assert.match(app, /'＋ 添加模型'/)
-  assert.match(app, /'删除这个服务'/)
+  assert.match(app, /function removeLocalServiceCard\(/)
   assert.match(app, /api\.localServiceAddModel\(/)
   assert.match(app, /api\.localServiceRemoveModel\(/)
   // 自定义服务：没填启动命令后端给 startable:false，按钮自然没有；填了就有 ——
@@ -65,14 +65,14 @@ test('[4] 添加本地服务：表单字段齐、提交走 localServiceAdd', () 
   assert.match(app, /function addModelRow\(box\) \{/)
   assert.match(app, /api\.localServiceAdd\(\{/)
   assert.match(app, /if \(!name\) return toast\('先给它起个名字', 'warn'\)/)
-  assert.match(app, /api\.localServiceRemove\(s\.id\)/)
+  assert.match(app, /只从本地服务面板隐藏这张卡片/)
 })
 
 test('[5] 表单默认收着，且两次附加 display:none 压得住', () => {
   const html = read('renderer/index.html')
   assert.match(html, /<form id="local-add-form" class="ls-form" hidden>/)
   const css = read('renderer/style.css')
-  assert.match(css, /\.ls-form\[hidden\], \.ls-model-form\[hidden\] \{ display: none; \}/)
+  assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/)
 })
 
 test('[6] 主进程通道 + preload 都接上了', () => {

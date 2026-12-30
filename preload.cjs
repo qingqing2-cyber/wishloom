@@ -21,7 +21,7 @@ const call = (channel, ...args) => ipcRenderer.invoke(channel, ...args)
 
 /** 订阅主进程推送（长任务进度 + Agent 走的每一步 + magpie 路由账本变化 + 画布跳转）。 */
 const listeners = new Map()
-for (const ch of ['progress', 'agent:event', 'magpie:routes', 'main:focusTarget', 'localPaths:scanProgress', 'cap:changed', 'updater:status']) {
+for (const ch of ['progress', 'agent:event', 'magpie:routes', 'models:live', 'main:focusTarget', 'localPaths:scanProgress', 'cap:changed', 'updater:status', 'timeline:changed']) {
   ipcRenderer.on(ch, (_e, payload) => {
     for (const fn of listeners.get(ch) ?? []) fn(payload)
   })
@@ -345,6 +345,13 @@ const api = {
   fetchVoices: (providerId) => call('tts:fetchVoices', providerId),
   audioDataUrl: (file) => call('audio:dataUrl', file),
 
+  // 音乐通道（三家本机模型 + 项目音乐资产）
+  musicProviders: () => call('music:providers'),
+  musicModels: (id) => call('music:models', id),
+  musicGenerate: (projectId, opts) => call('music:generate', projectId, opts),
+  musicList: (projectId) => call('music:list', projectId),
+  musicRemove: (projectId, id) => call('music:remove', projectId, id),
+
   // 下载
   pickFolder: () => call('card:pickFolder'),
   download: (id, relPath, name, targetDir) => call('card:download', id, relPath, name, targetDir),
@@ -458,6 +465,9 @@ const api = {
   /** 转录：faster-whisper（CPU）。status 用来看环境通不通。 */
   transcribeStatus: () => call('transcribe:status'),
   transcribeShot: (id, shotId, opts) => call('transcribe:shot', id, shotId, opts),
+  /** 语音输入（2026-12-25）：「转文字」键的状态 + 转写（本地优先、云端兜底）。 */
+  voiceStatus: () => call('voice:status'),
+  voiceTranscribe: (payload) => call('voice:transcribe', payload),
   mediaBeats: (id, relPath, opts) => call('media:beats', id, relPath, opts),
   mediaCheck: (id, relPath, opts) => call('media:check', id, relPath, opts),
 
@@ -494,21 +504,29 @@ const api = {
   },
 
   // ── 漫剧 Agent（取代中间对话框：它自己动手做完整条链）──
-  agentState: (id) => call('flow:agentState', id),
+  agentState: (id, sessionId = '') => call('flow:agentState', id, sessionId),
   compactBlock: (id, blockId) => call('agent:compactBlock', id, blockId),
-  agentSend: (id, text, images = []) => call('flow:agentSend', id, text, images),
+  agentContextUsage: (id, sessionId = '') => call('agent:contextUsage', id, sessionId),
+  agentSetContextWindow: (id, value, sessionId = '') => call('agent:setContextWindow', id, value, sessionId),
+  agentSend: (id, text, images = [], sessionId = '', audio = null) => call('flow:agentSend', id, text, images, sessionId, audio),
   // pendingId：界面上那张卡对应哪一步。带上它，另一个窗口先处理过就会被拒。
-  agentApprove: (id, pendingId) => call('flow:agentApprove', id, pendingId || ''),
-  agentSkip: (id, pendingId) => call('flow:agentSkip', id, pendingId || ''),
+  agentApprove: (id, pendingId, sessionId = '') => call('flow:agentApprove', id, pendingId || '', sessionId),
+  agentSkip: (id, pendingId, sessionId = '') => call('flow:agentSkip', id, pendingId || '', sessionId),
   // 暂停 / 现在忙不忙。名字叫 abort 是因为底下就是 AbortController：
   // 掐的是「正在等的那次模型请求」，不是把已经做完的事撤回去。
   agentAbort: (id, opts) => call('flow:agentAbort', id, opts),
-  // 不传 id = 有没有任何项目在跑（老调用方兼容）；传 id = 只看这一个项目。
-  agentBusy: (id) => call('flow:agentBusy', id),
+  // 传 sessionId = 只看这一条会话；传 id = 看这个项目在跑的所有会话；都不传 = 所有项目。
+  agentBusy: (id, sessionId = '') => call('flow:agentBusy', id, sessionId),
   agentSetMode: (id, mode) => call('flow:agentSetMode', id, mode),
   agentSetDraftTarget: (id, v) => call('flow:agentSetDraftTarget', id, v),
-  agentReset: (id) => call('flow:agentReset', id),
-  agentTruncate: (id, beforeRef) => call('flow:agentTruncate', id, beforeRef),
+  agentReset: (id, sessionId = '') => call('flow:agentReset', id, sessionId),
+  agentTruncate: (id, beforeRef, sessionId = '') => call('flow:agentTruncate', id, beforeRef, sessionId),
+  // 多会话（2026-12-21）：列表 / 新建 / 切换 / 重命名 / 删除
+  agentSessions: (id) => call('flow:agentSessions', id),
+  agentSessionNew: (id, opts = {}) => call('flow:agentSessionNew', id, opts),
+  agentSessionSwitch: (id, sessionId) => call('flow:agentSessionSwitch', id, sessionId),
+  agentSessionRename: (id, sessionId, title) => call('flow:agentSessionRename', id, sessionId, title),
+  agentSessionDelete: (id, sessionId) => call('flow:agentSessionDelete', id, sessionId),
   /** 这一轮干过什么的流水账（项目目录/.agent/run.log）在哪。 */
   agentLog: (id) => call('flow:agentLog', id),
 
@@ -519,6 +537,8 @@ const api = {
   subtaskCancel: (id) => call('agent:subtaskCancel', id),
   /** 从「等你确认」处接着跑（子任务的待确认动作在它自己的车道上）。 */
   subtaskResume: (id) => call('agent:subtaskResume', id),
+  /** 清掉已做完/被中断的子任务记录（正在跑、排队、等你确认的不动）。 */
+  subtaskClear: (projectId) => call('agent:subtasksClear', projectId),
 
   // ── magpie 路由账本（本机网关自己的 groups[]，改了立刻推）──
   /** 账本状态：文件在哪、几条组、几条生图组。 */
@@ -533,6 +553,16 @@ const api = {
     return () => {
       const cur = listeners.get('magpie:routes') ?? []
       listeners.set('magpie:routes', cur.filter((f) => f !== fn))
+    }
+  },
+  /** 订阅实时模型清单变化（主进程探活完 / magpie 账本变了会推新快照）。 */
+  onLiveModels: (fn) => {
+    const list = listeners.get('models:live') ?? []
+    list.push(fn)
+    listeners.set('models:live', list)
+    return () => {
+      const cur = listeners.get('models:live') ?? []
+      listeners.set('models:live', cur.filter((f) => f !== fn))
     }
   },
   /** 订阅 Agent 的每一步（thinking / tool-pick / tool-done / need-confirm / reply / error）。 */
@@ -583,6 +613,21 @@ const api = {
   writeEdl: (id, chapterId, edl) => call('edit:writeEdl', id, chapterId, edl),
   previewEdl: (id, chapterId, edl) => call('edit:previewEdl', id, chapterId, edl),
   reviewFilm: (id, chapterId, file) => call('edit:reviewFilm', id, chapterId, file),
+
+  // 剪辑工作台 · 时间线（UI 与剪辑师 Agent 共用同一套命令总线，主进程 TimelineService）
+  timelineRead: (id, chapterId) => call('timeline:read', id, chapterId),
+  timelineSeed: (id, chapterId, opts = {}) => call('timeline:seed', id, chapterId, opts),
+  timelineDispatch: (id, chapterId, req) => call('timeline:dispatch', id, chapterId, req),
+  timelineExportDraft: (id, chapterId, opts = {}) => call('timeline:exportDraft', id, chapterId, opts),
+  onTimelineChanged: (fn) => {
+    const list = listeners.get('timeline:changed') ?? []
+    list.push(fn)
+    listeners.set('timeline:changed', list)
+    return () => {
+      const cur = listeners.get('timeline:changed') ?? []
+      listeners.set('timeline:changed', cur.filter((f) => f !== fn))
+    }
+  },
 
   // ── 外部 MCP（ 参考实现本地画布等）：token 只进主进程 ──
   mcpList: (mode) => call('mcp:list', mode),
@@ -703,6 +748,12 @@ const api = {
   skillSetMany: (dirs, enabled, mode) => call('skill:setManyEnabled', dirs, enabled, mode),
   /** 归属：'common' 两个模式都看得见 / 'drama' / 'novel'；传 null 恢复出厂判断。 */
   skillSetScope: (dir, scope) => call('skill:setScope', dir, scope),
+  /** 分区（按种类归类）：cat 传空 / 'reset' = 回到出厂判断。 */
+  skillSetCategory: (dir, cat, mode) => call('skill:setCategory', dir, cat, mode),
+  /** 分区表（有序，界面渲染分区头用）。 */
+  skillCategories: (mode) => call('skill:categories', mode),
+  /** 优先级：0 默认、100 优先（同类里排前面，Agent 默认先用它）。 */
+  skillSetPriority: (dir, priority, mode) => call('skill:setPriority', dir, priority, mode),
   skillExport: (names, mode) => call('skill:export', names, mode),
   skillImport: (text, opts) => call('skill:import', text, opts),
   skillInspect: (text) => call('skill:inspect', text),
@@ -799,6 +850,8 @@ const api = {
   promptWrite: (projectId, key, lang, scope, text) => call('prompt:write', projectId, key, lang, scope, text),
   promptReset: (projectId, key, lang, scope) => call('prompt:reset', projectId, key, lang, scope),
   promptReload: (projectId) => call('prompt:reload', projectId),
+  // 增强提示词（2026-12-24）：把输入框里那句改写清楚，填回输入框，不替他发出去。
+  enhancePrompt: (id, text, opts = {}) => call('prompt:enhance', id, text, opts),
 
   routingRead: (projectId) => call('routing:read', projectId),
   routingWrite: (projectId, patch) => call('routing:write', projectId, patch),
@@ -829,6 +882,9 @@ const api = {
   /** 把角色同步成 人物/主要角色|次要角色/NN-名字.md（project.characters 仍是真相）。 */
   novelSyncCharacters: (projectId, characters) =>
     call('novel:syncCharacters', projectId, characters),
+  /** 角色关系网（2026-12-25）：读 / 存整张图（project.relationGraph）。 */
+  relationGraphGet: (projectId) => call('relationGraph:get', projectId),
+  relationGraphSave: (projectId, graph) => call('relationGraph:save', projectId, graph),
 
   /** 手动安装插件：选本地文件 / 从 URL 下载，落到 userdata/nodes/<target>/。 */
   nodeInstallFile: (target) => call('node:installFile', target),
@@ -874,6 +930,7 @@ const api = {
   expertInstallDir: (mode) => call('expert:installDir', mode),
   expertTeam: (projectId) => call('expert:team', projectId),
   expertMember: (projectId, memberId) => call('expert:member', projectId, memberId),
+  expertAbort: (projectId, target = '') => call('expert:abort', projectId, target),
   presetAdd: (payload) => call('preset:add', payload),
   presetUpdate: (id, patch) => call('preset:update', id, patch),
   presetRemove: (id) => call('preset:remove', id),

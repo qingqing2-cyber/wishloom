@@ -47,7 +47,7 @@ export const STAGES = Object.freeze([
   {
     key: 'judge',
     label: '判结构',
-    hint: '校验蓝图、从正文里抽线索。要稳定、按格式输出，不需要文采。',
+    hint: '体检审计、校验蓝图与章节是否合格（audit 体检工具走这一槽）。要稳定、按格式输出，不需要文采。',
   },
 ])
 
@@ -167,16 +167,26 @@ export function resolveStageLlm(projectId, stage, cfg = store.loadConfig()) {
  * 刚校验完蓝图，这一轮是判结构。认不出就按「写正文」算：小说模式的默认活就是写。
  */
 const TOOL_STAGE = Object.freeze([
-  // 顺序即优先级：先认得动的「写」，再认「定结构」「查改」。
-  // 注意这里**不用行首锚定** —— 工具名是「动词_宾语」（save_blueprint、read_blueprint、
-  // plant_thread），锚了 ^ 之后 save_/read_ 开头的全落到默认的 draft，分工就成了摆设。
+  // 顺序即优先级。2026-12-25 修正错配（原 judge 正则在真实工具表里 0 命中 = 死槽）：
+  //   draft     写整章正文类
+  //   structure 蓝图 / 大纲 / 章纲 / 设定条目（write_doc_entry）/ 伏笔规划
+  //   judge     体检审计与结构化校验（audit_manuscript / audit_chapter 等）
+  //   check     改稿修补与检查润色工具
   [/write_chapter|append_text|chapter_write|manuscript_write|write_manuscript|save_chapter/i, 'draft'],
   [
-    /blueprint|outline|volume|chapter_plan|threads_plan|plan_[a-z]|structure|thread|search_library|library/i,
+    /blueprint|outline|volume|chapter_plan|write_doc_entry|threads_plan|plan_[a-z]|structure|thread/i,
     'structure',
   ],
-  [/check|review|continuity|polish|proof|deslop|style_check|audit/i, 'check'],
-  [/judge|decide|score|validate|extract_[a-z]/i, 'judge'],
+  [/audit_manuscript|audit_chapter|audit|judge|decide|score|validate|verify|extract_[a-z]/i, 'judge'],
+  [/check|review|continuity|polish|proof|deslop|style_check|refine|patch_chapter/i, 'check'],
+])
+
+// 用户本轮明确交代的意图（优先于「上一条工具名」猜测，避免「润色前先 read_manuscript 结果被拉回 draft」）。
+// 注意写正文指令「按章纲写正文」不会被误判成写章纲 —— 正则是「写/生成 + 章纲/大纲」而非「正文」。
+const INTENT_STAGE = Object.freeze([
+  [/润色|去\s*AI\s*味|去味|精修|改通顺|改稿去|降机味/i, 'check'],
+  [/体检|审计|校验蓝图|检查蓝图|审蓝图|判结构/i, 'judge'],
+  [/写.{0,4}(?:章纲|大纲|卷纲|细纲|总纲)|生成.{0,4}(?:章纲|大纲|卷纲|细纲)|(?:章纲|卷纲|细纲|总纲)的?(?:撰写|生成|规划)|定总纲|定卷纲/i, 'structure'],
 ])
 
 export function stageForTool(name = '') {
@@ -187,18 +197,32 @@ export function stageForTool(name = '') {
 }
 
 /**
- * 这一轮该按哪个 stage 挑模型。
- *
- * 看 agent 状态里最后一条工具记录，而不是看用户这句说了什么：用户说「接着写」和
- * 「把这段改通顺」在字面上都像写，但上一轮的工具已经说明了上一轮在干哪种活。
+ * 这一轮该用哪个分工槽的模型。
+ * 先看本轮用户交代的明确意图（润色→check、体检审计→judge、写章纲大纲→structure），
+ * 意图明确时，中间的读文件/读正文工具不会把槽位拉偏回 draft；没有明确意图才按最后执行的工具推。
  */
 export function pickStage(st = {}) {
   const hist = Array.isArray(st?.history) ? st.history : []
+  let lastUserIdx = -1
   for (let i = hist.length - 1; i >= 0; i--) {
-    const t = hist[i]
-    if (t?.role === 'tool' && t?.tool) return stageForTool(t.tool)
+    if (hist[i]?.role === 'user') { lastUserIdx = i; break }
   }
-  return 'draft'
+  const brief = lastUserIdx >= 0 ? String(hist[lastUserIdx]?.text || '').slice(0, 300) : ''
+  let intent = ''
+  if (brief) {
+    for (const [re, s] of INTENT_STAGE) if (re.test(brief)) { intent = s; break }
+  }
+  let lastTool = ''
+  for (let i = hist.length - 1; i > lastUserIdx; i--) {
+    const t = hist[i]
+    if (t?.role === 'tool' && t?.tool) { lastTool = t.tool; break }
+  }
+  if (intent) {
+    // 用户让写章纲，但模型已经直接开始写整章正文了 → 交回写正文槽
+    if (intent === 'structure' && /write_manuscript|write_chapter/i.test(lastTool)) return 'draft'
+    return intent
+  }
+  return lastTool ? stageForTool(lastTool) : 'draft'
 }
 
 /**

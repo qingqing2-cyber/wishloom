@@ -40,9 +40,12 @@ function landingText(mode) {
   if (mode === 'novel') {
     return (
       '小说项目：书名/简介/卖点 → write_book_detail；卷纲/章纲/设定条目 → write_doc_entry；' +
-      '蓝图八格 → save_blueprint；角色 → write_character；伏笔线索 → plant_thread；' +
+      '蓝图八格 → save_blueprint（其中「本章出场角色」= castRefs、「本章设定」= settingRefs，一行一条写「id｜名字」，写正文时这些卡会被自动带上）；' +
+      '角色 → write_character；伏笔线索 → plant_thread；' +
       '章节正文 → write_manuscript（改章名/元信息用 patch_chapter_meta）；资料库 → write_library_doc；' +
-      '查项目现状 → project_info / list_chapters / read_chapter / read_blueprint / list_threads / list_doc_entries / list_manuscript；进度 → set_progress。'
+      '查项目现状 → project_info / list_chapters / read_chapter / read_blueprint / list_threads / list_doc_entries / list_manuscript；' +
+      '写某一章之前 → chapter_brief（一次拿齐章纲 + 蓝图 + 挂着的角色卡 + 设定 + 该收的线索怎么收 + 资料库参考片段 + 上章结尾；查资料库也可用 search_library）；进度 → set_progress。' +
+      '**本章有蓝图、章纲或挂卡时，没读 chapter_brief / read_blueprint 就 write_manuscript 会被系统拦一次**；资料库参考是外部材料不是设定，别跟设定混。'
     )
   }
   return (
@@ -56,6 +59,15 @@ function adaptBlock(mode) {
   return [
     '【许愿台运行环境（自动补充；与上文工具名/文档写法冲突时，以本段和下发的【工具表】为准）】',
     '- 你运行在「许愿台」桌面软件里。每一步只输出一个 JSON 动作对象，按许愿台的 JSON 动作协议执行，不要输出 Markdown 风格的函数调用或伪代码。',
+    '- 输出协议（唯一合法格式）：每条只输出**一个** JSON 对象，不要 ``` 代码围栏、不要解释文字。四种形状：',
+    '  {"thought":"我为什么做这一步","tool":"工具名","args":{...}}   ← 调一个工具',
+    '  {"thought":"...","reply":"要对用户说的话"}                    ← 只回话',
+    '  {"thought":"...","done":true,"reply":"这一轮干完了"}           ← 收工',
+    '  {"thought":"...","progress":{"note":"写到哪、下一步做什么"}}   ← 记进度',
+    '  长内容（如整章正文）放进 args 的字符串字段时，JSON 里换行要写成 \\n、双引号写成 \\"；一次写不完就拆成多次调用。',
+    // 2026-12-23：成员模型（deepseek-v4.1-flash 等）把别的运行环境的工具名（ToolSearch / DeferExecuteTool / Task / AgentStop）当成本软件的工具，反复调用报「没有这个工具」，然后误判成「写回工具没注册」空转 185 步。这里把话说死。
+    '- 许愿台**没有** ToolSearch / DeferExecuteTool / Task / AgentStop / SendMessage / WebFetch 这类工具（那是别的运行环境的叫法），不要输出它们；也不要输出原生函数调用块。',
+    '- 要调工具就直接输出 {"tool":"工具名","args":{...}}，工具名只从下方【工具表】里取；表里有的（如 write_doc_entry / write_manuscript / set_progress）都是现成可用的，直接调即可，不要先去「搜索工具」。',
     `- 工具名对照（原文里的叫法 → 许愿台里可直接调用的工具名）：${TOOL_MAP}。可用工具以下方【工具表】为准；表里没有的工具不要调用。`,
     `- 产物落点：不要只把成果写在聊天里。${landingText(mode)}`,
     '- 只有确实要生成独立文件（例如导出 .md/.txt 给用户）时才用 write_file，路径写相对项目目录的路径；写入会被限制在项目目录/数据根允许的位置。',

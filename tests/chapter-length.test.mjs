@@ -46,6 +46,8 @@ test('普通小说文本线会把不达标初稿退回，达标后才交给调�
   assert.equal(result.text, '甲乙丙丁戊')
   assert.equal(result.rewritesUsed, 1)
   assert.match(seen[1].feedback, /上一稿不合格，未保存/)
+  assert.match(seen[1].feedback, /上一稿去空白后 2 字/)
+  assert.doesNotMatch(seen[1].feedback, /undefined/)
   assert.match(seen[1].feedback, /还差 3 字/)
   // 生成器自己并不落盘；只有合格结果由调用方继续处理。
   persisted = result.text
@@ -98,7 +100,9 @@ test('Agent write_manuscript 在正好达到目标和超过目标时都允许落
 test('模型章节文本线的初稿和两种返修都接入同一字数兜底', () => {
   const source = fs.readFileSync(new URL('../core/novel-line.js', import.meta.url), 'utf8')
   assert.equal((source.match(/const r = await onceChapterAtLeastTarget\(projectId,/g) || []).length, 3)
-  assert.equal((source.match(/manuscript\.writeChapterText\(projectId, chapterId, text\)/g) || []).length, 3)
+  // 三处落盘统一进 writeWithDeslop（内部落盘 + 机检 + 字数校验后才写回），字数保护不放松
+  assert.equal((source.match(/await writeWithDeslop\(projectId, chapterId,/g) || []).length, 3)
+  assert.ok(source.includes('validateChapterLength(nextText, target).ok'), '回炉落盘前必须校验字数达标')
 })
 
 test('章节候选采用走受控 IPC；手工编辑保存不触发模型下限', () => withFixture(async ({ chapter }) => {

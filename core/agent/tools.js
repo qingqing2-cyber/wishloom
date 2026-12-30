@@ -43,6 +43,8 @@ import * as manuscript from '../manuscript.js'
 import { normalizeMode } from '../modes.js'
 import { chapterPosition, CHAPTER_ORDER_NOTE } from '../chapter-identity.js'
 import * as blueprint from '../blueprint.js'
+import * as chapterBrief from '../chapter-brief.js'
+import * as relationGraph from '../relation-graph.js'
 import * as threads from '../threads.js'
 import { TOMATO_BROWSER_TOOLS } from './tools-tomato-browser.js'
 import * as library from '../library.js'
@@ -52,6 +54,7 @@ import * as novelDoc from '../novel-doc.js'
 import { removeDraftWithRecord } from '../jianying/index.js'
 import { deleteFilm as deleteFilmRecord } from '../film.js'
 import * as audio from '../audio.js'
+import * as music from '../music.js'
 import * as compact from '../compact.js'
 import * as toolOutput from '../tool-output.js'
 import * as memory from '../memory.js'
@@ -563,13 +566,20 @@ const READ_TOOLS = [
     name: 'read_character',
     kind: 'read',
     label: '读一个角色',
-    desc: '读一个角色的全部设定：外貌（中文/英文）、体型、服装、音色、展示图描述、形态。改描述前先读。',
-    params: { character: '角色名或 id' },
+    desc: '读一个角色的全部设定：外貌（中文/英文）、体型、服装、音色、展示图描述、形态，以及**关系网**里跟这个角色有关的关系（他对别人的 + 别人对他的：称呼、面对对方时的习惯、亲密与信任、渊源、信息差、雷区、定格章节）。改描述前先读；写两人互动前也读。',
+    params: {
+      character: '角色名或 id',
+      includeWeak: 'true = 连同「一般 / 疏远 / 空」等弱关系一起读（默认只读核心关系：熟悉 / 亲近 / 亲密 / 生死之交 / 敌对）',
+    },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
-      const c = findChar(p, a.character ?? a.name)
+      const c = findChar(p, a.character ?? a.name) || relationGraph.matchRelationCharacter(p, a.character ?? a.name)
       if (!c) return bad(`没有这个角色：${a.character ?? a.name}`)
-      return ok(`读到「${c.name}」`, {
+      // 2026-12-25：读角色自动带上他的关系网（双向，方向标清）——关系不会随文本变长而糊掉。
+      // 2026-12-26 晚：默认只带核心关系（熟悉及以上/敌对），一般/疏远弱关系默认不读；includeWeak:true 才带。
+      const includeWeak = a.includeWeak === true || String(a.includeWeak ?? '').toLowerCase() === 'true'
+      const net = relationGraph.networkForCharacter(ctx.projectId, c, { includeWeak })
+      return ok(`读到「${c.name}」${net.count ? `（${includeWeak ? '' : '核心'}关系网 ${net.count} 条${net.weakHidden ? `，另有 ${net.weakHidden} 条弱关系默认收起` : ''}）` : ''}`, {
         character: {
           id: c.id, name: c.name, form: c.formLabel || c.form || '', role: c.role || '',
           aliases: c.aliases ?? [], gender: c.gender || '', tags: c.tags ?? [],
@@ -590,6 +600,10 @@ const READ_TOOLS = [
           forms: (p.characters ?? []).filter((x) => x.identityFrom === c.id || x.id === c.identityFrom).map((x) => x.id),
           hasImage: Boolean(c.image?.versions?.length),
         },
+        relationCount: net.count,
+        relationWeakHidden: net.weakHidden || 0,
+        relationTotal: net.totalCount ?? net.count,
+        relationNetwork: net.text,
       })
     },
   },
@@ -1195,11 +1209,11 @@ const NOVEL_TOOLS = [
     name: 'read_manuscript',
     kind: 'read',
     label: '读一章正文',
-    desc: '读取磁盘上的章节正文原文，不改稿。长章按 offset/limit 分页；nextOffset 不为 null 时继续读取，按顺序拼接 text 才是完整正文，不得只上传首段。',
+    desc: '读取磁盘上的章节正文原文，不改稿。章节不超过 9000 字符时一次读全（传了更小的 limit 也照样整章返回，避免核对时只看半章）；超长章按 offset/limit 分页，nextOffset 不为 null 时继续读取，按顺序拼接 text 才是完整正文，不得只上传首段。',
     params: {
       chapter: '章节 id（如 C01）或章名；不传 = 第一章',
       offset: '从第几个字符开始读取（从 0 算起），默认 0；下一段用返回的 nextOffset',
-      limit: '每段最多返回的字符数，默认及上限为 9000',
+      limit: '每段最多返回的字符数，默认及上限 9000；章节不超过 9000 字符且 offset=0 时忽略此值、一次读全',
       backup: 'true = 读上一次覆盖前的旧稿备份（正文.md.bak），不传读当前正文',
     },
     run: async (ctx, a) => {
@@ -1215,12 +1229,23 @@ const NOVEL_TOOLS = [
       }
       if (!text.trim()) return bad(`「${ch.name}」还是空的，还没写`)
       const offset = Math.min(text.length, Math.max(0, Math.floor(Number(a.offset) || 0)))
-      const limit = Math.max(1, Math.min(9000, Math.floor(Number(a.limit) || 9000)))
+      const askedLimit = Math.max(1, Math.min(9000, Math.floor(Number(a.limit) || 9000)))
+      // 2026-12-25：模型常顺手传 limit:2000「看一眼」，读回只有前 2000 字，
+      // 收尾时又把「我没读全」当成「正文被截断/落库不完整」（《神烦》C115 实测就卡在这）。
+      // 一章只要落在单次上限 9000 字符以内，从头读就一次读全；limit 只对超长章或显式 offset 分页生效。
+      const autoFull = offset === 0 && text.length <= 9000 && askedLimit < text.length
+      const limit = autoFull ? text.length : askedLimit
       const page = text.slice(offset, offset + limit)
       const end = offset + page.length
       const nextOffset = end < text.length ? end : null
       const st = manuscript.chapterStats(text)
-      return ok(`「${ch.name}」${wantBackup ? '旧稿备份' : '全文'} ${st.chars} 字，本次读取 ${page.length} 字符${nextOffset === null ? '，已到章末' : `；请用 offset=${nextOffset} 继续读全`}`, {
+      const autoNote = autoFull
+        ? `（你请求了 ${askedLimit} 字符，这一章共 ${text.length} 字符，已一次返回全文，避免分页核对漏掉后半段）`
+        : ''
+      // 不传 chapter 会按老约定读第一章 —— 这本书有一千多章，成员很容易把「读回来是第一章」
+      // 误当成「工具读错了章」（2026-12-25 手机端报障）。把默认行为写在结果第一行。
+      const defaultHint = String(a.chapter ?? '').trim() ? '' : `（你没有传 chapter，默认读了第一章「${ch.name}」；要读别的章请传 chapter=章节 id）\n`
+      return ok(`${defaultHint}「${ch.name}」${wantBackup ? '旧稿备份' : '全文'} ${st.chars} 字，本次读取 ${page.length} 字符${nextOffset === null ? '，已到章末' : `；请用 offset=${nextOffset} 继续读全`}${autoNote}`, {
         chapter: { id: ch.id, name: ch.name, chars: st.chars, paragraphs: st.paragraphs, dialogue: st.dialogue },
         text: page,
         offset,
@@ -1252,8 +1277,12 @@ const NOVEL_TOOLS = [
       const p = await readProject(ctx.projectId)
       const { ch, error: chapterError } = pickChapterResult(p, a.chapter)
       if (!ch) return bad(chapterError)
-      const text = String(a.text ?? '')
-      if (!text.trim()) return bad('正文是空的，没写')
+      // 2026-12-25：模型常把正文放在 content / body 里（"content" 是别的运行环境的叫法），
+      // 旧实现只认 text → 四次「正文是空的」把成员逼到谎称工具没挂载。别名全收。
+      const text = String(a.text ?? a.content ?? a.body ?? a.markdown ?? '')
+      if (!text.trim()) {
+        return bad('正文是空的，没写。正文要放在 `text` 参数里（也接受 content / body），别只传 chapter。示例：{"tool":"write_manuscript","args":{"chapter":"C115","text":"……整章正文……"}}')
+      }
       const length = manuscript.validateChapterLength(text)
       if (!length.ok) {
         return bad(
@@ -1335,8 +1364,8 @@ const NOVEL_TOOLS = [
     kind: 'read',
     label: '读本章蓝图',
     desc:
-      '读一章的施工单（八格：作用 / 目的 / 关键事件 / 出场人物 / 关系变化 / 结尾钩子 / 章末状态 / 要回收的伏笔）。' +
-      '**写正文之前先读它** —— 它就是这一章该写成什么样。不传 chapter 就返回全书哪些章已经有蓝图。',
+      '读一章的施工单（作用 / 目的 / 关键事件 / 出场人物 / 本章出场角色 / 本章设定 / 关系变化 / 结尾钩子 / 章末状态 / 要回收的伏笔）。' +
+      '**写正文之前先读它** —— 它就是这一章该写成什么样，并把蓝图里挂的角色卡与设定条目一起带上。不传 chapter 就返回全书哪些章已经有蓝图。',
     params: { chapter: '章节 id 或章名；不传 = 全书概览' },
     run: async (ctx, a) => {
       const p = await readProject(ctx.projectId)
@@ -1375,10 +1404,92 @@ const NOVEL_TOOLS = [
       const bp = all.byId[ch.id]
       if (!blueprint.isFilled(bp)) return bad(`「${ch.name}」还没有蓝图。可以用 save_blueprint 现写一份再动笔。`)
       const miss = blueprint.missingRequired(bp)
-      return ok(`「${ch.name}」的蓝图${miss.length ? `（还缺：${miss.join('、')}）` : ''}`, {
+      // 2026-12-24：与 chapter_brief 共用 fullBrief —— 角色卡/设定之外，线索备注与资料库片段也一起带上，
+      // 避免模型只调 read_blueprint 过前置门、绕过线索「怎么收」和资料库参考。
+      const doc = novelDoc.readDoc(ctx.projectId)
+      const ol = (doc.outline?.chapter || []).find((e) => String(e?.chapter || '') === String(ch.id)) || null
+      const olText = ol ? `${ol.title || ''}\n${ol.body || ''}`.trim().slice(0, 2000) : ''
+      const br = await chapterBrief.fullBrief(ctx.projectId, ch.id, bp, { outline: olText })
+      const briefTip = `；已带角色卡 ${br.characters.length} 本、设定 ${br.settings.length} 条、线索 ${br.threads.length} 条、资料片段 ${br.library.length} 段${br.missing.length ? `（${br.missing.length} 条挂卡没对上）` : ''}`
+      return ok(`「${ch.name}」的蓝图${miss.length ? `（还缺：${miss.join('、')}）` : ''}${briefTip}`, {
         chapter: { id: ch.id, name: ch.name },
+        briefFor: ch.id,
+        brief: br.text,
+        briefCounts: {
+          characters: br.characters.length,
+          settings: br.settings.length,
+          missing: br.missing.length,
+          threads: br.threads.length,
+          library: br.library.length,
+        },
+        libraryNote: br.libraryNote,
         blueprint: Object.fromEntries(blueprint.BLUEPRINT_FIELDS.map((f) => [f.key, String(bp[f.key] || '')])),
       })
+    },
+  },
+  {
+    name: 'chapter_brief',
+    kind: 'read',
+    label: '读本章全套依据',
+    desc:
+      '写正文之前调这一个就够：把这一章的章纲、蓝图、蓝图里挂的角色卡全文、相关设定条目、' +
+      '该收的线索（带「怎么收」备注）、按本章专有名词从资料库搜到的参考片段、上一章结尾一次拿齐。' +
+      '比自己一个个 read_chapter / read_blueprint / read_character / read_doc_entry 稳，不会漏掉依据。不传 chapter 就按当前进度认下一章。',
+    params: { chapter: '章节 id 或章名（支持短章名如「第二章」）；不传 = 当前要写的那一章' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const chapters = Array.isArray(p.chapters) ? p.chapters : []
+      let cur = null
+      if (a.chapter) {
+        // 用跟 write_manuscript 同一套匹配（id → 全名 → 名字包含，多义报错），
+        // 不再「传短章名对不上就静默给最后一章」——章拿错，线索状态和上一章结尾全会张冠李戴。
+        const picked = pickChapterResult(p, a.chapter)
+        if (!picked.ch) return bad(picked.error || `找不到这一章：${a.chapter}`)
+        cur = picked.ch
+      } else {
+        cur = chapters.find((c) => !String(c.id) || !manuscript.hasChapterText(ctx.projectId, c.id, p)) || chapters[chapters.length - 1]
+      }
+      if (!cur) return bad('这本书还没有章节，先加一章')
+      const at = chapters.findIndex((c) => String(c.id) === String(cur.id))
+      const all = blueprint.readBlueprints(ctx.projectId)
+      const bp = all.byId[cur.id] || {}
+      const doc = novelDoc.readDoc(ctx.projectId)
+      const outline = (doc.outline?.chapter || []).find((e) => String(e?.chapter || '') === String(cur.id)) || null
+      const outlineText = outline ? `${outline.title || ''}\n${outline.body || ''}`.trim().slice(0, 2000) : ''
+      const br = await chapterBrief.fullBrief(ctx.projectId, cur.id, bp, { outline: outlineText })
+      const prev = at > 0 ? chapters[at - 1] : null
+      let prevTail = ''
+      if (prev) {
+        try {
+          const t = String(manuscript.readChapterText(ctx.projectId, prev.id, p) || '')
+          prevTail = t.slice(-400)
+        } catch { /* 上一章没正文 */ }
+      }
+      const digest = blueprint.blueprintDigest(bp)
+      const filled = blueprint.BLUEPRINT_FIELDS.filter((f) => String(bp[f.key] || '').trim()).length
+      return ok(
+        `「${cur.name}」本章依据齐了：章纲 ${outline ? '有' : '无'}、蓝图 ${filled} 格、角色卡 ${br.characters.length} 本、设定 ${br.settings.length} 条、线索 ${br.threads.length} 条、资料片段 ${br.library.length} 段`,
+        {
+          chapter: { id: cur.id, name: cur.name },
+          briefFor: cur.id,
+          outline: outlineText,
+          blueprint: digest,
+          brief: br.text,
+          briefCounts: {
+            characters: br.characters.length,
+            settings: br.settings.length,
+            missing: br.missing.length,
+            threads: br.threads.length,
+            library: br.library.length,
+          },
+          threads: br.threads,
+          threadUntracked: br.threadUntracked,
+          library: br.library,
+          libraryNote: br.libraryNote,
+          librarySource: br.librarySource,
+          prevTail,
+        },
+      )
     },
   },
   {
@@ -1393,7 +1504,9 @@ const NOVEL_TOOLS = [
       role: '作用：铺垫 / 推进 / 高潮 / 收尾',
       purpose: '目的：这一章存在的理由（一句话）',
       keyEvents: '关键事件：一行一件，2–4 件',
-      characters: '出场人物：一行一个',
+      characters: '出场人物：一行一个（自由写，给读者看）',
+      castRefs: '本章出场角色（挂角色卡）：一行一条，写「角色id｜名字」或只写名字。挂上的角色卡会在读蓝图 / 写正文时自动带给模型。',
+      settingRefs: '本章设定（地点 / 势力 / 世界观 / 物品）：一行一条，写「设定id｜标题」或只写标题。挂上的设定条目会在读蓝图 / 写正文时自动带给模型。',
       relationships: '关系变化：一行一处，写「谁对谁：从什么变成什么」',
       hook: '结尾钩子（**必填**）：读完这一段，读者为什么翻下一页',
       state: '章末状态：这一章结束时，人物在哪、知道了什么、手里有什么',
@@ -1465,21 +1578,35 @@ const NOVEL_TOOLS = [
     kind: 'read',
     label: '看线索板（伏笔）',
     desc:
-      '看全书埋了哪些伏笔、各自到第几章该收、现在是本章到期还是已经逾期。' +
+      '看全书埋了哪些伏笔、各自到第几章该收、按当前章算是本章到期还是逾期/休眠，带「怎么收」备注。' +
       '**写新一章之前看一遍**：逾期的先收，别一边堆新的。',
-    params: { current: '当前是第几章（章序数字）；不传 = 0，只按已有到期章号判断' },
+    params: { current: '当前是第几章（章序数字）；不传或传 0 = 自动按当前写作进度推（下一篇未写正文的章序）' },
     run: async (ctx, a) => {
-      const v = threads.threadsView(ctx.projectId, Number(a.current) || 0)
+      let cur = Number(a.current) || 0
+      if (cur <= 0) {
+        // 原来不传 current 默认 0 传给 threadState，导致所有定了回收章的线全算成「在后面」，
+        // 模型照提示词裸调 list_threads 反而一条逾期/到期都看不到。改为自动按当前进度推章序。
+        let p = null
+        try { p = await readProject(ctx.projectId) } catch { p = null }
+        const chs = Array.isArray(p?.chapters) ? p.chapters : []
+        const nextAt = chs.findIndex((c) => {
+          try { return !manuscript.hasChapterText(ctx.projectId, c.id, p) } catch { return true }
+        })
+        cur = chs.length ? (nextAt >= 0 ? nextAt + 1 : chs.length) : 0
+      }
+      const v = threads.threadsView(ctx.projectId, cur)
       if (!v.items.length) {
         return bad('线索板还是空的。蓝图里「要回收的伏笔」写完可以同步过来，也可以 plant_thread 直接加。')
       }
       const rows = v.items.slice(0, 40).map((t) => {
         const st = t.stateLabel || t.state || ''
-        return `${t.id}｜${t.name}｜${st}${t.due ? `（第 ${t.due} 章）` : ''}`
+        const note = String(t.note || '').replace(/\s+/g, ' ').trim().slice(0, 160)
+        return `${t.id}｜${t.name}｜${st}${t.due ? `（第 ${t.due} 章）` : ''}${note ? `｜怎么收：${note}` : ''}`
       })
-      return ok(`${v.items.length} 条线索：${v.counts?.overdue || 0} 条逾期、${v.counts?.due || 0} 条本章到期`, {
+      return ok(`${v.items.length} 条线索（按第 ${cur || 0} 章算）：${v.counts?.overdue || 0} 条逾期、${v.counts?.due || 0} 条本章到期`, {
         threads: rows,
         counts: v.counts,
+        cur: v.cur,
       })
     },
   },
@@ -1548,7 +1675,8 @@ const NOVEL_TOOLS = [
     label: '查资料库',
     desc:
       '在自己放进去的资料里搜（其他小说、设定、笔记、访谈）。写涉及细节的段落之前先查，' +
-      '比凭印象编强；引用时照片段里的说法写，别自己改写名词。',
+      '比凭印象编强；引用时照片段里的说法写，别自己改写名词。默认 auto 会用设置里的检索模型（如 bge-m3）做语义+关键词混合检索' +
+      '（前提是这本书建过向量索引；已建索引的书，资料增删改会自动增量同步索引），没索引或检索失败自动退回关键词。',
     params: {
       query: '要查的词或短句（中文按两字一组切词，别整段贴）',
       limit: '最多几条，默认 5',
@@ -1768,6 +1896,7 @@ const NOVEL_TOOLS = [
       id: '要改的那条 id（不传 = 新建）',
       title: '标题',
       body: '正文（可以多行）',
+      append: 'true = 追加模式（必须配 id）：body 只写本批新增内容，会接在现有正文末尾；不用把已有全文重抄一遍',
       chapter: '仅 outline/chapter 用：关联到哪一章（章节 id 或章名）；不传则按标题/章序号自动认领',
       done: '仅 outline/chapter 用：true/false 表示这一章章纲是否已完成',
     },
@@ -1790,21 +1919,59 @@ const NOVEL_TOOLS = [
       }
       const doneVal = a.done === undefined ? undefined : (a.done === true || ['true', '1', 'yes'].includes(String(a.done).trim().toLowerCase()))
       if (!a.id && !String(title ?? '').trim()) return bad('新建一条至少要给 title')
+      const appendMode = a.append === true || ['true', '1', 'yes'].includes(String(a.append ?? '').trim().toLowerCase())
+      if (appendMode && !a.id) return bad('append 追加模式必须配 id：先新建或先用 list_doc_entries 找到要续写的那条')
       try {
         if (a.id) {
           const patch = {}
           if (title !== undefined) patch.title = title
-          if (body !== undefined) patch.body = body
+          if (body !== undefined) {
+            if (appendMode) {
+              if (!String(body).trim()) return bad('append 追加时 body 不能为空：只写本批新增的那几百字')
+              const doc0 = novelDoc.readDoc(ctx.projectId)
+              const box0 = section === 'settings' ? doc0.settings : doc0.outline
+              const cur0 = (box0?.[group] || []).find((x) => String(x.id) === String(a.id))
+              if (!cur0) return bad(`没有这条：${a.id}`)
+              const oldBody = String(cur0.body || '')
+              // 只接在旧正文末尾，旧内容一个字都不动 —— 模型不用重抄上万字全文，也不会把文档写回旧版本。
+              patch.body = oldBody.trim() ? `${oldBody.replace(/\s+$/, '')}\n\n${String(body).trim()}` : String(body)
+            } else {
+              patch.body = body
+            }
+          }
           if (chapterId !== undefined) patch.chapter = chapterId
           if (doneVal !== undefined) patch.done = doneVal
           const item = novelDoc.updateEntry(ctx.projectId, section, group, String(a.id), patch)
-          return ok(`改好了：${def.name}「${item.title || '（没标题）'}」（${item.id}）${item.chapter ? `→ ${item.chapter}` : ''}`, { entry: item })
+          const chars = String(item.body || '').length
+          const note = appendMode ? `（本次新增 ${String(body || '').length} 字，现共 ${chars} 字）` : ''
+          // 2026-12-26：不再把整条 entry（含全文 body）回传 —— 文档 1.6 万字时写一次就把 1.6 万字重新塞回上下文。
+          return ok(`${appendMode ? '已追加' : '改好了'}：${def.name}「${item.title || '（没标题）'}」（${item.id}）${note}${item.chapter ? `→ ${item.chapter}` : ''}`, {
+            entry: { id: item.id, title: item.title, section, group, chars },
+          })
         }
         const extra = {}
         if (chapterId !== undefined) extra.chapter = chapterId
         if (doneVal !== undefined) extra.done = doneVal
+        // 同名条目防护（2026-12-26 实测）：模型把「续写补齐」写成「再新建一份同名的」，
+        // 世界观「第1~28章人物·称呼·关系基准」被建了两份（SET270342 / SET886823），作者分不清看哪份。
+        // 只拦同组同名的新建，并把已有 id 交给它去续写。
+        if (String(title ?? '').trim()) {
+          const want = String(title).trim()
+          const cur = novelDoc.readDoc(ctx.projectId)
+          const box = section === 'settings' ? cur.settings : cur.outline
+          const same = (box?.[group] || []).find((x) => String(x?.title || '').trim() === want)
+          if (same) {
+            return bad(
+              `已经有同名条目：${def.name}「${want}」（${same.id}），这次没有新建。` +
+              `要补齐/改写就用 id:"${same.id}" 再调一次（只传要改的字段；续写可用 append:true 只写新增段落）；不要另建一份重名的。`,
+              { entry: { id: same.id, title: same.title }, duplicate: true },
+            )
+          }
+        }
         const item = novelDoc.addEntry(ctx.projectId, section, group, { title: title || '', body: body || '', ...extra })
-        return ok(`新建了：${def.name}「${item.title}」（${item.id}）${item.chapter ? `→ ${item.chapter}` : ''}`, { entry: item })
+        return ok(`新建了：${def.name}「${item.title}」（${item.id}）${item.chapter ? `→ ${item.chapter}` : ''}`, {
+          entry: { id: item.id, title: item.title, section, group, chars: String(item.body || '').length },
+        })
       } catch (e) {
         return bad(String(e?.message || e))
       }
@@ -1939,6 +2106,156 @@ const NOVEL_TOOLS = [
       } catch (e) {
         return bad(String(e?.message || e))
       }
+    },
+  },
+  {
+    name: 'read_relation_graph',
+    kind: 'read',
+    label: '看角色关系网',
+    desc:
+      '看角色关系网：谁对谁是什么关系（称呼、面对对方时的习惯、亲密与信任、相处与主导、渊源、信息差与隐瞒、雷区、定格章节）。' +
+      '不传 character = 列全图清单；传了 = 只列跟这个角色有关的（他对别人的 + 别人对他的，方向标清）。' +
+      '**默认只读核心关系**（亲疏：熟悉 / 亲近 / 亲密 / 生死之交 / 敌对）；「一般 / 疏远 / 空」这类弱关系默认收起不返回，' +
+      '确实需要时传 includeWeak:true。' +
+      '写涉及两个角色互动 / 称呼 / 态度的段落前看一眼，关系不会写着写着就糊了；读单个角色用 read_character 也会自动带上他的核心关系网。',
+    params: {
+      character: '可选：角色名或 id。传了只返回与这个角色有关的关系（双向）',
+      includeWeak: 'true = 连同「一般 / 疏远 / 空」等弱关系一起读（默认只读核心关系）',
+    },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const includeWeak = a?.includeWeak === true || String(a?.includeWeak ?? '').toLowerCase() === 'true'
+      const key = String(a?.character ?? a?.name ?? '').trim()
+      if (key) {
+        const c = findChar(p, key) || relationGraph.matchRelationCharacter(p, key)
+        if (!c) return bad(`没有这个角色：${key}`)
+        const net = relationGraph.networkForCharacter(ctx.projectId, c, { includeWeak })
+        const scopeWord = includeWeak ? '' : '核心'
+        return ok(
+          net.count
+            ? `「${c.name}」的${scopeWord}关系网共 ${net.count} 条（对别人 ${net.outCount} · 别人对他 ${net.inCount}${net.weakHidden ? `；另有 ${net.weakHidden} 条弱关系默认收起，需要时传 includeWeak:true` : ''}）`
+            : `「${c.name}」在关系网里还没有${scopeWord}关系记录${net.weakHidden ? `（另有 ${net.weakHidden} 条弱关系默认收起，需要时传 includeWeak:true）` : ''}`,
+          {
+            character: { id: c.id, name: c.name },
+            count: net.count,
+            outCount: net.outCount,
+            inCount: net.inCount,
+            weakHidden: net.weakHidden || 0,
+            totalCount: net.totalCount ?? net.count,
+            network: net.text,
+            relations: net.items.map((e) => ({
+              id: e.id, direction: e.direction, from: e.from, fromName: e.fromName,
+              to: e.to, toName: e.toName, kind: e.kind || '', closeness: e.closeness || '',
+            })),
+          },
+        )
+      }
+      const g = relationGraph.readRelationGraph(ctx.projectId)
+      const chars = Array.isArray(p.characters) ? p.characters : []
+      const byId = new Map(chars.map((c) => [String(c.id), c]))
+      const nameOf = (id) => byId.get(String(id))?.name || String(id)
+      const allEdges = g.edges
+      // 2026-12-26 晚：默认只读核心关系；一般/疏远/空 等弱关系默认收起，includeWeak:true 才读。
+      const edges = includeWeak ? allEdges : allEdges.filter(relationGraph.isCoreRelation)
+      const weakHidden = includeWeak ? 0 : allEdges.length - edges.length
+      if (!allEdges.length) {
+        return ok('角色关系网还是空的（还没建任何关系）。可以用 save_relation 建，或在角色页点「关系网」画。', {
+          count: 0, weakHidden: 0, relations: [], network: '',
+        })
+      }
+      if (!edges.length) {
+        return ok(`角色关系网里只有 ${allEdges.length} 条「一般/疏远/空」弱关系，默认收起不读（需要时传 includeWeak:true）`, {
+          count: 0, weakHidden, relations: [], network: '',
+        })
+      }
+      // 2026-12-26 实测（神烦 136 条）：原来无参模式把 network 6000 字文本 + relations 全量 2 万字
+      // 两份同样的数据一起吐（28,466 字），一次吃掉子车道 1/4 预算，还常被 12k 存档上限切走 → tool_read 拉回来套娃。
+      // 现在无参只给「谁→谁、怎么称呼、什么关系」的速查表；单人的习惯/渊源/信息差/雷区用 character 参数查。
+      const lines = edges.map((e) => {
+        const tag = [e.kind, e.closeness].filter(Boolean).join(' · ')
+        const call = String(e.callName || '').trim()
+        return `- ${nameOf(e.from)} → ${nameOf(e.to)}${tag ? `（${tag}）` : ''}${call ? `：叫「${call}」` : ''}`
+      })
+      const rows = edges.slice(0, 30).map((e) => ({
+        from: nameOf(e.from), to: nameOf(e.to),
+        kind: e.kind || '', closeness: e.closeness || '', callName: e.callName || '',
+      }))
+      const scopeWord = includeWeak ? '' : '核心'
+      let text = [`角色关系网（${scopeWord}关系共 ${edges.length} 条${weakHidden ? `；另有 ${weakHidden} 条「一般/疏远」弱关系默认收起，需要时传 includeWeak:true` : ''}；箭头 A → B 表示 A 对 B 的称呼与态度）：`, ...lines].join('\n')
+      if (text.length > 9000) text = `${text.slice(0, 9000)}…（还有更多已截断）`
+      text += '\n（这里只是速查表：要看某人「面对对方的习惯 / 渊源 / 信息差 / 雷区」等完整字段，传 character:"角色名" 只查他一人。）'
+      return ok(`关系网共 ${edges.length} 条${scopeWord}关系${weakHidden ? `（另有 ${weakHidden} 条弱关系默认收起）` : ''}（速查表；单人完整字段用 character 参数查）`, {
+        count: edges.length,
+        weakHidden,
+        totalCount: allEdges.length,
+        relations: rows,
+        relationsOmitted: Math.max(0, edges.length - rows.length),
+        network: text,
+      })
+    },
+  },
+  {
+    name: 'save_relation',
+    kind: 'text',
+    label: '改角色关系网',
+    desc:
+      '在角色关系网里建立 / 修改 / 删除「A → B」的关系（**方向有意义**：称呼、面对对方时的习惯、信息差都是起点 A 对终点 B 的，不是 B 的）。' +
+      '同一对 (A→B) 已存在就合并：只覆盖你这次给了的字段，没给的保持原样。' +
+      '字段：kind 关系类型（恋人/亲友/师徒/主仆/盟友/对手/仇敌/同门/上下级/利益交换/暧昧/单恋…）、closeness 亲疏远近、' +
+      'callName 称呼（A 怎么叫 B）、habit 面对 B 时的习惯、intimacy 亲密与信任、dynamic 相处与主导、history 渊源与共同经历、' +
+      'secret 信息差与隐瞒（A 知道 B 什么秘密 / 瞒着 B 什么）、tension 雷区与潜在矛盾、chapter 关系定格章节。' +
+      '可一次传 relations 数组批量建（把主要人物之间的关系一次补齐）；要建双向就传 bidirectional:true 和 reverseCallName（B 怎么叫 A），' +
+      '或用 reverse 对象给反向单独写字段；删关系传 from + to + remove:true。改完 read_character / chapter_brief 会自动带上最新关系网。',
+    params: {
+      from: '起点角色（角色名 / id / 别名）：称呼、习惯、信息差属于这一方',
+      to: '终点角色（角色名 / id / 别名）',
+      kind: '关系类型：恋人 / 亲友 / 师徒 / 主仆 / 盟友 / 对手 / 仇敌 / 同门 / 上下级 / 利益交换 / 暧昧 / 单恋 / 陌生…（可自定）',
+      closeness: '亲疏远近：疏远 / 一般 / 熟悉 / 亲近 / 亲密 / 生死之交',
+      callName: '称呼：A 平时怎么称呼 B（当面、背地都行）',
+      habit: 'A 面对 B 时的习惯：语气、小动作、下意识反应',
+      intimacy: '亲密与信任：两人之间的亲密关系程度、信任底线、能不能托付秘密',
+      dynamic: '相处与主导：谁主导谁迁就、地位差、吵架谁先低头',
+      history: '渊源与共同经历：怎么认识的、一起扛过什么事、关键旧账',
+      secret: '信息差与隐瞒：A 知道 B 什么秘密、或瞒着 B 什么',
+      tension: '雷区与潜在矛盾：什么话题不能碰、什么情况下会翻脸',
+      chapter: '关系定格章节：如 C115（标明这份关系状态定格在哪一章）',
+      bidirectional: 'true = 同时建反向关系 B→A（kind 共用，反向称呼用 reverseCallName）',
+      reverseCallName: '反向称呼：B 怎么叫 A（给了它就会同时建反向关系）',
+      reverse: '反向单独给字段的对象，如 {"callName":"师父","habit":"…"}',
+      remove: 'true = 删除 from→to 这条关系',
+      relations: '批量：[{from,to,kind,callName,…}]，一次建多条',
+    },
+    run: async (ctx, a) => {
+      if (!a || typeof a !== 'object') return bad('要给 from / to（或 relations 数组）')
+      const batch = Array.isArray(a.relations) && a.relations.length ? a.relations : null
+      const hasFrom = String(a.from ?? a.source ?? a.src ?? a.a ?? a.fromName ?? a['起点'] ?? a['起点角色'] ?? '').trim()
+      if (!batch && !hasFrom) {
+        return bad('要建关系至少给 from（起点角色）和 to（终点角色）；批量用 relations 数组。示例：{"from":"李星辞","to":"苏晚","kind":"恋人","callName":"晚晚"}')
+      }
+      let r
+      try {
+        r = relationGraph.upsertRelations(ctx.projectId, a)
+      } catch (e) {
+        return bad(`关系网没保存成：${e?.message || e}`)
+      }
+      const parts = []
+      if (r.created) parts.push(`新建 ${r.created} 条`)
+      if (r.updated) parts.push(`更新 ${r.updated} 条`)
+      if (r.removed) parts.push(`删除 ${r.removed} 条`)
+      const done = parts.length ? parts.join('、') : '没有变化'
+      const total = relationGraph.readRelationGraph(ctx.projectId).edges.length
+      if (r.errors.length) {
+        const errText = r.errors.map((x) => `${x.from || '?'}→${x.to || '?'}：${x.message}`).join('；')
+        if (!r.created && !r.updated && !r.removed) {
+          return bad(`关系网没改成：${errText}`, { errors: r.errors, created: 0, updated: 0, removed: 0, total })
+        }
+        return ok(`关系网已更新（${done}；现有共 ${total} 条）；这几条没成：${errText}`, {
+          errors: r.errors, created: r.created, updated: r.updated, removed: r.removed, total,
+        })
+      }
+      return ok(`关系网已更新：${done}（现有共 ${total} 条关系）`, {
+        created: r.created, updated: r.updated, removed: r.removed, total,
+      })
     },
   },
 ]
@@ -2270,19 +2587,26 @@ const CONTEXT_TOOLS = [
     name: 'context_status',
     kind: 'read',
     label: '看上下文压过几次',
-    desc: '报当前项目压过几次、省了多少字、最近一次压了哪些。人问「你还记得前面吗」时先看这个。',
-    params: {},
-    run: async (ctx) => {
+    desc: '报当前项目压过几次、省了多少字、最近的压缩块有哪些。人问「你还记得前面吗」时先看这个。只列最近几块；更早的块用 context_search 找、context_expand 取。',
+    params: { limit: '列最近多少块，默认 8，最多 30' },
+    run: async (ctx, a) => {
       const st = compact.status(ctx.projectId)
       if (!st.count) return ok('还没压过（历史还在预算内）', { count: 0 })
+      // 2026-12-26 实测：360 块的项目整包吐回 89,101 字，单条工具结果就直接超预算 → 下一轮立刻压缩。
+      // 这里只给摘要级信息：总数 + 最近 limit 块；要更早的块用 context_search / context_expand。
+      const limit = Math.min(30, Math.max(1, Number(a?.limit) || 8))
+      const recent = st.items.slice(-limit)
       const dropped = st.droppedOriginals ? `，其中 ${st.droppedOriginals} 块原文已超出保留上限（只剩摘要）` : ''
-      return ok(`压过 ${st.count} 次，省了 ${st.savedChars} 字${dropped}`, {
-        count: st.count,
-        savedChars: st.savedChars,
-        lastAt: st.lastAt,
-        droppedOriginals: st.droppedOriginals,
-        blocks: st.items,
-      })
+      return ok(
+        `压过 ${st.count} 次，省了 ${st.savedChars} 字${dropped}。下面只列最近 ${recent.length} 块；更早的块用 context_search 按词搜，或 context_expand({id:"..."}) 取。`,
+        {
+          count: st.count,
+          savedChars: st.savedChars,
+          lastAt: st.lastAt,
+          droppedOriginals: st.droppedOriginals,
+          blocks: recent,
+        },
+      )
     },
   },
   {
@@ -2301,8 +2625,8 @@ const CONTEXT_TOOLS = [
     name: 'context_expand',
     kind: 'read',
     label: '把压掉的原文调回来',
-    desc: '给压缩块 id（前缀也行），返回被压掉的那几条原文。摘要里提到的事想核实细节时用它。',
-    params: { id: '压缩块 id，context_status 里能看到；写前几位也行' },
+    desc: '给压缩块 id（前缀也行），先返回这块的摘要 + 被压掉的条目清单（每条一行预览，不含全文）。要哪一条的原文再带 index 取（一次一条，单条最多 2 万字）。一次只取你要的那条，别把整块原文都塞回来。',
+    params: { id: '压缩块 id，context_status 里能看到；写前几位也行', index: '可选：要取第几条原文（从 0 开始，见清单里的 i）。不填只回清单' },
     run: async (ctx, a) => {
       const b = compact.expand(ctx.projectId, a?.id)
       if (!b) return bad(`没有这个压缩块：${a?.id ?? '(空)'}。先 context_status 看有哪些。`)
@@ -2310,15 +2634,47 @@ const CONTEXT_TOOLS = [
         return ok(
           `压缩块 ${b.id}：原文已超出保留上限，只剩摘要（${b.items} 条当时的内容）。` +
           '这段摘要你看不到逐字原文了 —— 想知道当时具体做了什么，就问导演，或者查更近的压缩块。',
-          { id: b.id, at: b.at, summary: b.summary, original: [], originalDropped: true },
+          { id: b.id, at: b.at, digest: b.summary, original: [], originalDropped: true },
         )
       }
-      return ok(`压缩块 ${b.id}：${b.items} 条原文`, {
-        id: b.id,
-        at: b.at,
-        summary: b.summary,
-        original: b.original,
+      // 2026-12-26 18:42–18:50 实测（车道 qvf8ji）：整块 summary+original 一次吐回 81,423 字，
+      // 单条工具结果就吃掉 12 万预算的 2/3 → 下一轮立刻被压缩 → 摘要又说「原文可用 context_expand 调回」
+      // → 模型再展开同一块 → 10 分钟压 8 次、原地打转。改成两步：先清单（每条一行预览），带 index 才取单条原文。
+      const orig = Array.isArray(b.original) ? b.original : []
+      const textOf = (m) => String(m?.feed || m?.text || '')
+      const rawIdx = a?.index
+      if (rawIdx !== undefined && rawIdx !== null && rawIdx !== '') {
+        const i = Number(rawIdx)
+        if (!Number.isInteger(i) || i < 0 || i >= orig.length) {
+          return bad(`index 越界：这块共 ${orig.length} 条原文（0~${Math.max(0, orig.length - 1)}）。不带 index 先看清单。`)
+        }
+        const m = orig[i]
+        const full = textOf(m)
+        const MAX = 20000
+        const text = full.length > MAX ? `${full.slice(0, MAX)}…（共 ${full.length} 字，已截到 ${MAX} 字）` : full
+        return ok(`压缩块 ${b.id} 第 ${i} 条（${m?.tool || m?.role || '消息'}，${full.length} 字）`, {
+          id: b.id,
+          index: i,
+          role: m?.role || '',
+          tool: m?.tool || '',
+          chars: full.length,
+          truncated: full.length > MAX,
+          text,
+        })
+      }
+      const oneLine = (s) => {
+        const t = String(s || '').replace(/\s+/g, ' ').trim()
+        return t.length > 90 ? `${t.slice(0, 90)}…` : t
+      }
+      const items = orig.map((m, i) => {
+        const s = textOf(m)
+        return { i, role: m?.role || '', tool: m?.tool || '', chars: s.length, preview: oneLine(s) }
       })
+      const total = items.reduce((n, it) => n + it.chars, 0)
+      return ok(
+        `压缩块 ${b.id}：${orig.length} 条原文（共 ${total} 字）。这里只给清单；要哪条原文再带 index 取：context_expand({id:"${b.id}", index:i})`,
+        { id: b.id, at: b.at, digest: b.summary, chars: total, items },
+      )
     },
   },
   {
@@ -2447,6 +2803,89 @@ const AUDIO_TOOLS = [
       return ok(`${r.items.length} 个音频`, {
         dir: r.dir,
         items: r.items.map((x) => ({ name: x.name, kb: Math.round((x.bytes || 0) / 1024) })),
+      })
+    },
+  },
+  // ---------------------------------------------------------------- 音乐通道（三家本机模型）
+  {
+    name: 'music_models',
+    kind: 'read',
+    label: '看本机音乐模型',
+    desc: '列出本机三个音乐模型通道（ACE-Step 1.5 XL / YuE2-3B / MusicGen Large）：哪个在跑、有哪些模型、能不能唱人声、最长多少秒。出歌前先看这里。',
+    params: {},
+    run: async () => {
+      const list = await music.listProviders()
+      return ok(`${list.filter((x) => x.online).length}/${list.length} 个音乐服务在线`, {
+        providers: list.map((x) => ({
+          id: x.id, label: x.label, online: x.online, model: x.model, models: x.models.slice(0, 12),
+          vocals: x.supportsVocals, maxDuration: x.maxDuration, detail: x.detail,
+        })),
+        hint: '没在跑的服务不用手动开：music_generate 会自动拉起当前选中的通道（一次只能起一个）。',
+      })
+    },
+  },
+  {
+    name: 'music_generate',
+    kind: 'gen',
+    label: '生成一首音乐',
+    desc: '用本机音乐模型生成一首歌/一段配乐，存进项目的 music/（左栏「音乐」页能直接播放、看歌词与乐谱）。ACE-Step 与 YuE2 能唱人声（给 lyrics，或留空让模型写）；MusicGen 只出纯器乐（最长 30 秒）。慢、占显存，跑之前会停下来问人。',
+    params: {
+      prompt: '音乐描述：风格 / 情绪 / 乐器 / 场景，例如「雨夜古风，琵琶与箫，忧伤舒缓，女声吟唱」',
+      style: '可选，曲风标签（英文更稳）：Chinese indie pop, soft female vocal, 96 BPM, piano',
+      lyrics: '可选，歌词（[Verse]/[Chorus] 分段）；留空让模型自己写；纯器乐勾 instrumental 或不传',
+      duration: '时长（秒）；ACE/YuE 10–600，MusicGen 最长 30，默认 30',
+      provider: '可选：ace-step / yue2 / musicgen；不传用设置里选中的通道',
+      model: '可选：权重名；不传用通道当前模型',
+      instrumental: 'true = 纯器乐不要人声（MusicGen 自动如此）',
+      name: '可选，给这首歌起个名字（也用作文件名）',
+      seed: '可选，固定随机种子（同 seed + 同描述可复现）',
+    },
+    run: async (ctx, a) => {
+      const cfg = loadConfig()
+      const providerId = String(a.provider || cfg?.music?.active || 'ace-step')
+      const prompt = String(a.prompt || a.style || '').trim()
+      if (!prompt) return bad('没给 prompt：至少写一句音乐描述')
+      const r = await music.generate({
+        projectId: ctx.projectId,
+        providerId,
+        prompt,
+        style: a.style || '',
+        lyrics: a.lyrics || '',
+        duration: Number.isFinite(Number(a.duration)) ? Number(a.duration) : Number(cfg?.music?.duration) || 30,
+        model: a.model || '',
+        seed: Number.isFinite(Number(a.seed)) ? Number(a.seed) : -1,
+        instrumental: Boolean(a.instrumental),
+        name: a.name || '',
+        onProgress: (e) => { try { ctx?.onProgress?.(e) } catch { /* 界面不在也别炸 */ } },
+      })
+      return ok(`音乐好了：${r.title}（${r.providerId} · ${r.duration} 秒）`, {
+        id: r.id,
+        file: r.file,
+        title: r.title,
+        providerId: r.providerId,
+        model: r.model,
+        duration: r.duration,
+        ext: r.ext,
+        bytes: r.bytes,
+        hint: '去左栏「音乐」页能直接播放；下载/删除也在那里。',
+      })
+    },
+  },
+  {
+    name: 'music_list',
+    kind: 'read',
+    label: '看项目里已有的音乐',
+    desc: '列出项目 music/ 下已经生成好的音乐（标题、通道、模型、时长、时间）。要配乐前先看这个，别重复出同一首。',
+    params: {},
+    run: async (ctx) => {
+      const items = music.listMusic(ctx.projectId)
+      if (!items.length) return ok('项目里还没有音乐（music/ 是空的）', { items: [] })
+      return ok(`${items.length} 首音乐`, {
+        items: items.map((x) => ({
+          id: x.id, title: x.title, providerId: x.providerId, model: x.model,
+          duration: x.duration, ext: x.ext, kb: Math.round((x.bytes || 0) / 1024),
+          createdAt: x.createdAt,
+        })),
       })
     },
   },
@@ -3010,7 +3449,7 @@ const runCommandTool = FS_TOOLS.find((t) => t.name === 'run_command')
 const listDirTool = FS_TOOLS.find((t) => t.name === 'list_dir')
 const ALIAS_TOOLS = [
   readFileTool && { ...readFileTool, name: 'read', label: '读文件', desc: '和 read_file 同一个工具：读一个文本文件，参数是 path / offset / limit。' },
-  runCommandTool && { ...runCommandTool, name: 'shell', label: '执行命令', desc: '和 run_command 同一个工具：在指定目录跑命令，参数是 command / cwd / timeoutMs。' },
+  runCommandTool && { ...runCommandTool, name: 'shell', label: '执行命令', desc: '在指定目录跑一条 shell 命令，把 stdout / stderr 收回来（各留最后 6000 字）。参数是 command / cwd / timeoutMs。' },
   // 2026-12-09：报错文案里让它「用 list_dir」，可 list_dir 是维护者专用 —— 它照着做又撞一次墙。
   // 干脆给个别名，三个模式都能列目录。
   listDirTool && { ...listDirTool, name: 'ls', label: '列目录', desc: '和 list_dir 同一个工具：列一个目录下有什么，参数是 path / depth。' },
@@ -3234,6 +3673,8 @@ const EXPERT_TEAM_ONLY = new Set(EXPERT_TOOLS.map((t) => t.name))
 const TEAM_LEAD_ALLOWED_DOING = new Set([
   'expert_team_dispatch', 'export_manuscript', 'flow_stage', 'set_progress', 'remember',
   'dsh_goal_create', 'dsh_goal_update', 'dsh_todo_write', 'dsh_review_tool',
+  // 2026-12-25：主理人可以自己维护角色关系网（建/改关系不是「动手写正文」，是整理设定）
+  'save_relation',
 ])
 function leadBlockedTool(t) {
   if (!t || t.name === 'expert_team_dispatch') return false
@@ -3409,6 +3850,8 @@ export function suggestTools(name, mode = 'drama', limit = 3, flavor = '') {
   const want = expandWords(parts)
   const scored = []
   for (const t of toolsForMode(mode, flavor)) {
+    // 不把「删除/销毁类」工具推荐给没打算删除的调用（例如模型找 render_film 时不许推 delete_film）
+    if (t.name.startsWith('delete_') && !raw.startsWith('delete')) continue
     const nm = t.name.toLowerCase()
     if (nm === raw) continue
     const have = nm.split('_')

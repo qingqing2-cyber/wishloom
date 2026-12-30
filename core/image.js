@@ -25,7 +25,7 @@ import { qwenImage } from './qwen-image.js'
 import { keysOf, withKeyRotation } from './multi-key.js'
 import { archOfFile, archDef, archCapabilities } from './image-arch.js'
 import { refCapOf } from './model-refcap.js'
-import { buildImageGraph, buildPreprocessorGraph, buildEnhanceGraph } from './image-graph.js'
+import { buildImageGraph, buildPreprocessorGraph, buildEnhanceGraph, checkpointTuning, postSupport } from './image-graph.js'
 import { compileLayout } from './moss-layout.js'
 import { listEcosystems, applyPromptPresets, FUN_CN_FILE } from './image-ecosystem.js'
 import { cloudEndpoint, cloudProbeCached } from './cloudt4.js'
@@ -83,6 +83,25 @@ function resolve(providerId) {
  *   denoise    降噪强度 0-1。0.3 几乎不动，0.5 保结构改细节，0.75 基本重画。
  *   controlnet {type, image, file, strength}  SDXL 的 ControlNet Union。
  */
+/**
+ * 这个通道/模型是否开了「纯文字模式」（强制忽略参考图）。
+ *
+ * image.providers.<id>.ignoreRefs：
+ *   true                               整个通道都忽略
+ *   { 'moss_image_sft_bf16.safetensors': true }  仅指定模型
+ *   { moss: true, qwenEdit: true }     仅指定架构
+ *   false / 空                         正常吃参考图
+ */
+export function ignoreRefsActive(provider, modelFile = provider?.model) {
+  const v = provider?.ignoreRefs
+  if (v === true) return true
+  if (!v || typeof v !== 'object') return false
+  const name = String(modelFile || provider?.model || '').split(/[\\/]/).pop()
+  if (v[name] === true) return true
+  const arch = archOfFile(name)
+  return Boolean(arch && v[arch] === true)
+}
+
 export async function generateImage({
   providerId,
   prompt,
@@ -104,8 +123,20 @@ export async function generateImage({
   // 勾选的生态（2026-11-11 新增）。不显式传时，自动从配置里按当前模型读，
   // 这样所有已有的 generateImage 调用点都不用改也能吃到生态开关。
   ecosystem,
+  // 出图增强链（2026-12-23）：{ face, hand, upscale, upscaleBy, upscaleModel, usdu, usduDenoise, ipAdapter, ipAdapterWeight }
+  // 不传时用通道配置里的 image.providers.comfyui.post。
+  post,
 }) {
   const p = resolve(providerId)
+  // 纯文字模式（2026-12-23）：分镜/角色卡等流程会自动往 generateImage 塞角色参考图，
+  // 编辑类模型（MOSS / Qwen-Edit / FLUX.2 / Kontext…）一吃图就切到改图分支。
+  // 打开这个开关后，无论哪个流程传来的参考图和底图都在入口清掉，并给用户一条明确提示。
+  let ignoreNote = ''
+  if (ignoreRefsActive(p, p.model) && (refImages.length || initImage)) {
+    ignoreNote = `纯文字模式：已忽略 ${refImages.length} 张参考图${initImage ? '和底图' : ''}（设置 → 生图通道）`
+    refImages = []
+    initImage = null
+  }
   const ecoIds = Array.isArray(ecosystem)
     ? ecosystem
     : (loadConfig().image?.ecosystem?.[p.model] || [])
@@ -117,6 +148,7 @@ export async function generateImage({
     keys.length > 1
       ? withKeyRotation(keys, (k) => fn({ ...p, apiKey: k }), { providerId: p.id || p.label })
       : keys.length === 1 ? fn({ ...p, apiKey: keys[0] }) : fn(p)
+  const run = async () => {
   switch (p.kind) {
     case 'openai-images':
       return tryKeys((pp) => openaiImages(pp, { prompt, negative, width, height, seed, signal, refImages, initImage, onProgress }))
@@ -141,7 +173,7 @@ export async function generateImage({
       // ComyFlash 引擎（常驻进程，t21 = MOSS-Image）
       return comyflashImage(p, { prompt, negative, width, height, seed, signal, onProgress })
     case 'comfyui':
-      return comfyui(p, { prompt, negative, width, height, seed, signal, refImages, onProgress, initImage, denoise, controlnet, layout, identityPrompt, ecosystem: ecoActive })
+      return comfyui(p, { prompt, negative, width, height, seed, signal, refImages, onProgress, initImage, denoise, controlnet, layout, identityPrompt, ecosystem: ecoActive, post })
     case 'comfyui-cloud': {
       // 云端 T4：graph 构建 / 上传 / 轮询 / 取回与本地 comfyui 完全同一套（纯 HTTP），
       // 只有 baseUrl 是动态的（trycloudflare 地址每次重启都变，从 tunnels 文件解析；
@@ -150,7 +182,7 @@ export async function generateImage({
       if (!base) {
         throw new Error('云端 T4 不在线（自动拉起失败）。Kaggle 每周 GPU 配额 30 小时，用完要等下一周刷新，或手动跑 _cloud/kaggle-ensure.ps1 看报错。')
       }
-      return comfyui({ ...p, baseUrl: base }, { prompt, negative, width, height, seed, signal, refImages, onProgress, initImage, denoise, controlnet, layout, identityPrompt, ecosystem: ecoActive })
+      return comfyui({ ...p, baseUrl: base }, { prompt, negative, width, height, seed, signal, refImages, onProgress, initImage, denoise, controlnet, layout, identityPrompt, ecosystem: ecoActive, post })
     }
     case 'doubao-desktop-image':
       // 桌面自动化通道，拿不到图；给了参考图要说明白，别静默丢掉
@@ -250,6 +282,12 @@ export async function generateImage({
     default:
       throw new Error(`未知的生图 kind：${p.kind}`)
   }
+  }
+  const r = await run()
+  if (ignoreNote && r && typeof r === 'object') {
+    r.meta = { ...(r.meta || {}), warnings: [...(r.meta?.warnings || []), ignoreNote] }
+  }
+  return r
 }
 
 /**
@@ -990,7 +1028,7 @@ async function dashscopeImageEdit(p, { prompt, negative, width, height, signal, 
 
 async function comfyui(
   p,
-  { prompt, negative, width, height, seed, signal, refImages = [], onProgress, initImage, denoise, controlnet, layout, identityPrompt = '', ecosystem = [] },
+  { prompt, negative, width, height, seed, signal, refImages = [], onProgress, initImage, denoise, controlnet, layout, identityPrompt = '', ecosystem = [], post },
 ) {
   const base = p.baseUrl.replace(/\/+$/, '')
   const warnings = []
@@ -1060,8 +1098,19 @@ async function comfyui(
   // 用户以为「参考了 6 张」，实际只吃到 3 张，脸当然对不上。
   const refCap = Math.max(0, Number(def.maxRefs ?? 3))
   let refImageNames = []
+  // 增强链配置（2026-12-23）：调用方显式传的 post 优先，否则读通道配置 p.post
+  const postOpt = { ...(p.post && typeof p.post === 'object' ? p.post : {}), ...(post && typeof post === 'object' ? post : {}) }
+  let ipSpec = null
   if (refImages.length) {
-    if (canSee && refCap > 0) {
+    if (arch === 'sdxl' && postOpt.ipAdapter !== false) {
+      // SDXL 不吃「参考编辑」，但可以用 IPAdapter 把参考图当身份锚挂到模型上
+      const n = await uploadImageToComfy(base, refImages[0], signal)
+      if (n) {
+        ipSpec = { imageName: n, weight: Number(postOpt.ipAdapterWeight ?? 0.75) }
+        warnings.push(`参考图走 IPAdapter 身份锚（权重 ${ipSpec.weight}）`)
+      }
+      if (refImages.length > 1) warnings.push('IPAdapter 只用第一张参考图（其余忽略）')
+    } else if (canSee && refCap > 0) {
       for (const f of refImages.slice(0, refCap)) {
         const n = await uploadImageToComfy(base, f, signal)
         if (n) refImageNames.push(n)
@@ -1142,11 +1191,28 @@ async function comfyui(
   // 所以只有当用户在配置里**为该架构单独写过**时才采用，否则用架构默认值。
   // 配置项形如 provider.archParams = { zimage:{steps:10}, flux2:{cfg:1.2} }。
   const tuned = p.archParams?.[arch] || {}
-  const useCfg = tuned.cfg ?? p.cfg
-  const useSteps = tuned.steps ?? p.steps
-  const useSampler = tuned.sampler ?? p.sampler
+  // 单文件 checkpoint 的参数模板（Juggernaut / NoobAI / Pony …）优先于通道通用配置
+  // （通道里那套 28 步 / CFG 5 是给 SDXL 的通用值，不如各家自己的起点合适）；
+  // archParams[arch] 显式写过的仍然最优先。
+  const ckTune = arch === 'sdxl' ? checkpointTuning(p.model) : null
   // 只有 SDXL 家族沿用老配置，其它架构一律用架构默认（免得 SDXL 参数串味）
   const legacyOk = arch === 'sdxl' || arch === 'sd35'
+  // ---- 增强链（2026-12-23）：按架构能力过滤掉不适用的项，并如实告警
+  const sup = postSupport(arch)
+  const effPost = { ...postOpt }
+  if (!sup.face) { if (effPost.face) warnings.push(`${def.label} 走的是自定义采样器，修脸不适用（已跳过）`); delete effPost.face }
+  if (!sup.hand) { if (effPost.hand) warnings.push(`${def.label} 走的是自定义采样器，修手不适用（已跳过）`); delete effPost.hand }
+  if (!sup.usdu) { if (effPost.usdu) warnings.push(`${def.label} 不支持 USDU 重绘放大（已跳过）`); delete effPost.usdu }
+  const wantPost = ['upscale', 'face', 'hand', 'usdu'].some((k) => Boolean(effPost[k]))
+  const enhanceOpt = wantPost ? effPost : false
+  if (wantPost) {
+    const parts = []
+    if (effPost.usdu) parts.push(`USDU ${Number(effPost.upscaleBy) > 0 ? Number(effPost.upscaleBy) : 2}x`)
+    else if (effPost.upscale) parts.push(`高清放大 ${Number(effPost.upscaleBy) > 0 ? Number(effPost.upscaleBy) : 2}x`)
+    if (effPost.face) parts.push('修脸')
+    if (effPost.hand) parts.push('修手')
+    warnings.push(`增强链：${parts.join(' → ')}`)
+  }
 
   const graph = buildImageGraph({
     arch,
@@ -1157,15 +1223,18 @@ async function comfyui(
     width,
     height,
     seed: seed ?? Math.floor(Math.random() * 1e9),
-    steps: tuned.steps ?? (legacyOk ? useSteps : undefined),
-    cfg: tuned.cfg ?? (legacyOk ? useCfg : undefined),
-    sampler: tuned.sampler ?? (legacyOk ? useSampler : undefined),
-    scheduler: tuned.scheduler ?? (legacyOk ? p.scheduler : undefined),
+    steps: tuned.steps ?? ckTune?.steps ?? (legacyOk ? p.steps : undefined),
+    cfg: tuned.cfg ?? ckTune?.cfg ?? (legacyOk ? p.cfg : undefined),
+    sampler: tuned.sampler ?? ckTune?.sampler ?? (legacyOk ? p.sampler : undefined),
+    scheduler: tuned.scheduler ?? ckTune?.scheduler ?? (legacyOk ? p.scheduler : undefined),
+    clipSkip: tuned.clipSkip ?? ckTune?.clipSkip,
     initImageName,
     // 角色卡参考图（0-3 张）。Qwen-Edit 依次接 image1/2/3，FLUX.2 拼成 ReferenceLatent 链。
     refImages: refImageNames,
     denoise,
     controlnet: cnSpec,
+    ipAdapter: ipSpec,
+    enhance: enhanceOpt,
     ecosystem: ecoIds,
   })
   if (initImageName) warnings.push(`图生图模式，降噪 ${denoise ?? 0.5}（越低越接近原图）`)
@@ -1205,7 +1274,9 @@ async function comfyui(
     // MOSS：50 步 + 9B 文本编码器，8G 卡要搬权重，比 Qwen 还慢一点
     moss: 30,
   }
-  const budgetMin = BUDGET_MIN[arch] ?? 10
+  // 增强链（放大 + 修脸 + 修手）在 8G 卡上是「模型卸载 → 重载 → 再采样」，
+  // 实测 10 步 + 放大 + 修脸 + 修手就要 5 分钟以上，预算得跟着加，不然会被自己的超时掐掉
+  const budgetMin = (BUDGET_MIN[arch] ?? 10) + (wantPost ? 12 : 0)
   const expectMs = { sdxl: 30000, sd35: 40000, zimage: 45000, zimageGguf: 180000, anima: 50000, newbie: 70000, flux2: 150000, flux1kontext: 300000, qwen: 300000, qwenEdit: 300000, moss: 420000 }[arch] ?? 60000
   const t0 = Date.now()
   const deadline = t0 + budgetMin * 60 * 1000

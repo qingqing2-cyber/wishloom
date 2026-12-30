@@ -24,6 +24,7 @@ import * as comfy from './comfyui.js'
 import * as framepack from './framepack.js'
 import * as gsv from './gpt-sovits.js'
 import * as localTts from './local-tts.js'
+import * as musicLocal from './music-local.js'
 import { localServiceAuto, planLocalService } from './local-service-plan.js'
 
 export const LOCAL_SERVICE_CHANNELS = {
@@ -35,6 +36,7 @@ export const LOCAL_SERVICE_CHANNELS = {
   'flow:shotImage': 'image',
   'flow:shotVideo': 'video',
   'flow:shotAudio': 'audio',
+  'music:generate': 'music',
   'flow:optimizeOne': 'image',
 }
 
@@ -54,6 +56,17 @@ let svcStarting = null
 function localServiceOf(domain, cfg) {
   const plan = planLocalService(domain, cfg)
   if (!plan) return null
+
+  if (plan.kind === 'music') {
+    const pid = plan.providerId
+    return {
+      key: plan.key,
+      label: plan.label,
+      start: () => musicLocal.start(pid),
+      wait: () => musicLocal.wait(pid, plan.waitMs),
+      stop: () => musicLocal.stop(pid),
+    }
+  }
 
   if (plan.kind === 'comfyui' || plan.kind === 'comfyui-video') {
     return {

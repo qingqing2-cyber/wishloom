@@ -15,14 +15,20 @@
  * 所以 plan 这一档也要停 —— 决定书错了，剪出来的片子就是错到底。
  */
 
-import { readProject, writeProject, loadConfig, resolveLlm, dataRoot } from '../store.js'
+import { readProject, writeProject, loadConfig, resolveLlm, dataRoot, projectPath } from '../store.js'
+import path from 'node:path'
+import { storeAgentImages } from '../agent-images.js'
 import { chat } from '../llm.js'
 import { overlay } from '../prompt-loader.js'
 import { promptFileForRunner } from '../agent-presets.js'
 import { extractJson } from '../prompt.js'
 import { editorTool, editorCatalog, editorToolList, EDITOR_TOOLS } from './tools.js'
+import { getSharedTimelineService } from '../timeline/service.js'
 import { protocolBlock, hasProtocol } from '../agent/protocol.js'
 import * as toolOutput from '../tool-output.js'
+import { editRouteOf } from '../edit-route.js'
+import { episodePaths } from '../hyperframes/paths.js'
+import fs from 'node:fs/promises'
 
 // 剪辑师也放开步数上限（用户 m16760「一起放开」）。
 // 默认不限；MANJU_EDITOR_MAX_STEPS 填正数才设上限，填 0 / 负数 / 不填都是不限。
@@ -56,6 +62,8 @@ async function saveEditorState(projectId, state) {
 /** 面板打开时读一次。 */
 export async function editorState(projectId) {
   const st = await readEditorState(projectId)
+  const p = await readProject(projectId)
+  const editRoute = editRouteOf(p, st.chapterId || p.chapters?.[0])
   return {
     mode: st.mode,
     providerId: st.providerId || '',
@@ -65,6 +73,7 @@ export async function editorState(projectId) {
     history: (st.history ?? []).map((m) => ({
       role: m.role,
       text: m.text ?? '',
+      images: Array.isArray(m.images) ? m.images.map((image) => ({ name: image.name, mimeType: image.mimeType, path: path.resolve(projectPath(projectId), image.path || ''), sizeBytes: image.sizeBytes })) : [],
       at: m.at,
       tool: m.tool ?? '',
       kind: m.kind ?? '',
@@ -74,7 +83,8 @@ export async function editorState(projectId) {
       args: m.args ?? null,
       key: m.key ?? '',
     })),
-    tools: editorToolList(),
+    editRoute,
+    tools: editorToolList(editRoute),
   }
 }
 
@@ -102,10 +112,11 @@ export async function editorSetChapter(projectId, chapterId) {
 
 // ------------------------------------------------------------------ 人说话
 
-export async function editorSend(projectId, userText, { providerId, onEvent, signal } = {}) {
+export async function editorSend(projectId, userText, { providerId, onEvent, signal, images = [] } = {}) {
   const st = await readEditorState(projectId)
   const text = String(userText ?? '').trim()
-  if (text) st.history.push({ role: 'user', text, at: Date.now() })
+  const attachments = await storeAgentImages(projectId, images, 'editor')
+  if (text || attachments.length) st.history.push({ role: 'user', text, images: attachments, at: Date.now() })
   if (providerId) st.providerId = providerId
   st.pending = null
   st.turns = (st.turns ?? 0) + 1
@@ -156,6 +167,17 @@ export async function editorSkip(projectId, { providerId, onEvent, signal, note 
   return runLoop(projectId, { providerId, onEvent, signal })
 }
 
+/** 这一步要不要停下来问用户（2026-12-25：抽成纯函数，单测直接盯它）。 */
+export function editorMustAsk(mode, tool) {
+  // full：全自动，什么都不问
+  if (mode === 'full') return false
+  // read 看一眼 / edit 可逆编辑（进撤销栈，界面能一键回退）：直接执行，不打断
+  if (tool?.kind === 'read' || tool?.kind === 'edit') return false
+  // auto / step：plan（决定书/铺轨）与 gen（真剪/导出）都要问
+  if (mode === 'auto') return tool?.kind === 'gen' || tool?.kind === 'plan'
+  return true
+}
+
 // ------------------------------------------------------------------ 循环
 
 async function runLoop(projectId, { providerId, onEvent, signal }) {
@@ -197,13 +219,15 @@ async function runLoop(projectId, { providerId, onEvent, signal }) {
       return { action: act.done ? 'done' : 'reply', text: act.reply || '' }
     }
 
-    const tool = editorTool(act.tool)
+    const routeProject = await readProject(projectId)
+    const editRoute = editRouteOf(routeProject, st.chapterId || routeProject.chapters?.[0])
+    const tool = editorTool(act.tool, editRoute)
     if (!tool) {
       const st2 = await readEditorState(projectId)
       st2.history.push({
         role: 'tool',
         tool: act.tool,
-        text: `（我没有这个工具：${act.tool}。我只会：${EDITOR_TOOLS.map((t) => t.name).join('、')}）`,
+        text: `（当前剪辑路线不能使用：${act.tool}。可用工具：${editorToolList(editRoute).map((t) => t.name).join('、')}）`,
         ok: false,
         at: Date.now(),
       })
@@ -242,18 +266,8 @@ async function runLoop(projectId, { providerId, onEvent, signal }) {
 
     onEvent?.({ type: 'tool-pick', tool: tool.name, label: tool.label, kind: tool.kind, args: act.args, thought: act.thought })
 
-    // 三档停法。剪辑师这里 plan 也要停（决定书是整条链的地基）。
-    //
-    // 2026-12-06 修：原来 auto 模式只对 gen 停，plan 类工具（write_edl、
-    // auto_trim_by_voice、adopt_plan）会直接跑 —— 它们改的是**决定书**，
-    // 也就是「成片怎么剪」，一声不吭就覆盖掉人手工调好的那份。
-    // 跟上面这句注释说的「plan 也要停」对不上，按注释改。
-    const mustAsk =
-      mode === 'full'
-        ? false
-        : mode === 'auto'
-          ? (tool.kind === 'gen' || tool.kind === 'plan')
-          : tool.kind !== 'read'
+    // 三档停法（2026-12-25 起抽成 editorMustAsk，新增可逆编辑档 kind='edit'：直接改、可撤销、不打断）。
+    const mustAsk = editorMustAsk(mode, tool)
 
     if (mustAsk) {
       const pending = {
@@ -341,7 +355,9 @@ function clipArgs(args) {
 }
 
 async function execTool(projectId, name, args, { providerId, onEvent, signal } = {}) {
-  const tool = editorTool(name)
+  const current = await readProject(projectId)
+  const state = await readEditorState(projectId)
+  const tool = editorTool(name, editRouteOf(current, state.chapterId || current.chapters?.[0]))
   if (!name) {
     return { ok: false, summary: '这一步没写工具名。要么填 tool，要么用 {"reply":"…"} 直接说话。' }
   }
@@ -355,7 +371,7 @@ async function execTool(projectId, name, args, { providerId, onEvent, signal } =
     onProgress: (e) => onEvent?.({ type: 'progress', tool: name, ...(e || {}) }),
   }
   try {
-    const r = await tool.run(ctx, args ?? {})
+    const r = await tool.run(ctx, { ...args, chapter: args?.chapter || state.chapterId || undefined })
     const detail =
       r && typeof r === 'object'
         ? Object.fromEntries(Object.entries(r).filter(([k]) => !['ok', 'summary', 'media'].includes(k)))
@@ -404,6 +420,8 @@ async function askModel(projectId, st, providerId, signal) {
 
   const chs = p.chapters ?? []
   const curCh = (chs.find((c) => c.id === st.chapterId) || chs[0]) ?? null
+  const editRoute = editRouteOf(p, curCh)
+  const routePaths = curCh ? episodePaths(projectPath(projectId), curCh) : null
   // 两条路分开数：p.films 是老成片（砍掉 ffmpeg 直出后不再有新记录），
   // p.jianyingDrafts 才是现在唯一在用的产出。别把草稿当「成片」报给 Agent，
   // 也别因为 p.films 空了就告诉它「这一章一条都没出过」——它会以为要重新出视频。
@@ -413,13 +431,30 @@ async function askModel(projectId, st, providerId, signal) {
   const lastDraft = drafts.at(-1) ?? null
   const lastRev = (p.reviews ?? []).filter((r) => r.chapterId === curCh?.id).at(-1) ?? null
 
+  // 剪辑工作台时间线的现状（2026-12-25）：让剪辑师知道用户有没有在「剪辑台」里铺过轨、现在多少片段。
+  let tlLine = '时间线（剪辑工作台）：还没铺轨（用户可在中栏「剪辑台」一键生成，或你调 timeline_seed 按分镜铺轨）'
+  try {
+    const tl = await getSharedTimelineService({ readProject: (id) => readProject(id), projectDir: (id) => projectPath(id) }).load(projectId, curCh?.id || '')
+    if (tl?.exists && tl.doc) {
+      let clipCount = 0
+      for (const t of tl.doc.tracks || []) clipCount += (t.clips || []).length
+      tlLine = `时间线（剪辑工作台）：已有 ${(tl.doc.tracks || []).length} 条轨、${clipCount} 个片段（版本 ${tl.revision}；要改它先 timeline_read 拿真实 clipId，再用 timeline_* 工具直接改）`
+    }
+  } catch { /* 读不到时间线不影响对话 */ }
+
   const projectCtx = [
+    '当前剪辑路线：' + (editRoute === 'hyperframes' ? 'HyperFrames' : editRoute === 'timeline' ? '内嵌剪辑台（TimelineDoc）' : '剪映草稿') + ' · 本章路线保存在项目文件中',
+    routePaths ? '剪辑单：' + routePaths.cutList + '\nHyperFrames 工程：' + routePaths.projectDir + '\nHyperFrames 渲染目录：' + routePaths.outputDir : '',
     `项目《${p.title}》｜画幅 ${p.aspectRatio}｜风格 ${p.style}`,
     curCh ? `正在剪：${curCh.id}「${curCh.name}」` : '（还没有章节）',
     `这一章出过 ${films.length} 条成片${lastFilm ? `，最近一条 ${lastFilm.file}（${Number(lastFilm.seconds || 0).toFixed(1)}s）` : ''}`,
-    `导出过 ${drafts.length} 份剪映草稿${lastDraft ? `，最近一份「${lastDraft.name || ''}」（${Number(lastDraft.seconds || 0).toFixed(1)}s，${Number(lastDraft.shots) || 0} 镜）` : ''}—— 现在只走这条路：导草稿 → 在剪映里改 → 在剪映里导出`,
+    `导出过 ${drafts.length} 份剪映草稿${lastDraft ? `，最近一份「${lastDraft.name || ''}」（${Number(lastDraft.seconds || 0).toFixed(1)}s，${Number(lastDraft.shots) || 0} 镜）` : ''}` +
+      (editRoute === 'timeline'
+        ? '（当前是内嵌剪辑台路线：要交剪映草稿用 timeline_export_draft，不要用 render_film/write_edl）'
+        : '—— 现在只走这条路：导草稿 → 在剪映里改 → 在剪映里导出'),
     lastRev ? `最近审片：${{ pass: '通过', fix: '要修', unknown: '没判成' }[lastRev.verdict] || lastRev.verdict}${lastRev.fixShots?.length ? `｜建议重出 ${lastRev.fixShots.join('、')}` : ''}` : '还没审过片',
     `决定书：${p.edl?.[curCh?.id] ? '已写过（可以改）' : '还没写（不写就是全留硬切）'}`,
+    tlLine,
   ].join('\n')
 
   // 历史压缩：最近 10 条给全文，更早的只留「谁、做了什么」
@@ -428,7 +463,7 @@ async function askModel(projectId, st, providerId, signal) {
   const historyText = hist
     .map((m, i) => {
       const near = i >= hist.length - RECENT
-      if (m.role === 'user') return `【人】${near ? m.text : clipText(m.text, 120)}`
+      if (m.role === 'user') return `【人】${near ? m.text : clipText(m.text, 120)}${m.images?.length ? `\n【附带图片 ${m.images.length} 张】` : ''}`
       if (m.role === 'assistant') {
         return m.tool
           ? `【你】${near ? m.text || '' : clipText(m.text, 120)}（接着要做：${m.tool}）`
@@ -438,6 +473,20 @@ async function askModel(projectId, st, providerId, signal) {
       return `【工具结果：${m.tool || '系统'}】${m.ok === false ? '❌ ' : ''}${near ? body : clipText(body, 140)}`
     })
     .join('\n')
+
+  // 把最近的用户附图随上下文一起交给剪辑师；总计最多 6 张 / 18 MB。
+  const requestImages = []
+  let imageBytes = 0
+  for (let i = hist.length - 1; i >= 0 && requestImages.length < 6; i -= 1) {
+    const message = hist[i]
+    if (message?.role !== 'user' || !Array.isArray(message.images)) continue
+    for (const image of message.images) {
+      const size = Math.max(0, Number(image?.sizeBytes) || 0)
+      if (!image?.path || !size || requestImages.length >= 6 || imageBytes + size > 18 * 1024 * 1024) continue
+      requestImages.push(image)
+      imageBytes += size
+    }
+  }
 
   // 人设文件同样跟着「当前选中的预设」走（预设的 runner=editor 才用它的那份）。
   let promptFile = 'editor-agent'
@@ -449,11 +498,11 @@ async function askModel(projectId, st, providerId, signal) {
   const spec = overlay(
     promptFile,
     {
-      system: `你是这一部漫剧的剪辑师。${SYSTEM_SHORT}\n\n【工具表】\n${editorCatalog()}`,
+      system: `你是这一部漫剧的剪辑师。${SYSTEM_SHORT}\n\n【工具表】\n${editorCatalog(editRoute)}`,
       user: `${projectCtx}\n\n【到目前为止】\n${historyText || '（刚开始）'}\n\n现在决定下一步。`,
     },
     {
-      toolCatalog: editorCatalog(),
+      toolCatalog: editorCatalog(editRoute),
       projectCtxText: projectCtx,
       historyText: historyText || '（刚开始）',
       systemShort: SYSTEM_SHORT,
@@ -467,14 +516,38 @@ async function askModel(projectId, st, providerId, signal) {
     spec.system = `${spec.system || ''}\n\n${protocolBlock('editor')}`
   }
 
+  const allEditorCatalog = editorCatalog()
+  if (editRoute === 'hyperframes' && !routePaths) throw new Error('请先选择要剪辑的章节')
+  const routeSystem = editRoute === 'hyperframes'
+    ? '\n\n【本轮强制剪辑路线：HyperFrames】\n本剧集使用 HyperFrames。只调用 generate_hyperframes / render_hyperframes 及共用 EDL、审片、项目读取工具；禁止调用剪映专用 render_film / preview_film / read_draft / relink_draft。工程目录：' + routePaths.projectDir + '；成片目录：' + routePaths.outputDir + '。这里直接渲染 MP4；不得创建、导出或要求打开剪映草稿。缺失素材、Chrome、npx 或 check 错误时，将第一条错误原样回报。\n\n【HyperFrames 技能】\n' + await fs.readFile(new URL('../../skills/hyperframes/SKILL.md', import.meta.url), 'utf8')
+    : editRoute === 'timeline'
+      ? '\n\n【本轮强制剪辑路线：内嵌剪辑台（TimelineDoc）】\n本剧集使用许愿台自带的剪辑工作台，不是剪映、不是 HyperFrames。唯一真相是项目里的 edit/<章节>.timeline.json；用户在「剪辑台」界面看到的就是这一份数据，你改的每一步都会出现在他的界面里、也进同一个撤销栈。只调用 timeline_read / timeline_seed / timeline_clip_* / timeline_subtitle_* / timeline_track_* / timeline_clip_style / timeline_transition / timeline_export_draft。禁止调用 render_film / preview_film / read_draft / relink_draft / list_drafts / delete_draft，也禁止 generate_hyperframes / render_hyperframes。改画面（缩放/位置/旋转/翻转/对齐/混合/蒙版/动效/滤镜/调色）用 timeline_clip_style；转场用 timeline_transition；字幕样式也用 timeline_clip_style 的 text* 参数；要交剪映草稿用 timeline_export_draft（gen 档，会请用户确认）。不要要求用户打开剪映或 HyperFrames，也不要在没读时间线前编 clipId。'
+      : '\n\n【本轮强制剪辑路线：jianying】\n剪映草稿仍走现有剪映草稿流程；只调用 render_film / preview_film / read_draft / relink_draft 等剪映工具，不调用 HyperFrames 工具，也不直接渲染 HyperFrames MP4。'
+  // 剪辑工作台 · 时间线工具规则（2026-12-25）：硬追加在 system 末尾 ——
+  // prompts/editor-agent.md 是整段覆盖的，只改 SYSTEM_SHORT 会被外置人设盖掉，追加段不会被盖。
+  const timelineRule = [
+    '',
+    '【剪辑工作台 · 时间线工具（一直可用）】',
+    '用户在看的中栏「剪辑台」里有一条多轨时间线（V1 主视频 / V2 叠加 / T1 字幕 / A1 配音 / A2 音乐，存在项目 edit/<章节>.timeline.json）。用户说「剪掉第 X 秒 / 把第 X 段压短 / 加一句字幕 / 挪一下 / 删掉这段 / 分一下 / 调倍速」这类具体剪辑动作时：',
+    '1) 先调 timeline_read 看当前时间线，拿真实的 clipId、起点、时长；不要凭空编 clipId。',
+    '2) 用 timeline_clip_trim / timeline_clip_split / timeline_clip_remove / timeline_clip_move / timeline_clip_add / timeline_subtitle_add / timeline_subtitle_set / timeline_clip_speed / timeline_clip_volume 等工具直接改（参数一律用**秒**）。这些是 edit 档可逆编辑：直接执行、会记进撤销栈、用户在剪辑台的日志里能一键回退，不需要停下来等确认。',
+    '3) 改完再调一次 timeline_read 核对结果，再回话。',
+    '4) 「从零按分镜剪一版 / 整章重来」才用 timeline_seed（会覆盖现有时间线，plan 档会停下来等用户点头）；' +
+      (editRoute === 'timeline'
+        ? '最终要交剪映草稿用 timeline_export_draft（gen 档，会确认）；本路线已禁用 render_film / write_edl，不要调用它们。'
+        : 'write_edl / render_film 那套导剪映草稿的流程仍然保留，用于最终交草稿。'),
+    '5) 不要改台词原文或重出素材——时间线上改字幕只改片段文字（timeline_subtitle_set），素材坏了在 reply 里点名让人决定。',
+  ].join('\n')
+  spec.system = String(spec.system || '').replace(allEditorCatalog, editorCatalog(editRoute)) + routeSystem + timelineRule
   const r = await chat({
     messages: [
       { role: 'system', content: spec.system },
-      { role: 'user', content: spec.user },
+      { role: 'user', content: spec.user, images: requestImages },
     ],
     llm,
     jsonMode: true,
     signal,
+    ctx: { projectId },
   })
   return r?.text ?? ''
 }

@@ -13,6 +13,8 @@
  * Agent 栏是两套 DOM，但这一块完全一样 —— 各写一份迟早走偏。
  */
 
+import { setIcon, setTip } from './icons.js'
+
 const el = (tag, cls, text) => {
   const n = document.createElement(tag)
   if (cls) n.className = cls
@@ -71,7 +73,12 @@ export function installSubagents({ aside, header, getProjectId, api = window.man
   const back = el('button', 'btn ghost mini sa-back', '← 返回对话')
   back.type = 'button'
   const title = el('span', 'sa-title', '子智能体')
-  head.append(back, title, el('span', 'sa-head-gap'), ...[])
+  // 清除已结束的子智能体（2026-12-24 用户要求）：纯图标、不写文字，放在「刷新」左边。
+  const clearBtn = el('button', 'btn ghost mini sa-clear')
+  clearBtn.type = 'button'
+  setIcon(clearBtn, 'trash', 14)
+  setTip(clearBtn, '清除已做完和被中断的子智能体（正在跑的不受影响）')
+  head.append(back, title, el('span', 'sa-head-gap'), clearBtn)
   const refresh = el('button', 'btn ghost mini', '刷新')
   refresh.type = 'button'
   head.appendChild(refresh)
@@ -104,6 +111,15 @@ export function installSubagents({ aside, header, getProjectId, api = window.man
     view = 'list'
     currentId = ''
     title.textContent = `子智能体（${rows.length}）`
+    // 清除键跟着可清除的条数走：一条都没有就置灰，悬停提示说明会清掉几条。
+    const clearable = rows.filter((t) => ['done', 'failed', 'cancelled', 'stale'].includes(t.state)).length
+    clearBtn.disabled = clearable === 0
+    setTip(
+      clearBtn,
+      clearable
+        ? `清除 ${clearable} 条已做完或已中断的子智能体（正在跑的不受影响）`
+        : '没有可清除的：只清已做完或已中断的',
+    )
     body.innerHTML = ''
     if (!rows.length) {
       const empty = el('div', 'sa-empty')
@@ -303,6 +319,20 @@ export function installSubagents({ aside, header, getProjectId, api = window.man
     else close()
   }
   refresh.onclick = () => (view === 'detail' && currentId ? openDetail(currentId) : showList())
+  // 点一下直接清：已做完 / 失败 / 已停止 / 已中断的记录文件删掉，在跑、排队、等你确认的不动。
+  clearBtn.onclick = async () => {
+    if (clearBtn.disabled || typeof api.subtaskClear !== 'function') return
+    clearBtn.disabled = true
+    try {
+      await api.subtaskClear(String(getProjectId?.() || ''))
+    } catch {
+      /* 清失败下次再来 */
+    }
+    view = 'list'
+    currentId = ''
+    await showList()
+    if (pane.hidden) refreshBadge()
+  }
 
   // 启动先数一次：有历史子任务就把按钮亮出来
   refreshBadge()

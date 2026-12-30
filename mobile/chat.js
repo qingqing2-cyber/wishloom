@@ -27,6 +27,7 @@ export function createChat(ctx) {
   const els = {}
   let loadedFor = ''
   let state = null // flow:agentState 的结果
+  let bgStatus = {} // 后台会话的实时状态：sessionId -> 'run' | 'wait'
   let todo = []
   let team = null
   let modelCatalog = null // remote:models 的结果：{ active, providers:[{id,label,model,models}] }
@@ -52,6 +53,26 @@ export function createChat(ctx) {
   let disposed = false
 
   const pid = () => String(S.projectId || '')
+
+  // ── 多会话（2026-12-21）：活动会话由电脑端 project.agent.activeSessionId 决定，手机跟着它走
+  const activeSid = () => String(state?.activeSessionId || state?.sessionId || '')
+  const sessionList = () => (Array.isArray(state?.sessions) ? state.sessions : [])
+  const sessionTitle = () => String(state?.sessionTitle || '新会话')
+  const runningSet = () => new Set([
+    ...(Array.isArray(state?.running) ? state.running.map(String) : []),
+    ...Object.keys(bgStatus).filter((k) => bgStatus[k] === 'run'),
+  ])
+  const sidState = (s) => {
+    const sid = String(s?.id || '')
+    if (s?.hasPending || bgStatus[sid] === 'wait') return 'wait'
+    if (runningSet().has(sid)) return 'run'
+    return ''
+  }
+  const activeDotState = () => {
+    if (state?.pending) return 'wait'
+    if (isBusy() || runningSet().has(activeSid())) return 'run'
+    return ''
+  }
 
   function isBusy() {
     return sending || live.status === 'thinking' || live.status === 'tool'
@@ -81,6 +102,7 @@ export function createChat(ctx) {
       if (seq !== loadSeq || disposed) return
       if (id !== pid()) return
       state = st
+      bgStatus = {}
       todo = Array.isArray(td) ? td : Array.isArray(td?.todo) ? td.todo : []
       team = tm && typeof tm === 'object' ? tm : null
       if (mc && mc.ok) {
@@ -91,8 +113,14 @@ export function createChat(ctx) {
         modelErr = mc?.e?.message || '读不到模型清单'
       }
       if (!isBusy()) {
-        live.status = state.pending ? 'wait' : 'idle'
-        if (!state.pending) live.text = ''
+        const runNow = Array.isArray(st.running) && st.running.map(String).includes(activeSid())
+        if (runNow && !state.pending) {
+          live.status = 'thinking'
+          live.text = '它正在干活（电脑上或别的设备发起的），过程会实时出现…'
+        } else {
+          live.status = state.pending ? 'wait' : 'idle'
+          if (!state.pending) live.text = ''
+        }
       }
     } catch (e) {
       if (seq !== loadSeq || disposed) return
@@ -120,6 +148,19 @@ export function createChat(ctx) {
     if (ev.projectId && pid() && String(ev.projectId) !== pid()) return
     if (!pid()) return
     const t = String(ev.type || '')
+    // 别的会话的事件：不画进当前对话，只更新会话条 / 列表上的状态点
+    const evSid = String(ev.sessionId || '')
+    const curSid = activeSid()
+    if (evSid && curSid && evSid !== curSid) {
+      if (t === 'thinking' || t === 'tool-pick' || t === 'progress') bgStatus[evSid] = 'run'
+      else if (t === 'need-confirm') bgStatus[evSid] = 'wait'
+      else if (t === 'idle' || t === 'reply' || t === 'error' || t === 'aborted') {
+        delete bgStatus[evSid]
+        softRefresh(200)
+      }
+      paintHeadLive()
+      return
+    }
     if (t === 'user-message') {
       // 别处（电脑 / 另一台手机）发的消息：刷一下历史把它画出来。
       // 自己发的那条已经在 doSend 里乐观画过，重画按 history 来，不会重复。
@@ -333,7 +374,7 @@ export function createChat(ctx) {
     paintFeed()
     scrollBottom()
     try {
-      await rpc('flow:agentSend', id, text, payloadImgs)
+      await rpc('flow:agentSend', id, text, payloadImgs, activeSid())
     } catch (e) {
       U.toast(e?.message || '发送失败', 'error')
       live.status = 'idle'
@@ -359,8 +400,8 @@ export function createChat(ctx) {
     paintHeadLive()
     paintFeed()
     try {
-      if (kind === 'approve') await rpc('flow:agentApprove', id, p.pendingId || '')
-      else await rpc('flow:agentSkip', id, p.pendingId || '')
+      if (kind === 'approve') await rpc('flow:agentApprove', id, p.pendingId || '', activeSid())
+      else await rpc('flow:agentSkip', id, p.pendingId || '', activeSid())
     } catch (e) {
       U.toast(e?.message || '操作失败', 'error')
     } finally {
@@ -374,7 +415,7 @@ export function createChat(ctx) {
     const id = pid()
     if (!id) return
     try {
-      await rpc('flow:agentAbort', id, {})
+      await rpc('flow:agentAbort', id, { sessionId: activeSid() })
       U.toast('已暂停')
     } catch (e) {
       U.toast(e?.message || '暂停失败', 'error')
@@ -388,7 +429,7 @@ export function createChat(ctx) {
     const yes = await U.confirmDlg('清掉这个项目在电脑上的对话记录？历史会被清空，但已经写进章节 / 设定 / 镜头里的内容不受影响。', { okText: '清空对话', danger: true })
     if (!yes) return
     try {
-      await rpc('flow:agentReset', id)
+      await rpc('flow:agentReset', id, activeSid())
       state = null
       live = { status: 'idle', text: '', trace: [] }
       await loadAll()
@@ -396,6 +437,146 @@ export function createChat(ctx) {
     } catch (e) {
       U.toast(e?.message || '重置失败', 'error')
     }
+  }
+
+  // ── 会话操作（新建 / 切换 / 改名 / 删除）
+
+  function resetLive() {
+    live = { status: 'idle', text: '', trace: [] }
+    sending = false
+    pendingImgs = []
+    paintThumbs()
+  }
+
+  async function newSession() {
+    const id = pid()
+    if (!id) return
+    try {
+      await rpc('flow:agentSessionNew', id, {})
+      resetLive()
+      state = null
+      await loadAll()
+      U.toast('已新建会话')
+    } catch (e) {
+      U.toast(e?.message || '新建会话失败', 'error')
+    }
+  }
+
+  async function switchSession(sid) {
+    const id = pid()
+    const target = String(sid || '')
+    if (!id || !target || target === activeSid()) return
+    try {
+      await rpc('flow:agentSessionSwitch', id, target)
+      resetLive()
+      state = null
+      await loadAll()
+    } catch (e) {
+      U.toast(e?.message || '切换会话失败', 'error')
+    }
+  }
+
+  async function renameSession(sid, curTitle) {
+    const id = pid()
+    if (!id) return false
+    const t = await U.promptDlg({ title: '重命名会话', value: curTitle || '', placeholder: '会话名字', okText: '保存' })
+    const clean = String(t ?? '').replace(/\s+/g, ' ').trim()
+    if (!clean) return false
+    try {
+      await rpc('flow:agentSessionRename', id, sid, clean)
+      await loadAll(true)
+      return true
+    } catch (e) {
+      U.toast(e?.message || '改名失败', 'error')
+      return false
+    }
+  }
+
+  async function deleteSession(sid, title, running) {
+    const id = pid()
+    if (!id) return false
+    if (running) {
+      U.toast('这个会话还在跑，先暂停再删', 'warn')
+      return false
+    }
+    const yes = await U.confirmDlg(`删掉会话「${title || '新会话'}」？它的对话记录会一起删掉，项目里的章节 / 镜头 / 图片不受影响。`, { okText: '删除会话', danger: true })
+    if (!yes) return false
+    try {
+      const wasActive = String(sid) === activeSid()
+      await rpc('flow:agentSessionDelete', id, sid)
+      if (wasActive) {
+        resetLive()
+        state = null
+      }
+      await loadAll()
+      return true
+    } catch (e) {
+      U.toast(e?.message || '删除失败', 'error')
+      return false
+    }
+  }
+
+  function fmtSessTime(ts) {
+    const n = Number(ts) || 0
+    if (!n) return ''
+    const d = new Date(n)
+    const now = new Date()
+    const pad = (x) => String(x).padStart(2, '0')
+    if (d.toDateString() === now.toDateString()) return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+    return `${d.getMonth() + 1}/${d.getDate()}`
+  }
+
+  function openSessionSheet() {
+    const id = pid()
+    if (!id) return
+    const body = h('div', { class: 'sess-sheet' })
+    const sheet = U.openSheet({ title: '会话', content: body })
+    const paint = () => {
+      U.clear(body)
+      const list = sessionList()
+      const cur = activeSid()
+      body.appendChild(h('div', { class: 'sess-sheet-top' },
+        h('span', { class: 'hint', text: `共 ${list.length} 条会话 · 项目资产共享` }),
+        h('button', {
+          class: 'btn mini primary', type: 'button',
+          onclick: async () => { sheet.close(); await newSession() },
+        }, '＋ 新建会话'),
+      ))
+      const box = h('div', { class: 'sess-list' })
+      for (const s of list) {
+        const sid = String(s.id || '')
+        const st = sidState(s)
+        const running = st === 'run'
+        const bits = []
+        if (running) bits.push('运行中')
+        else if (st === 'wait') bits.push('待确认')
+        if (s.messageCount) bits.push(`${s.messageCount} 条`)
+        if (s.updatedAt) bits.push(fmtSessTime(s.updatedAt))
+        box.appendChild(h('div', { class: `sess-item${sid === cur ? ' active' : ''}` },
+          h('span', { class: `sess-dot${st ? ` ${st}` : ''}` }),
+          h('button', {
+            class: 'sess-main', type: 'button',
+            onclick: async () => {
+              sheet.close()
+              if (sid !== cur) await switchSession(sid)
+            },
+          },
+            h('span', { class: 'sess-item-title', text: s.title || '新会话' }),
+            h('span', { class: 'sess-item-meta', text: bits.join(' · ') || '空会话' }),
+          ),
+          h('button', {
+            class: 'sess-act', type: 'button',
+            onclick: async () => { const ok = await renameSession(sid, s.title); if (ok) paint() },
+          }, '改'),
+          h('button', {
+            class: 'sess-act danger', type: 'button', disabled: running,
+            onclick: async () => { const ok = await deleteSession(sid, s.title, running); if (ok) paint() },
+          }, '删'),
+        ))
+      }
+      body.appendChild(box)
+    }
+    paint()
   }
 
   async function setMode(field, value) {
@@ -496,9 +677,12 @@ export function createChat(ctx) {
   /** 某个通道里模型名怎么显示：默认末段；同通道里末段重名就退成末两段。 */
   function modelLabelIn(p, id) {
     const all = (Array.isArray(p?.models) ? p.models : []).map(String)
+    // 电脑端探活带回来的显示名（网关路由组那种自己起的名字，如「DS4.1F」）
+    const lab = p?.labels && typeof p.labels === 'object' ? String(p.labels[String(id)] || '').trim() : ''
     const s = shortModelName(id)
     const same = all.filter((x) => shortModelName(x) === s).length
-    return same > 1 ? String(id).split('/').filter(Boolean).slice(-2).join('/') : s
+    const fallback = same > 1 ? String(id).split('/').filter(Boolean).slice(-2).join('/') : s
+    return lab || fallback
   }
 
   const CHANNEL_TABS = [
@@ -506,6 +690,7 @@ export function createChat(ctx) {
     ['image', '生图'],
     ['video', '生视频'],
     ['tts', '音频'],
+    ['music', '音乐'],
     ['edit', '剪辑'],
   ]
   const CHANNEL_LABEL = Object.fromEntries(CHANNEL_TABS)
@@ -520,6 +705,7 @@ export function createChat(ctx) {
     if (!llmProviders.length && !channels) return showModelHelp()
     let kind = 'llm'
     const opened = new Set()
+    const openedFull = new Set() // 超过一屏的模型组：先给前 150 个，「显示全部」再铺开
     const search = h('input', {
       class: 'mp-search',
       type: 'search',
@@ -551,6 +737,7 @@ export function createChat(ctx) {
             kind = k
             search.value = ''
             opened.clear()
+            openedFull.clear()
             paintTabs()
             paint()
           },
@@ -632,13 +819,33 @@ export function createChat(ctx) {
         ))
         if (!open) continue
         if (!models.length) list.appendChild(h('div', { class: 'mp-empty small', text: '这个通道还没配模型' }))
-        for (const m of models) list.appendChild(item(ch, p, m, false))
+        // 大清单（openrouter 四百多条）先铺一屏，免得手机一次塞几百个按钮卡住；
+        // 剩下的点一下「显示全部」或直接用上面的搜索框。
+        const LIMIT = 150
+        const full = openedFull.has(pid)
+        const shown = full ? models : models.slice(0, LIMIT)
+        for (const m of shown) list.appendChild(item(ch, p, m, false))
+        if (!full && models.length > LIMIT) {
+          list.appendChild(h('button', {
+            class: 'mp-more', type: 'button',
+            onclick: () => { openedFull.add(pid); paint() },
+          }, `显示全部 ${models.length} 个（还有 ${models.length - LIMIT} 个）`))
+        }
       }
     }
 
     search.addEventListener('input', paint)
     paintTabs()
     paint()
+    // 打开时顺手拉一次最新清单：电脑端刚探活完的新模型/新路由不用重进页面就能看到
+    Promise.resolve(rpc('remote:models')).then((r) => {
+      if (!r || typeof r !== 'object' || !Array.isArray(r.providers)) return
+      const before = JSON.stringify((modelCatalog || {}).providers || [])
+      if (JSON.stringify(r.providers) === before) return
+      modelCatalog = r
+      paintTabs()
+      paint()
+    }).catch(() => {})
   }
 
   /** 读不到模型清单时点标签：把真实原因说清楚，别让用户以为按钮坏了。 */
@@ -674,6 +881,16 @@ export function createChat(ctx) {
     els.head.hidden = false
     const st = live.status
     const dotCls = state?.pending ? 'wait' : isBusy() ? 'busy' : 'idle'
+    const ad = activeDotState()
+    els.head.appendChild(h('div', { class: 'sess-row' },
+      h('button', { class: 'sess-btn', type: 'button', 'aria-label': '切换会话', onclick: openSessionSheet },
+        h('span', { class: 'sess-ico', text: '≡' }),
+        h('span', { class: 'sess-title', text: sessionTitle() }),
+        h('span', { class: `sess-dot${ad ? ` ${ad}` : ''}`, 'data-role': 'sess-dot' }),
+        h('span', { class: 'sess-caret', text: '▾' }),
+      ),
+      h('button', { class: 'btn mini ghost sess-new', type: 'button', onclick: newSession }, '＋ 新建'),
+    ))
     const row1 = h('div', { class: 'chat-status-row' },
       h('span', { class: `dot ${dotCls}` }),
       h('span', { class: 'chat-status-text', 'data-role': 'status' }, statusText()),
@@ -700,6 +917,11 @@ export function createChat(ctx) {
     const txt = els.head.querySelector('[data-role="status"]')
     if (dot) dot.className = `dot ${state?.pending ? 'wait' : isBusy() ? 'busy' : 'idle'}`
     if (txt) txt.textContent = statusText()
+    const sd = els.head.querySelector('[data-role="sess-dot"]')
+    if (sd) {
+      const ad = activeDotState()
+      sd.className = `sess-dot${ad ? ` ${ad}` : ''}`
+    }
     updateSendBtn()
   }
 
@@ -767,13 +989,31 @@ export function createChat(ctx) {
         const list = h('div', { class: 'team-list' })
         for (const m of team.members) {
           const st = String(m.status || 'idle')
+          const wrap = h('div', { class: 'team-row-wrap' })
           const row = h('button', { class: `team-row ${st}`, type: 'button', onclick: () => openMember(m) },
             h('span', { class: `dot ${st === 'running' ? 'busy' : st === 'done' ? 'ok' : st === 'blocked' ? 'bad' : 'idle'}` }),
             h('span', { class: 'team-name', text: m.name || m.id }),
             h('span', { class: 'team-meta', text: [m.profession, m.lastActivity || m.summary || m.task].filter(Boolean).join(' · ').slice(0, 40) }),
             h('span', { class: 'tag' }, statusTag(st)),
           )
-          list.appendChild(row)
+          wrap.appendChild(row)
+          // 在干活的成员给「暂停」（2026-12-23）：和电脑端共用 expert:abort
+          if (st === 'running') {
+            wrap.appendChild(h('button', {
+              class: 'team-stop', type: 'button',
+              onclick: async (e) => {
+                e.stopPropagation()
+                try {
+                  await rpc('expert:abort', pid(), String(m.id))
+                  U.toast(`已暂停「${m.name || m.id}」`)
+                  await loadAll(true)
+                } catch (err) {
+                  U.toast(err?.message || '暂停失败', 'error')
+                }
+              },
+            }, '暂停'))
+          }
+          list.appendChild(wrap)
         }
         card.appendChild(list)
       }
@@ -1013,17 +1253,8 @@ export function createChat(ctx) {
     paintPanel()
     paintFeed()
     if (id) {
+      // loadAll 里会按当前会话的 running 状态把「正在干活」摆出来
       loadAll()
-      // 打开时对一下「是不是正有一轮在后台跑」（比如电脑上发起、手机进来看）
-      rpc('flow:agentBusy', id)
-        .then((r) => {
-          if (r?.busy && !isBusy() && !state?.pending) {
-            live.status = 'thinking'
-            live.text = '它正在干活（电脑上发起的），过程会实时出现…'
-            paintHeadLive()
-          }
-        })
-        .catch(() => {})
     } else if (!(S.projects || []).length) ctx.loadProjects?.()
   }
 
@@ -1036,6 +1267,7 @@ export function createChat(ctx) {
 
   function resetAll() {
     state = null
+    bgStatus = {}
     loadedFor = ''
     live = { status: 'idle', text: '', trace: [] }
     todo = []

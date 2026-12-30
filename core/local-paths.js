@@ -269,6 +269,38 @@ export const SPECS = {
     ],
   },
 
+  tela: {
+    label: 'Tela（MiniMax H3）',
+    home: {
+      label: 'Tela 引擎目录',
+      hint: '里面有 bin/tela.exe 的那一层',
+      names: [/^tela([-_ .].*)?$/i],
+      validate: (d) => isFile(join(d, 'bin', 'tela.exe')) || isFile(join(d, 'bin', 'tela')),
+    },
+    models: [
+      {
+        key: 'h3Image',
+        label: 'H3 图片 Models 目录',
+        hint: '包含 diffusion_models/minimax-h3-image-int4.safetensors 的 Models 根目录',
+        names: [/^models$/i],
+        validate: (d) => isFile(join(d, 'diffusion_models', 'minimax-h3-image-int4.safetensors'))
+          && isFile(join(d, 'text_encoders', 'qwen3vl_32b_minimax_h3_int4.safetensors'))
+          && isFile(join(d, 'vae', 'ostris_h3_image_vae_fp16.safetensors')),
+      },
+      {
+        key: 'h3Video',
+        label: 'H3 视频 Models 目录',
+        hint: '包含 diffusion_models/minimax-h3-ref2va-int4.safetensors 与 minimax-h3-fl2va-int4.safetensors 的 Models 根目录',
+        names: [/^models$/i],
+        validate: (d) => isFile(join(d, 'diffusion_models', 'minimax-h3-ref2va-int4.safetensors'))
+          && isFile(join(d, 'diffusion_models', 'minimax-h3-fl2va-int4.safetensors'))
+          && isFile(join(d, 'text_encoders', 'qwen3vl_32b_minimax_h3_int4.safetensors'))
+          && isFile(join(d, 'vae', 'minimax_h3_video_vae_int8_convrot.safetensors'))
+          && isFile(join(d, 'loras', 'pika_h3_flex_ref2va_v1_bf16.safetensors')),
+      },
+    ],
+  },
+
   enhance: {
     label: '超分 HQV',
     home: {
@@ -369,6 +401,48 @@ export const SPECS = {
       validate: (d) => isFile(join(d, 'python.exe')) || isFile(join(d, 'python')),
     },
     models: [],
+  },
+
+  // ---------------------------------------------------------------- 音乐通道
+  // 三家的安装目录 / 权重目录都在这里配；core/music-local.js 只读 resolve() 的结果。
+  'ace-step': {
+    label: 'ACE-Step 1.5 XL（音乐）',
+    home: {
+      label: '安装目录',
+      hint: '里面有 build/Release/ace-server.exe 和 models/ 的那一层',
+      names: [/^ace[-_ ]?step([-_ .].*)?$/i],
+      validate: (d) => isFile(join(d, 'build', 'Release', 'ace-server.exe')) || isFile(join(d, 'server.cmd')),
+    },
+    models: [
+      { key: 'models', label: '权重目录 models', sub: 'models', validate: (d) => hasWeights(d) },
+      { key: 'adapters', label: 'LoRA 目录 adapters', sub: 'adapters' },
+    ],
+  },
+
+  yue2: {
+    label: 'YuE2-3B（音乐）',
+    home: {
+      label: '安装目录',
+      hint: '里面有 build/Release/yue-server.exe 和 models/ 的那一层',
+      names: [/^yue2?([-_ .].*)?$/i],
+      validate: (d) => isFile(join(d, 'build', 'Release', 'yue-server.exe')) || isFile(join(d, 'server.cmd')),
+    },
+    models: [
+      { key: 'models', label: '权重目录 models', sub: 'models', validate: (d) => hasWeights(d) },
+    ],
+  },
+
+  musicgen: {
+    label: 'MusicGen Large（音乐）',
+    home: {
+      label: '安装目录',
+      hint: '里面有 musicgen-server.exe 和 models/ 的那一层',
+      names: [/^musicgen([-_ .].*)?$/i],
+      validate: (d) => isFile(join(d, 'musicgen-server.exe')) || isFile(join(d, 'mg-generate.exe')),
+    },
+    models: [
+      { key: 'models', label: '权重目录 models', sub: 'models', validate: (d) => hasWeights(d) },
+    ],
   },
 }
 

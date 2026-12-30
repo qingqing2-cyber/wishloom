@@ -30,6 +30,7 @@ const mobileApi = read('mobile/api.js')
 const mobileApp = read('mobile/app.js')
 const mobileChat = read('mobile/chat.js')
 const mobileSw = read('mobile/sw.js')
+const mobileCss = read('mobile/style.css')
 
 test('main.js：handle() 把处理函数记进注册表，远程网关走同一个 invokeChannel', () => {
   assert.match(main, /const channelFns = new Map\(\)/)
@@ -63,13 +64,14 @@ test('core/main-remote.js：remote:* 通道都在，且账号/配对数据只走
   assert.ok(allowlistSrc.includes("'remote:models': 'read'"))
   assert.ok(allowlistSrc.includes("'remote:setModel': 'write'"))
   assert.ok(allowlistSrc.includes("'remote:setChannelModel': 'write'"))
-  // 五类通道都要能从手机切：文本 / 生图 / 生视频 / 音频 / 剪辑
+  // 六类通道都要能从手机切：文本 / 生图 / 生视频 / 音频 / 剪辑 / 音乐（2026-12-21 加音乐）
   assert.match(mainRemote, /image: \{ kind: 'image'/)
   assert.match(mainRemote, /video: \{ kind: 'video'/)
   assert.match(mainRemote, /tts: \{ kind: 'tts'/)
   assert.match(mainRemote, /edit: editChannelView\(cfg\)/)
+  assert.match(mainRemote, /music: \{ kind: 'music'/)
   assert.match(mainRemote, /vision\.listVisionProviders\(\)/)
-  assert.match(mainRemote, /if \(!\['llm', 'image', 'video', 'tts', 'edit'\]\.includes\(k\)\) throw/)
+  assert.match(mainRemote, /if \(!\['llm', 'image', 'video', 'tts', 'edit', 'music'\]\.includes\(k\)\) throw/)
   assert.match(mainRemote, /path\.join\(appStore\.dataRoot\(\), 'remote\.json'\)/)
   assert.match(mainRemote, /renderQrSvg\(payload/)
   // 吊销设备要同时踢掉在线 WS
@@ -164,9 +166,32 @@ test('M2/M3 手机端：页面/模块/资源齐全，SW 壳子清单覆盖所有
   // 对话页：发图片给 Agent（压缩成 JPEG base64，走 flow:agentSend 的第三参）
   assert.match(mobileChat, /async function compressImage\(file\)/)
   assert.match(mobileChat, /payloadImgs = imgs\.map\(\(\{ name, mimeType, dataBase64 \}\)/)
-  assert.match(mobileChat, /rpc\('flow:agentSend', id, text, payloadImgs\)/)
+  assert.match(mobileChat, /rpc\('flow:agentSend', id, text, payloadImgs, activeSid\(\)\)/)
   // 中继传输：用 WebCrypto 加密且请求前会等连接就绪
   assert.match(mobileRelay, /crypto\.subtle\.encrypt/)
   assert.match(mobileRelay, /crypto\.subtle\.decrypt/)
   assert.match(mobileRelay, /function waitOnline\(ms = 6000\)/)
+})
+
+test('iOS PWA：manifest 有 PNG 图标 + apple-touch-icon 指 PNG + iOS 主屏提示（http 地址时教走中继）', () => {
+  const manifest = JSON.parse(read('mobile/manifest.webmanifest'))
+  const icons = Array.isArray(manifest.icons) ? manifest.icons : []
+  assert.ok(icons.some((i) => /png/i.test(String(i?.type)) && /192/.test(String(i?.sizes))), 'manifest 缺 192 PNG 图标（Chrome 安装 PWA 用）')
+  assert.ok(icons.some((i) => /png/i.test(String(i?.type)) && /512/.test(String(i?.sizes))), 'manifest 缺 512 PNG 图标')
+  assert.equal(manifest.display, 'standalone', 'manifest display 必须是 standalone')
+  const html = read('mobile/index.html')
+  assert.match(html, /rel="apple-touch-icon" href="\/logo\/appletouch-180\.png"/)
+  assert.ok(fs.existsSync(path.join(ROOT, 'mobile', 'logo', 'appletouch-180.png')), '少了 iOS 180 图标')
+  assert.ok(fs.existsSync(path.join(ROOT, 'mobile', 'logo', 'icon-192.png')), '少了 icon-192')
+  assert.ok(fs.existsSync(path.join(ROOT, 'mobile', 'logo', 'icon-512.png')), '少了 icon-512')
+  // iOS 主屏提示：只有 iPhone/iPad UA 才出现；非 HTTPS 教走中继
+  assert.match(mobileApp, /export function iosTips\(uaOverride = ''\)/)
+  assert.match(mobileApp, /\/iPhone\|iPad\|iod\/i\.test\(ua\)/)
+  assert.match(mobileApp, /xyt\.ios\.tip\.off/)
+  assert.match(mobileApp, /iOS 请用中继的 https 地址打开/)
+  assert.match(mobileApp, /iosTips\(\)/)
+  assert.match(mobileCss, /\.ios-tip \{/)
+  // SW 壳子缓存要带上这两个 iOS 图标
+  assert.ok(mobileSw.includes("'/logo/appletouch-180.png'"), 'sw.js 没缓存 180 图标')
+  assert.ok(mobileSw.includes("'/logo/icon-192.png'"), 'sw.js 没缓存 192 图标')
 })

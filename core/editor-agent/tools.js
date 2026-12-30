@@ -15,6 +15,7 @@
  */
 
 import path from 'node:path'
+import fs from 'node:fs/promises'
 
 import { projectPath, readProject, writeProject } from '../store.js'
 import { probe } from '../assemble.js'
@@ -28,6 +29,10 @@ import { edlFromPlan } from '../concat/plan-edl.js'
 import { removeDraftWithRecord } from '../jianying/index.js'
 import { deleteFilm } from '../film.js'
 import { NET_TOOLS } from '../agent/tools-net.js'
+import { TIMELINE_TOOLS } from './tools-timeline.js'
+import { editRouteOf } from '../edit-route.js'
+import { episodePaths } from '../hyperframes/paths.js'
+import { generateHyperframes, checkHyperframes, renderHyperframes } from '../hyperframes/generator.js'
 // 2026-12-05 用户明确：ffmpeg 直出 mp4 那条路他自己不要了，统一走剪映。
 // 原 `import { concatStatus } from '../concat/engine.js'` 已删（engine.js 整文件删除）。
 
@@ -41,7 +46,7 @@ const clip = (s, n = 240) => {
 
 function pickChapter(p, key) {
   const chs = p?.chapters ?? []
-  if (!key) return chs[0]
+  if (!key) return chs.find((c) => c.id === p.editor?.chapterId) || chs[0]
   const k = String(key)
   return chs.find((c) => c.id === k || c.name === k || String(c.name || '').includes(k)) || null
 }
@@ -62,7 +67,12 @@ const READ_TOOLS = [
       '查现在能不能剪片：只有一条路 —— 剪映草稿（写成剪映能打开的草稿文件夹，' +
       '转场/关键帧/调色/花字都在剪映里继续改，最后在剪映里导出）。剪之前先看一眼。',
     params: {},
-    run: async () => {
+    run: async (ctx) => {
+      const p = readProject(ctx.projectId), ch = pickChapter(p)
+      if (editRouteOf(p, ch) === 'hyperframes') {
+        const paths = episodePaths(projectPath(ctx.projectId), ch)
+        return ok('当前路线：HyperFrames 0.10.46。先生成工程并通过 check，再渲染 MP4。工程：' + paths.projectDir + '；成片目录：' + paths.outputDir, { editRoute: 'hyperframes', ...paths })
+      }
       const jy = await import('../jianying/index.js').then((m) => m.availability()).catch(() => ({ ok: false, reason: 'load-failed' }))
       const lines = []
       if (jy.ok) {
@@ -829,22 +839,73 @@ const GEN_TOOLS = [
   },
 ]
 
-export const EDITOR_TOOLS = [...READ_TOOLS, ...PLAN_TOOLS, ...GEN_TOOLS, ...NET_TOOLS]
+const HYPERFRAMES_TOOLS = [
+  {
+    name: 'generate_hyperframes', kind: 'plan', label: '生成 HyperFrames 工程',
+    desc: '只在当前剪辑路线为 hyperframes 时可用。复用现有 edit_tool.py 的 parse_cut_list，生成 HTML 工程、复制视频/配音/音效素材，随后执行 hyperframes@0.10.46 check --json。若 check 失败，返回第一条 error 原文。',
+    params: { chapter: '章节 id 或名字' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId), ch = pickChapter(p, a.chapter)
+      if (!ch) return bad('找不到这一章')
+      if (editRouteOf(p, ch) !== 'hyperframes') return bad('本章当前是剪映草稿路线，HyperFrames 工具不可用')
+      try {
+        const root = projectPath(ctx.projectId)
+        const built = await generateHyperframes(root, ch, { width: Number(p.videoWidth) || (p.aspectRatio === '16:9' ? 1920 : 1080), height: Number(p.videoHeight) || (p.aspectRatio === '16:9' ? 1080 : 1920), onProgress: (e) => ctx.onProgress?.(e), signal: ctx.signal })
+        const check = await checkHyperframes(root, ch, { onProgress: (e) => ctx.onProgress?.(e), signal: ctx.signal })
+        if (!check.ok) return bad('HyperFrames check 失败：' + String(check.errors?.[0] || '未知错误'), { firstError: check.errors?.[0] || '', check, projectDir: built.projectDir })
+        return ok('HyperFrames 工程已生成并通过 check：' + built.projectDir, { projectDir: built.projectDir, cutList: built.cutList, outputDir: built.outputDir, width: built.width, height: built.height, duration: built.duration })
+      } catch (e) { return bad('HyperFrames 工程生成失败：' + String(e?.message || e).split(/\r?\n/)[0], { code: e?.code || '' }) }
+    },
+  },
+  {
+    name: 'render_hyperframes', kind: 'gen', label: '渲染 HyperFrames MP4',
+    desc: '执行 hyperframes@0.10.46 check --json，只有通过后才 render。通过后输出到 剧集/<EP>/制作成果/成片/EPxxx_hyperframes_<quality>.mp4，剪映草稿目录完全独立。缺少 npx、Chrome 或 check 失败时把具体错误原文交回导演。',
+    params: { chapter: '章节 id 或名字', quality: 'draft 或 delivery，默认 draft', fps: '默认使用剪辑单帧率' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId), ch = pickChapter(p, a.chapter)
+      if (!ch) return bad('找不到这一章')
+      if (editRouteOf(p, ch) !== 'hyperframes') return bad('本章当前是剪映草稿路线，HyperFrames 工具不可用')
+      const root = projectPath(ctx.projectId), paths = episodePaths(root, ch), quality = a.quality === 'delivery' ? 'delivery' : 'draft'
+      try {
+        try { await fs.access(path.join(paths.projectDir, 'index.html')) } catch { await generateHyperframes(root, ch, { width: Number(p.videoWidth) || (p.aspectRatio === '16:9' ? 1920 : 1080), height: Number(p.videoHeight) || (p.aspectRatio === '16:9' ? 1080 : 1920), onProgress: (e) => ctx.onProgress?.(e), signal: ctx.signal }) }
+        const check = await checkHyperframes(root, ch, { onProgress: (e) => ctx.onProgress?.(e), signal: ctx.signal })
+        if (!check.ok) return bad('HyperFrames check 失败：' + String(check.firstError || check.errors?.[0] || '未知错误'), { firstError: check.firstError || check.errors?.[0] || '', code: check.code || '', check })
+        const result = await renderHyperframes(root, ch, { quality, fps: Number(a.fps) || 0, onProgress: (e) => ctx.onProgress?.(e), signal: ctx.signal })
+        const relative = path.relative(root, result.out).split(path.sep).join('/')
+        p.films = Array.isArray(p.films) ? p.films : []
+        p.films.push({ file: relative, backend: 'hyperframes', chapterId: ch.id, seconds: Number(result.duration) || 0, shots: Number(result.parsed?.cuts?.length) || 0, at: new Date().toISOString() })
+        await writeProject(p)
+        return ok('HyperFrames ' + quality + ' 成片已完成：' + result.out, { ...result, file: relative })
+      } catch (e) { return bad('HyperFrames 渲染失败：' + String(e?.message || e).split(/\r?\n/)[0], { code: e?.code || '' }) }
+    },
+  },
+]
+
+export const EDITOR_TOOLS = [...READ_TOOLS, ...PLAN_TOOLS, ...GEN_TOOLS, ...HYPERFRAMES_TOOLS, ...NET_TOOLS, ...TIMELINE_TOOLS]
+const JIANYING_ONLY_TOOLS = new Set(['render_film', 'preview_film', 'read_draft', 'relink_draft', 'list_drafts', 'delete_draft'])
+// 内嵌剪辑台路线只留 timeline_* + 少量只读上下文（章节/读数/节拍），
+// 连 write_edl / review_film / 删成片这些线外工具也不给，避免 Agent 走岔。
+const TIMELINE_ROUTE_EXTRA = new Set(['list_chapters', 'read_edits', 'media_beats'])
 
 const BY_NAME = new Map(EDITOR_TOOLS.map((t) => [t.name, t]))
 
-export function editorTool(name) {
-  return BY_NAME.get(String(name)) || null
+export function editorTool(name, editRoute = 'jianying') {
+  const tool = BY_NAME.get(String(name)) || null
+  if (!tool) return null
+  if (editRoute === 'hyperframes' && JIANYING_ONLY_TOOLS.has(tool.name)) return null
+  if (editRoute === 'timeline' && !tool.name.startsWith('timeline_') && !TIMELINE_ROUTE_EXTRA.has(tool.name)) return null
+  if (editRoute !== 'hyperframes' && HYPERFRAMES_TOOLS.some((item) => item.name === tool.name)) return null
+  return tool
 }
 
 /** 给界面用：只要名字和标签。 */
-export function editorToolList() {
-  return EDITOR_TOOLS.map((t) => ({ name: t.name, kind: t.kind, label: t.label }))
+export function editorToolList(editRoute = 'jianying') {
+  return EDITOR_TOOLS.filter((t) => editorTool(t.name, editRoute)).map((t) => ({ name: t.name, kind: t.kind, label: t.label }))
 }
 
 /** 写成给模型看的说明书。只写 name/kind/desc/params —— run 是代码，模型不需要看。 */
-export function editorCatalog() {
-  return EDITOR_TOOLS.map((t) => {
+export function editorCatalog(editRoute = 'jianying') {
+  return EDITOR_TOOLS.filter((t) => editorTool(t.name, editRoute)).map((t) => {
     const ps = Object.entries(t.params || {})
       .map(([k, v]) => `    - ${k}：${v}`)
       .join('\n')

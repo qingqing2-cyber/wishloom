@@ -218,7 +218,23 @@ export function status(projectId) {
  * 只重算「块文本变了」的部分：用 docId|where|text 前 64 字做签名，已有的直接留。
  * 全量重建要花调用次数，作者每次点都全烧一遍是不可能用的。
  */
-export async function buildIndex(projectId, cfg, { onProgress, force = false } = {}) {
+// 同一本书的建索引互斥：后台自动同步与手动点「建索引」同时跑时，
+// 固定的 vectors.json.tmp 会互相踩踏（ENOENT），排队执行杜绝这一点。
+const indexLocks = new Map()
+function withIndexLock(projectId, fn) {
+  const key = String(projectId || '')
+  const prev = indexLocks.get(key) || Promise.resolve()
+  const p = prev.catch(() => {}).then(fn)
+  indexLocks.set(key, p)
+  p.finally(() => { if (indexLocks.get(key) === p) indexLocks.delete(key) }).catch(() => {})
+  return p
+}
+
+export function buildIndex(projectId, cfg, opts = {}) {
+  return withIndexLock(projectId, () => buildIndexInner(projectId, cfg, opts))
+}
+
+async function buildIndexInner(projectId, cfg, { onProgress, force = false } = {}) {
   const c = normalizeCfg(cfg)
   const space = readJson(spacePath(projectId), null)
   // 空间冻结：换模型/维度/比较方式就不再沿用旧向量（不同的空间不可比）
@@ -433,40 +449,188 @@ export async function search(projectId, q, cfg, limit = 12) {
   return out
 }
 
+/**
+ * 批量语义检索（2026-12-24 晚）：多个检索词一次 /embeddings 请求算完向量，
+ * 再各自在本地向量库里取 topK —— 比循环调 N 次 search 省 N-1 次网络往返。
+ * 返回扁平数组：[{ query, docId, title, where, snippet, score, rank }]，失败直接抛给调用方处理。
+ */
+export async function searchBatch(projectId, queries, cfg, limitPer = 3, { timeoutMs = 5000 } = {}) {
+  const qs = [...new Set((Array.isArray(queries) ? queries : [queries]).map((q) => String(q || '').trim()).filter(Boolean))].slice(0, 8)
+  if (!qs.length) return []
+  const c = normalizeCfg(cfg)
+  const vec = readJson(vecPath(projectId), null)
+  const items = Array.isArray(vec?.items) ? vec.items : []
+  if (!items.length) return []
+  const space = readJson(spacePath(projectId), null)
+  if (space?.model && space.model !== c.model) {
+    throw new Error(`索引是「${space.model}」建的，现在是「${c.model}」：换模型后旧索引不能用，请重建`)
+  }
+  if (space?.metric && (space.metric || 'cosine') !== c.metric) {
+    throw new Error(`索引按「${space.metric}」建的，现在是「${c.metric}」：比较方式变了，索引要重建`)
+  }
+  const qvecs = await embedTexts(qs, c, { timeoutMs })
+  const topN = Math.max(1, Math.min(20, Number(limitPer) || 3))
+  const out = []
+  for (let qi = 0; qi < qs.length; qi++) {
+    const qv = qvecs[qi]
+    const scored = items
+      .map((it) => ({ it, score: cosine(qv, unf32(it.vec)) }))
+      .sort((a, b) => b.score - a.score)
+    const seenDoc = new Set()
+    let rank = 0
+    for (const s of scored) {
+      if (s.score <= 0) break
+      if (seenDoc.has(s.it.docId)) continue
+      seenDoc.add(s.it.docId)
+      const text = String(s.it.text || '')
+      const hitAt = text.indexOf(qs[qi])
+      const start = hitAt >= 0 ? Math.max(0, hitAt - 100) : 0
+      const snippet = text.slice(start, start + 240).replace(/\s+/g, ' ').trim()
+      out.push({
+        query: qs[qi],
+        docId: s.it.docId,
+        title: titleOf(projectId, s.it.docId),
+        where: s.it.where || '',
+        snippet,
+        score: Number(s.score.toFixed(4)),
+        rank: rank++,
+      })
+      if (rank >= topN) break
+    }
+  }
+  return out
+}
+
+// ---------------------------------------------------------------- 自动增量同步索引
+
+const syncJobs = new Map()
+
+/**
+ * 资料库改动后调度增量补齐向量索引（只给「已经建过索引、空间匹配、有 Key」的书跑）。
+ * 从未建过索引的书一律跳过 —— 绝不因为加了一篇资料就偷偷烧 Key 给整本书建全量向量。
+ */
+export function scheduleIndexSync(projectId, cfg, { debounceMs = 1500 } = {}) {
+  const pid = String(projectId || '')
+  if (!pid) return Promise.resolve({ skipped: 'empty-project' })
+  let job = syncJobs.get(pid)
+  if (!job) {
+    job = { timer: null, running: false, again: false, waiters: [] }
+    syncJobs.set(pid, job)
+  }
+  const done = new Promise((resolve) => job.waiters.push(resolve))
+  job.again = true
+  const kick = () => {
+    if (job.timer) clearTimeout(job.timer)
+    job.timer = setTimeout(() => { void runSync(pid, cfg, job) }, debounceMs)
+    job.timer?.unref?.()
+  }
+  if (!job.running) kick()
+  return done
+}
+
+async function runSync(pid, cfg, job) {
+  job.timer = null
+  if (job.running) return
+  job.running = true
+  let last = null
+  try {
+    do {
+      job.again = false
+      if (!checkSpace(pid, cfg).ok || !resolveKey(cfg)) {
+        last = { skipped: 'space-or-key' }
+        break
+      }
+      last = await buildIndex(pid, cfg)
+    } while (job.again)
+  } catch (e) {
+    last = { error: String(e?.message || e) }
+  } finally {
+    job.running = false
+    const ws = job.waiters.splice(0)
+    for (const r of ws) r(last)
+  }
+}
+
+export function waitForIndexIdle(projectId, timeoutMs = 15000) {
+  const pid = String(projectId || '')
+  const t0 = Date.now()
+  return new Promise((resolve) => {
+    const tick = () => {
+      const job = syncJobs.get(pid)
+      const idle = !job || (!job.running && !job.timer && !job.again)
+      if (idle || Date.now() - t0 > timeoutMs) {
+        resolve(idle)
+        return
+      }
+      const t = setTimeout(tick, 50)
+      t?.unref?.()
+    }
+    tick()
+  })
+}
+
 /** 混合检索：RRF（倒数排名融合）。两路排名都靠前的最可信。 */
 export async function hybrid(projectId, q, cfg, limit = 12, { keywordSearch } = {}) {
-  const kw = typeof keywordSearch === 'function' ? await keywordSearch(q, limit * 2) : []
+  const idOf = (r) => String(r?.docId || r?.id || '')
+  // 关键词 row 只有 id 没有 docId —— 这里统一补出 docId，否则分桶 key 全成 undefined|第N段
+  // 互相合并、去重 seen.has(undefined) 只放行 1 篇（2026-12-24 实测：6 篇被吞到只剩 1 篇）。
+  const rawKw = typeof keywordSearch === 'function' ? await keywordSearch(q, limit * 2) : []
+  const kw = (Array.isArray(rawKw) ? rawKw : [])
+    .map((r) => ({ ...r, docId: idOf(r) }))
+    .filter((r) => r.docId)
+
+  // 索引为空时 search() 是静默返回 [] 不抛错的 —— 不能拿「没抛错」当成「语义跑成功了」。
+  const st = status(projectId)
   let sem = []
   let semErr = ''
-  try {
-    sem = await search(projectId, q, cfg, limit * 2)
-  } catch (e) {
-    // 语义失败不该让整次搜索失败：关键词结果照给，但**必须让人知道这次只走了关键词**。
-    // 静默降级最坑——你会以为自己搜过语义，其实没有。
-    semErr = String(e?.message || e)
+  if (!st.built) {
+    semErr = '向量索引为空或未建（本次只走了关键词）'
+  } else {
+    try {
+      sem = await search(projectId, q, cfg, limit * 2)
+    } catch (e) {
+      semErr = String(e?.message || e)
+    }
   }
+
+  // 语义没跑成：直接给**真正全量的关键词结果** —— 绝不用被合并残缺过的混合候选冒充「已退回关键词」。
+  if (semErr) {
+    const out = []
+    const seenDoc = new Set()
+    for (const r of kw) {
+      if (!r.docId || seenDoc.has(r.docId)) continue
+      seenDoc.add(r.docId)
+      out.push({ ...r, why: 'kw' })
+      if (out.length >= limit) break
+    }
+    return { items: out, semOk: false, warning: semErr }
+  }
+
   const K = 60
   const rank = new Map()
   const put = (key, score, row, from) => {
     const cur = rank.get(key) || { score: 0, row, from: new Set() }
     cur.score += score
     cur.from.add(from)
-    if (!cur.row) cur.row = row
     rank.set(key, cur)
   }
   kw.forEach((r, i) => put(`${r.docId}|${r.where || ''}`, 1 / (K + i + 1), r, 'kw'))
-  sem.forEach((r, i) => put(`${r.docId}|${r.where || ''}`, 1 / (K + i + 1), r, 'sem'))
+  for (let i = 0; i < sem.length; i++) {
+    const docId = idOf(sem[i])
+    if (!docId) continue
+    put(`${docId}|${sem[i].where || ''}`, 1 / (K + i + 1), { ...sem[i], docId }, 'sem')
+  }
   const rows = [...rank.values()].sort((a, b) => b.score - a.score)
   const seen = new Set()
   const out = []
   for (const r of rows) {
-    if (seen.has(r.row.docId)) continue
-    seen.add(r.row.docId)
-    out.push({ ...r.row, score: Number(r.score.toFixed(5)), why: [...r.from].join('+') })
+    const docId = String(r.row.docId || '')
+    if (!docId || seen.has(docId)) continue
+    seen.add(docId)
+    out.push({ ...r.row, docId, score: Number(r.score.toFixed(5)), why: [...r.from].join('+') })
     if (out.length >= limit) break
   }
-  // 语义那一路没跑起来时把原因带上去：界面据此写「这次只有关键词」，不是静默降级
-  return { items: out, semOk: !semErr, warning: semErr }
+  return { items: out, semOk: true, warning: '' }
 }
 
 function titleOf(projectId, docId) {

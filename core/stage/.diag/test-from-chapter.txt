@@ -1,0 +1,51 @@
+OK   大远景不被「远景」吃掉  34
+OK   大特写不被「特写」吃掉  1.2
+OK   中景 = 7
+OK   认不出的景别当中景
+OK   空景别当中景
+OK   表可覆盖
+OK   推 → push
+OK   拉 → pull
+OK   左摇 → pan -20
+OK   右摇 → pan +20
+OK   俯拍下降 → tilt
+OK   固定 → fixed
+OK   空运镜 → fixed
+OK   跟 → track
+OK   SHOT_DISTANCE 是冻结的
+OK   没有章节 id 报错
+OK   章节不存在报错  这个项目里没有这一章。
+OK   没有镜头报错且提到章名  「空的章」还没有镜头，先拆镜再来。
+OK   读到真实项目  月的回归线 · 108 章 · 195 镜
+OK   大章能铺出来
+OK   铺台统计  {"chapterId":"C01","chapterName":"第1章 南市小城","shots":120,"shotsTotal":129,"skipped":9,"objects":5,"frames":120,"seconds":300,"cast":["沈月","老板","老张","沈国安","刘爱萍"]}
+OK   人偶数 = 出场角色数  5 vs 5
+OK   人偶不超上限
+OK   机位帧不超上限  120 / 120
+OK   镜数不超总数
+OK   时长 > 0 且 ≤ 300  300
+OK   场景过 validateScene
+OK   方案过 validateDirectorPlan
+OK   第一帧时间 = 0  0
+OK   时间严格递增
+OK   最后一帧不超时长  297.5 <= 300
+OK   镜间是硬切（除首帧外都用 cut 或 linear）
+OK   每镜至少一帧（帧数 ≥ 镜数）  120 vs 120
+OK   带运镜的镜数  0
+OK   场景物体数对得上  5 vs 5
+OK   每个物体都是人偶
+OK   人偶沿 X 轴铺开不重叠
+OK   人偶都站在地面上
+OK   场景有相机
+OK   场景有灯
+OK   第 2 章（第2章 录取通知书）能铺  统计 {"chapterId":"C02","chapterName":"第2章 录取通知书","shots":33,"shotsTotal":33,"skipped":0,"objects":4,"frames":44,"seconds":180,"cast":["沈月","沈国安","刘爱萍","张杨"]}
+OK   第 2 章场景过闸门
+OK   第 2 章方案过闸门
+OK   maxShots=3 时只铺 3 镜  3
+OK   maxShots=3 时帧数在 3..6 之间  4
+OK   maxShots=3 时 skipped 记了数  126
+OK   withMove:false 时帧数 = 镜数  120 vs 120
+OK   maxSeconds=12 时镜数变少  30
+OK   maxSeconds=12 时方案仍过闸门
+
+49/49 通过

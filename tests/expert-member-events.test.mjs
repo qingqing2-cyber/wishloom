@@ -124,7 +124,7 @@ test('主进程：被「正在做上一步」拒掉的调用不推 idle（否则
   const main = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8')
   // 制作 Agent：busy 拒绝带 AGENT_BUSY 码；只有真正开跑过的（started）才推 idle
   assert.match(main, /AGENT_BUSY'/)
-  assert.match(main, /if \(started\) \{[\s\S]{0,120}agentEmit\(id, \{ type: 'idle', at: Date\.now\(\) \}\)/)
+  assert.match(main, /if \(started\) \{[\s\S]{0,160}agentEmit\(id, \{ type: 'idle', sessionId: sid, at: Date\.now\(\) \}\)/)
   assert.match(main, /if \(started\) \{[\s\S]{0,120}emitEditor\(id, \{ type: 'idle', at: Date\.now\(\) \}\)/)
 })
 

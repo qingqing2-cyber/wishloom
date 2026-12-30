@@ -7,7 +7,9 @@
  * 每个 build* 函数只负责「拼图」，不含网络请求 —— 这样单测可以直接比对 JSON。
  */
 
-import { archDef } from './image-arch.js'
+import { archDef, checkpointTuning } from './image-arch.js'
+
+export { checkpointTuning }
 
 // ---------------------------------------------------------------- 通用工具
 
@@ -284,6 +286,185 @@ function addChunkedEncode(graph, { text, clip, nextId, maxChars = NEG_CHUNK_CHAR
  * @param {number} [o.denoise]   img2img 降噪强度（有 initImageName 时生效）
  * @param {object} [o.controlnet] {file, imageName, strength, type}
  */
+// ---------------------------------------------------------------- 增强链（2026-12-23）
+//
+// 把「放大模型 → 修脸 → 修手」接在主图 VAEDecode 之后，以及 SDXL 的 IPAdapter 身份锚。
+// 需要的节点 / 权重（2026-12-23 已装进本机 D:/ComfyUI）：
+//   UpscaleModelLoader + ImageUpscaleWithModel   内置节点 + upscale_models/（4x-UltraSharp / RealESRGAN anime）
+//   FaceDetailer / UltralyticsDetectorProvider   Impact Pack + Impact Subpack + ultralytics/bbox/
+//   IPAdapterUnifiedLoader / IPAdapterAdvanced   IPAdapter_plus + ipadapter/ + clip_vision/
+//   UltimateSDUpscale                            UltimateSDUpscale + upscale_models/
+// 权重不在时 ComfyUI 会报 value_not_in_list；调用方（image.js）按配置与能力提前告警。
+
+const FACE_MODEL = 'bbox/face_yolov8m.pt'
+const HAND_MODEL = 'bbox/hand_yolov8s.pt'
+const IPADAPTER_CLIP = 'CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors'
+
+/**
+ * 这个架构能挂哪类增强。
+ * 修脸 / 修手 / USDU 内部走标准 KSampler（model + positive + negative + clip + vae），
+ * 只有 SDXL / SD3.5 / Anima / NewBie 这类走 KSampler 的架构能接；
+ * FLUX.2 / Qwen / MOSS / H3 是 SamplerCustomAdvanced 或自带条件节点，只做图像级放大。
+ */
+export function postSupport(arch) {
+  const a = archDef(arch)
+  const standard = !a.customAdvanced && arch !== 'h3Image' && a.editMode !== 'mossEdit'
+  return { face: standard, hand: standard, usdu: standard, ipAdapter: arch === 'sdxl' }
+}
+
+const ANIME_RE = /noob|animagine|pony|guofeng|anime|illustrious|anima|newbie|qwen.*edit/i
+
+/** 是不是动漫/二次元家族（决定默认放大模型用 anime 版还是写实版）。 */
+export function isAnimeFamily(arch, modelFile = '') {
+  if (arch === 'anima' || arch === 'newbie') return true
+  return ANIME_RE.test(String(modelFile || ''))
+}
+
+/** 默认放大模型：动漫用 RealESRGAN_x4plus_anime_6B，写实/其它用 4x-UltraSharp。 */
+export function defaultUpscaleModel(arch, modelFile = '') {
+  return isAnimeFamily(arch, modelFile) ? 'RealESRGAN_x4plus_anime_6B.pth' : '4x-UltraSharp.pth'
+}
+
+/**
+ * 在已解码的 IMAGE 后面接增强链。
+ * enhance:
+ *   true                     旧行为（lanczos 2x + 锐化，零下载）
+ *   { upscale, upscaleBy, upscaleModel, face, hand, usdu, ... }  新增强链
+ * 返回 { nextId, imageRef, applied }。
+ */
+export function appendPostChain(graph, startId, imageRef, ctx = {}) {
+  let nextId = Number(startId)
+  let ref = imageRef
+  const { enhance, arch, modelFile, model, clip, vae, posRef, negRef, seed, cfgv, smp, sch, width, height } = ctx
+  if (!enhance) return { nextId, imageRef: ref, applied: [] }
+  if (enhance === true) {
+    const ch = appendEnhanceChain(graph, nextId, ref)
+    return { nextId: ch.nextId, imageRef: ch.imageRef, applied: ['legacy'] }
+  }
+  const opt = typeof enhance === 'object' ? enhance : {}
+  const sup = postSupport(arch)
+  const applied = []
+  const upModel = opt.upscaleModel || defaultUpscaleModel(arch, modelFile)
+  let upLoaderId = null
+  const ensureUpscaleLoader = () => {
+    if (upLoaderId) return upLoaderId
+    upLoaderId = String(nextId++)
+    graph[upLoaderId] = { class_type: 'UpscaleModelLoader', inputs: { model_name: upModel } }
+    return upLoaderId
+  }
+  const by = Number(opt.upscaleBy) > 0 ? Number(opt.upscaleBy) : 2
+
+  if (opt.usdu && sup.usdu) {
+    const loaderId = ensureUpscaleLoader()
+    const id = String(nextId++)
+    const tile = Number(opt.tileWidth) > 0 ? Math.round(Number(opt.tileWidth)) : 1024
+    graph[id] = {
+      class_type: 'UltimateSDUpscale',
+      inputs: {
+        image: ref,
+        model,
+        positive: posRef,
+        negative: negRef,
+        vae,
+        upscale_by: by,
+        seed: Number(seed || 0),
+        steps: Number(opt.usduSteps) > 0 ? Number(opt.usduSteps) : 20,
+        cfg: cfgv,
+        sampler_name: smp,
+        scheduler: sch,
+        denoise: Number(opt.usduDenoise) > 0 ? Number(opt.usduDenoise) : 0.3,
+        upscale_model: [loaderId, 0],
+        mode_type: 'Linear',
+        tile_width: tile,
+        tile_height: Number(opt.tileHeight) > 0 ? Math.round(Number(opt.tileHeight)) : tile,
+        mask_blur: 8,
+        tile_padding: 32,
+        seam_fix_mode: 'None',
+        seam_fix_denoise: 1,
+        seam_fix_width: 64,
+        seam_fix_mask_blur: 8,
+        seam_fix_padding: 16,
+        force_uniform_tiles: true,
+        tiled_decode: false,
+        batch_size: 1,
+      },
+    }
+    ref = [id, 0]
+    applied.push('usdu')
+  } else {
+    if (opt.upscale) {
+      const loaderId = ensureUpscaleLoader()
+      const upId = String(nextId++)
+      graph[upId] = { class_type: 'ImageUpscaleWithModel', inputs: { upscale_model: [loaderId, 0], image: ref } }
+      ref = [upId, 0]
+      // 4x 超分模型直接出图太大：按 upscaleBy 缩回目标尺寸（默认 2x）
+      const scId = String(nextId++)
+      graph[scId] = {
+        class_type: 'ImageScale',
+        inputs: {
+          image: ref,
+          upscale_method: 'lanczos',
+          width: Math.max(64, Math.round((Number(width) || 1024) * by)),
+          height: Math.max(64, Math.round((Number(height) || 1024) * by)),
+          crop: 'disabled',
+        },
+      }
+      ref = [scId, 0]
+      applied.push('upscale')
+    }
+    const details = []
+    if (opt.face) details.push(['face', FACE_MODEL, Number(opt.faceDenoise) > 0 ? Number(opt.faceDenoise) : 0.4])
+    if (opt.hand) details.push(['hand', HAND_MODEL, Number(opt.handDenoise) > 0 ? Number(opt.handDenoise) : 0.55])
+    for (const [kind, detModel, denoise] of details) {
+      if (!sup[kind]) continue
+      const detId = String(nextId++)
+      graph[detId] = { class_type: 'UltralyticsDetectorProvider', inputs: { model_name: detModel } }
+      const guideSize = Number(opt.guideSize) > 0 ? Number(opt.guideSize) : (arch === 'sdxl' || arch === 'sd35' ? 1024 : 768)
+      const maxSize = Number(opt.maxSize) > 0 ? Number(opt.maxSize) : Math.round((guideSize * 1.5) / 8) * 8
+      const id = String(nextId++)
+      graph[id] = {
+        class_type: 'FaceDetailer',
+        inputs: {
+          image: ref,
+          model,
+          clip,
+          vae,
+          guide_size: guideSize,
+          guide_size_for: true,
+          max_size: maxSize,
+          seed: Number(seed || 0) + (kind === 'face' ? 1 : 2),
+          steps: Number(opt.detailerSteps) > 0 ? Number(opt.detailerSteps) : 20,
+          cfg: cfgv,
+          sampler_name: smp,
+          scheduler: sch,
+          positive: posRef,
+          negative: negRef,
+          denoise,
+          feather: 8,
+          noise_mask: true,
+          force_inpaint: true,
+          bbox_threshold: 0.4,
+          bbox_dilation: 10,
+          bbox_crop_factor: 3.0,
+          sam_detection_hint: 'center-1',
+          sam_dilation: 0,
+          sam_threshold: 0.93,
+          sam_bbox_expansion: 0,
+          sam_mask_hint_threshold: 0.7,
+          sam_mask_hint_use_negative: 'False',
+          drop_size: 10,
+          bbox_detector: [detId, 0],
+          wildcard: '',
+          cycle: 1,
+        },
+      }
+      ref = [id, 0]
+      applied.push(kind)
+    }
+  }
+  return { nextId, imageRef: ref, applied }
+}
+
 export function buildImageGraph(o) {
   const {
     arch,
@@ -302,11 +483,15 @@ export function buildImageGraph(o) {
     denoise,
     controlnet,
     enhance = false,
+    clipSkip,
+    ipAdapter,
     ecosystem = [], // 勾选的生态 id（2026-11-11 新增）；空数组 = 一个都不挂
     identityPrompt = '', // 分镜短身份签名（2026-11-13）
   } = o
 
   const a = archDef(arch)
+  // 单文件 checkpoint 的参数模板（Juggernaut / NoobAI / Pony …），没有就是 null
+  const tune = checkpointTuning(modelFile)
   // initImageName 是解构出来的 const；FLUX.2 的参考图分支会「消费」掉它
   // （参考图进了 ReferenceLatent 就不能再当起始 latent），所以用可变副本。
   let bgImage = initImageName
@@ -336,10 +521,10 @@ function mossRefStrength(a) {
 
   const mossEditArch = a.editMode === 'mossEdit'
   const mossEditReady = mossEditArch && (refImages.length > 0 || Boolean(initImageName))
-  const stp = steps ?? (mossEditReady ? (a.editSteps ?? a.steps) : a.steps)
-  const cfgv = cfg ?? (mossEditReady ? (a.editCfg ?? a.cfg) : a.cfg)
-  const smp = sampler ?? (mossEditReady ? (a.editSampler ?? a.sampler) : a.sampler)
-  const sch = scheduler ?? (mossEditReady ? (a.editScheduler ?? a.scheduler) : a.scheduler)
+  const stp = steps ?? (mossEditReady ? (a.editSteps ?? a.steps) : (tune?.steps ?? a.steps))
+  const cfgv = cfg ?? (mossEditReady ? (a.editCfg ?? a.cfg) : (tune?.cfg ?? a.cfg))
+  const smp = sampler ?? (mossEditReady ? (a.editSampler ?? a.sampler) : (tune?.sampler ?? a.sampler))
+  const sch = scheduler ?? (mossEditReady ? (a.editScheduler ?? a.scheduler) : (tune?.scheduler ?? a.scheduler))
   const negativeText = a.negative
     ? negative || 'lowres, bad anatomy, bad hands, text, watermark, signature, worst quality'
     : ''
@@ -367,7 +552,48 @@ function mossRefStrength(a) {
   const c = addClip(graph, a.clip, nextId, modelFile)
   graph = c.graph
   nextId = Math.max(...Object.keys(graph).map(Number)) + 1
-  const clip = c.id || [String(ckptId), 1] // checkpoint 架构用自己的 CLIP
+  let clip = c.id || [String(ckptId), 1] // checkpoint 架构用自己的 CLIP
+  if (!Array.isArray(clip)) clip = [String(clip), 0]
+  // Clip Skip：SDXL 动漫系（NoobAI / Animagine / Pony…）社区惯例跳过最后一层
+  const clipSkipN = Number(clipSkip ?? tune?.clipSkip ?? 0)
+  if (clipSkipN > 0) {
+    const csId = String(nextId++)
+    graph[csId] = {
+      class_type: 'CLIPSetLastLayer',
+      inputs: { clip, stop_at_clip_layer: -Math.abs(Math.round(clipSkipN)) },
+    }
+    clip = [csId, 0]
+  }
+  // IPAdapter 身份锚（SDXL 参考图；2026-12-23）：UnifiedLoader 自动加载
+  // ipadapter/ip-adapter-plus_sdxl_vit-h 与 clip_vision/CLIP-ViT-H-14
+  if (ipAdapter?.imageName && arch === 'sdxl') {
+    const uniId = String(nextId++)
+    graph[uniId] = {
+      class_type: 'IPAdapterUnifiedLoader',
+      inputs: { model, preset: ipAdapter.preset || 'PLUS (high strength)' },
+    }
+    const cvId = String(nextId++)
+    graph[cvId] = { class_type: 'CLIPVisionLoader', inputs: { clip_name: ipAdapter.clipVision || IPADAPTER_CLIP } }
+    const imgId = String(nextId++)
+    graph[imgId] = { class_type: 'LoadImage', inputs: { image: ipAdapter.imageName } }
+    const iaId = String(nextId++)
+    graph[iaId] = {
+      class_type: 'IPAdapterAdvanced',
+      inputs: {
+        model: [uniId, 0],
+        ipadapter: [uniId, 1],
+        image: [imgId, 0],
+        weight: Number(ipAdapter.weight ?? 0.75),
+        weight_type: ipAdapter.weightType || 'linear',
+        combine_embeds: 'concat',
+        start_at: Number(ipAdapter.startAt ?? 0),
+        end_at: Number(ipAdapter.endAt ?? 1),
+        embeds_scaling: 'V only',
+        clip_vision: [cvId, 0],
+      },
+    }
+    model = [iaId, 0]
+  }
 
   // ---- 4. 提示词编码
   //
@@ -716,8 +942,8 @@ function mossRefStrength(a) {
     // 出图后放大 + 轻度锐化（enhance 开关，默认关）：链插在 VAEDecode 之后、SaveImage 之前，
     // 与架构无关；全链只留一个 SaveImage，收产物才不会拿到中间图。
     let saveRef = [decId, 0]
-    if (enhance) {
-      const ch = appendEnhanceChain(graph, nextId, saveRef)
+    {
+      const ch = appendPostChain(graph, nextId, saveRef, { enhance, arch, modelFile, model, clip, vae, posRef, negRef, seed, stp, cfgv, smp, sch, width, height })
       nextId = ch.nextId
       saveRef = ch.imageRef
     }
@@ -751,8 +977,8 @@ function mossRefStrength(a) {
     // 出图后放大 + 轻度锐化（enhance 开关，默认关）：链插在 VAEDecode 之后、SaveImage 之前，
     // 与架构无关；全链只留一个 SaveImage，收产物才不会拿到中间图。
     let saveRef = [decId, 0]
-    if (enhance) {
-      const ch = appendEnhanceChain(graph, nextId, saveRef)
+    {
+      const ch = appendPostChain(graph, nextId, saveRef, { enhance, arch, modelFile, model, clip, vae, posRef, negRef, seed, stp, cfgv, smp, sch, width, height })
       nextId = ch.nextId
       saveRef = ch.imageRef
     }

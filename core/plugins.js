@@ -53,9 +53,11 @@ export function guessType(fileName) {
   const n = String(fileName ?? '').replace(/\\/g, '/').split('/').pop() || ''
   if (!n) return ''
   if (/\.agent\.zip$/i.test(n)) return 'agent'
+  // ext 必须在通用 .umd.js（node）之前判：TYPE_PATTERNS.ext 里有 ext-*.umd.js 这种命名，
+  // 排在 node 后面会永远被 node 吞掉（测试抓出 ext-bar.umd.js 错判为 node）。
+  if (TYPE_PATTERNS.ext.test(n)) return 'ext'
   if (TYPE_PATTERNS.node.test(n)) return 'node'
   if (TYPE_PATTERNS.tool.test(n)) return 'tool'
-  if (TYPE_PATTERNS.ext.test(n)) return 'ext'
   // .md / .zip / .tar.gz 这些泛后缀：只有 skill 用
   if (/\.(md|markdown)$/i.test(n)) return 'skill'
   if (/\.(zip|tar|tar\.gz|tgz)$/i.test(n)) return 'skill'
@@ -64,6 +66,24 @@ export function guessType(fileName) {
 
 const MAX_FILE = 20 * 1024 * 1024
 const MAX_PROVIDER = 2 * 1024 * 1024
+
+/**
+ * Windows may briefly deny a directory rename while Defender/search indexing opens
+ * newly extracted files. Retry only transient sharing/permission errors; keep the
+ * final error intact so a real permission failure still reaches the UI.
+ */
+function renameWithRetrySync(from, to) {
+  const waitCell = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(from, to)
+      return
+    } catch (error) {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(error?.code) || attempt >= 4) throw error
+      Atomics.wait(waitCell, 0, 0, 25 * (attempt + 1))
+    }
+  }
+}
 
 /** 插件根目录：<数据根>/plugins。 */
 export function pluginsRoot(dataRoot) {
@@ -493,16 +513,16 @@ export function installFile(dataRoot, type, fileName, source, opts = {}) {
     if (fs.existsSync(dest)) {
       const bak = `${dest}.bak`
       try { fs.unlinkSync(bak) } catch { }
-      fs.renameSync(dest, bak)
+      renameWithRetrySync(dest, bak)
       try {
-        fs.renameSync(tmp, dest)
+        renameWithRetrySync(tmp, dest)
         fs.unlinkSync(bak)
       } catch (e) {
-        fs.renameSync(bak, dest) // 回滚
+        renameWithRetrySync(bak, dest) // 回滚
         throw e
       }
     } else {
-      fs.renameSync(tmp, dest)
+      renameWithRetrySync(tmp, dest)
     }
   } catch (e) {
     try { fs.unlinkSync(tmp) } catch { }
@@ -602,16 +622,16 @@ export function installZip(dataRoot, type, zipBuf, opts = {}) {
     const bak = `${dest}.bak`
     if (fs.existsSync(dest)) {
       try { fs.rmSync(bak, { recursive: true, force: true }) } catch { }
-      fs.renameSync(dest, bak)
+      renameWithRetrySync(dest, bak)
       try {
-        fs.renameSync(inner, dest)
+        renameWithRetrySync(inner, dest)
         fs.rmSync(bak, { recursive: true, force: true })
       } catch (e) {
-        fs.renameSync(bak, dest)
+        renameWithRetrySync(bak, dest)
         throw e
       }
     } else {
-      fs.renameSync(inner, dest)
+      renameWithRetrySync(inner, dest)
     }
   } finally {
     try { fs.rmSync(staging, { recursive: true, force: true }) } catch { }

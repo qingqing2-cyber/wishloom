@@ -51,7 +51,7 @@ test('选文件夹走主进程的 pickProjectRoot，并回填到输入框', () =
 test('建书请求把 root 一起交给 import:create', () => {
   assert.match(mode, /api\.importCreate\(\{[^}]*\broot\b[^}]*\}\)/s)
   // 主进程：透传给 createBookFromText，后者再把 root 交给 store.createProject
-  assert.match(main, /handle\('import:create', async \(payload\) => \{\s*const r = await importBook\.createBookFromText\(payload \|\| \{\}\)/)
+  assert.match(main, /handle\('import:create', async \(payload\) => \{[\s\S]{0,500}?importBook\.createBookFromText\(\{ \.\.\.\(payload \|\| \{\}\)/)
   assert.match(importBook, /export async function createBookFromText\(\{[^}]*\broot = ''[^}]*\} = \{\}\)/)
   assert.match(importBook, /store\.createProject\(\{[^}]*\broot: String\(root \|\| ''\)/s)
 })
@@ -69,5 +69,5 @@ test('建好之后的提示里带上所选位置（与新建小说一致）', ()
   // 实现是 `if (root) bits.push(...)`；「新开一本」那边是三元 `root ? \`...\``，
   // 两种都是「有位置才报」，都认。
   const okBody = mode.slice(mode.indexOf('okBtn.onclick = async () => {', mode.indexOf('function openImportHint')), mode.indexOf("$('#btn-imp-cancel').onclick = close"))
-  assert.match(okBody, /(?:if \(root\)[^\n]*|root \?)`[^`]*\$\{root\}`/)
+  assert.match(okBody, /放在 \$\{(?:rootShown|root)\}/)
 })

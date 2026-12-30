@@ -16,6 +16,8 @@ import { esc, svgAsImg } from './esc.js'
 import { sortProviders, sortLabels, sortLabelsBy, initialOf, pinyinInitial } from './sort.js'
 import { curFileOf, pickPending, makeCheckpoint, checkpointResume, ownedCheckpoint, RENDER_BATCH_KINDS } from './resume.js'
 import { mountBoard } from './board.js'
+import { mountCutStudio } from './cut-studio.js'
+import { createViewController } from './view-mode.js'
 import { createMarketView } from './market-ui.js'
 import { HOTKEY_DEFAULTS, resolveBindings } from './hotkeys.js'
 import { renderRich } from './rich.js'
@@ -33,7 +35,11 @@ import { bindAboutStorage } from './about-storage.js'
 import { bindExpertsCat } from './experts-ui.js'
 import { bindRemoteCat } from './remote-ui.js'
 import { agentImagePayload, createAgentImageComposer, releaseAgentImages, renderAgentImages } from './agent-image-input.js'
-import { editRouteOf, normalizeEditRoute } from '../core/edit-route.js'
+import { initComposerIcons, installComposerRefs, refreshComposerContext } from './composer-refs.js'
+// 语音输入（2026-12-25）：两个键（转文字 / 发语音）+ 历史气泡里的语音小卡。
+import { initVoiceInput, renderAgentAudio } from './voice-input.js'
+import { setTip } from './icons.js'
+import { editRouteOf, normalizeEditRoute, editRouteLabel, EDIT_ROUTES } from '../core/edit-route.js'
 
 /** 分组标记的显示名：★ 是「本地」组，'#' 是认不出首字母的杂项。 */
 const groupLabel = (init) => (init === '★' ? '本机' : init === '#' ? '其他' : init)
@@ -41,6 +47,12 @@ const groupLabel = (init) => (init === '★' ? '本机' : init === '#' ? '其他
 const state = {
   config: null,
   paths: null,
+  /** 中栏视图（2026-12-25）：'assets' 资产库 | 'board' 章板画布 | 'editor' 剪辑工作台。单一真相。 */
+  viewMode: 'assets',
+  /** 进剪辑工作台前是哪个视图：再点「剪辑台」/「返回」时回到它（不是固定回资产库）。 */
+  lastPanesView: 'assets',
+  /** 切走资产库时记下的滚动位置（元素被 hidden 后 Chromium 常把 scrollTop 抹 0）。 */
+  assetsScroll: 0,
   project: null,
   projects: [],
   styles: [],
@@ -137,6 +149,10 @@ const state = {
   reasoningMeta: null,
   /** 生图生态多选栏是否展开（2026-11-11）。不写 localStorage，跟折叠面板一致。 */
   ecoPanelOpen: false,
+  /** 多会话（2026-12-21）：会话清单摘要 / 当前活动会话 / 正在跑的会话 id */
+  sessions: [],
+  activeSessionId: '',
+  sessionRunning: [],
 }
 
 const $ = (sel) => document.querySelector(sel)
@@ -189,6 +205,9 @@ let paneState = null
  * 那时章板还没挂，调用点得能安全跳过。
  */
 let board = null
+/** 剪辑工作台实例（renderer/cut-studio.js，2026-12-25）与三态视图协调器（renderer/view-mode.js）。 */
+let cutStudio = null
+let viewCtl = null
 
 /** 中栏容器（各卡片的表单都往这里写）。 */
 function paneBody() {
@@ -303,10 +322,10 @@ function icon(name, size = 14) {
 // 没有「大纲」这一步：分镜直接吃每一章的正文，中间少一层转述，细节丢得少。
 // 台词 / 音频 / 字幕合成一张「台词」卡：三样东西都是同一批有台词的镜，
 // 分开三个标签只是让人来回切。现在卡面上分三段一起显示，按钮也全放同一个工具栏。
-const TABS = ['chapters', 'characters', 'script', 'lines', 'image', 'video', 'edit', 'suggest']
+const TABS = ['chapters', 'characters', 'script', 'lines', 'image', 'video', 'music', 'edit', 'suggest']
 const TAB_LABEL = {
   chapters: '章节', characters: '角色', script: '剧本', lines: '台词',
-  image: '图片', video: '视频', edit: '剪辑', suggest: '剪辑建议',
+  image: '图片', video: '视频', music: '音乐', edit: '剪辑', suggest: '剪辑建议',
 }
 
 // ==================================================================== 启动
@@ -456,13 +475,14 @@ function bindFocusFromCanvas() {
 
 /** 把各家通道的内置模型清单一次性拿到本地（没 key 也能点选）。 */
 async function loadBuiltinModels() {
-  const kinds = ['llm', 'image', 'video', 'tts']
+  const kinds = ['llm', 'image', 'video', 'tts', 'music']
   const out = {}
   const groups = state.config ? {
     llm: Object.keys(state.config.llm?.providers || {}),
     image: Object.keys(state.config.image?.providers || {}),
     video: Object.keys(state.config.video?.providers || {}),
     tts: Object.keys(state.config.tts?.providers || {}),
+    music: Object.keys(state.config.music?.providers || {}),
   } : {}
   // 以前是 4 个 kind × 每个 provider 串行 await，几十次 IPC 排队；
   // 这些调用彼此无关，并发发出去，谁先回来谁先落。
@@ -1196,6 +1216,13 @@ async function openProject(id) {
   // 都先把书架收起来 —— openProject 是所有入口的共同出口。
   hideShelf()
   state.project = r.data
+  void refreshComposerContext() // 换项目后立刻刷一次上下文环
+  // 多会话：换项目时把上一本的会话状态清掉，下面按新项目重新拉
+  state.activeSessionId = String(state.project?.agent?.activeSessionId || 'main')
+  state.sessions = []
+  state.sessionRunning = []
+  agentBusy = false
+  closeSessionMenu()
   // 子智能体按项目筛：换了项目就得重数，否则按钮上还是上一本的数字
   subAgentRef?.refresh?.()
   // 告诉主进程「现在打开的是这个项目」——本机 MCP 服务按项目建工具上下文，
@@ -1220,6 +1247,10 @@ async function openProject(id) {
   TAB_SCROLL.delete(state.project.id)
   const cardsBox = $('#cards')
   if (cardsBox) cardsBox.scrollTop = 0
+  // 多会话：拉会话清单 + 正在跑的会话；切回页面时把忙碌状态恢复出来
+  await loadSessions().catch(() => {})
+  agentBusy = isSessionBusy(currentSessionId())
+  syncSessionBar()
   // 拉一份「有多形态但还没拆身份锚」的统计：角色页靠它打角标，工具栏靠它出按钮。
   await refreshMigrateStats()
   // 这个项目上次是不是因为没额度停在半路？是就把暂停条摆出来。
@@ -1288,6 +1319,17 @@ async function refreshProject() {
   if (r.ok) state.project = r.data
   // 剪辑师的状态不在 project 顶层（省得每次重读整包），切到它时才单独拉一份
   if (isEditor()) await loadEditorState()
+  // 多会话：会话标题 / 条数 / 运行状态跟着刷新
+  if (!isEditor()) {
+    await loadSessions().catch(() => {})
+    // 历史里的附件路径以主进程 agentState 为准（那里是绝对路径）：
+    // project.json 存的是相对路径（项目搬家不断链），直接拿来渲染会让气泡里的图/语音 manju:// 取不到。
+    try {
+      const st = await api.agentState(state.project.id)
+      if (st?.ok !== false && st?.data) applyAgentState(st.data)
+    } catch { /* 拉不到就退回项目里那份 */ }
+  }
+  syncSessionBar()
   // 统计要跟着刷新，否则拆完之后「未拆脸」角标和工具栏按钮不会消失。
   // 放在 render* 之前 —— 它们要读 state.migrateStats。
   await refreshMigrateStats()
@@ -1662,7 +1704,8 @@ async function agentAct(kind, pendingId = '') {
   setAgentStatus(kind === 'approve' ? '正在做…' : '跳过这一步…', true)
   try {
     const a = apiFor()
-    const r = kind === 'approve' ? await a.approve(id, pendingId) : await a.skip(id, pendingId)
+    const sid = isEditor() ? '' : currentSessionId()
+    const r = kind === 'approve' ? await a.approve(id, pendingId, sid) : await a.skip(id, pendingId, sid)
     if (!r.ok) toast(r.error, 'error')
     // 版本对不上：主进程一个动作都没执行，把最新状态刷出来让人重新看那张卡。
     else if (r.data?.action === 'stale') toast(r.data.text || '这一步已经变了，刷新一下再点', 'warn')
@@ -1872,7 +1915,9 @@ let agentBusy = false
 let queuePumping = false
 
 function queueOf(who = state.who) {
-  return AGENT_QUEUE.filter((q) => q.who === who)
+  // 多会话：排队消息按「谁 + 哪条会话」分拣，切到别的会话不会把这边排的话发错地方。
+  const sid = who === 'editor' ? '' : currentSessionId()
+  return AGENT_QUEUE.filter((q) => q.who === who && (who === 'editor' || String(q.sessionId || '') === sid))
 }
 
 function queueRender() {
@@ -1882,7 +1927,7 @@ function queueRender() {
   if (stop) {
     stop.hidden = !agentBusy
     stop.disabled = !agentBusy
-    stop.textContent = '暂停'
+    setTip(stop, agentBusy ? '暂停这一轮（已经做好的章节、图都留着）' : '暂停')
   }
   const boxEl = $('#queue-box')
   const list = $('#queue-list')
@@ -2007,16 +2052,17 @@ async function queueSendNow(q) {
   appendMessage('user', q.text, '', null, q.images || [])
   queueRender()
   let busy = agentBusy
+  const sid = isEditor() ? '' : currentSessionId()
   if (!busy) {
     try {
-      busy = agentBusyOf(await (isEditor() ? api.editorBusy() : api.agentBusy(state.project?.id)))
+      busy = agentBusyOf(await (isEditor() ? api.editorBusy() : api.agentBusy(state.project?.id, sid)))
     } catch { /* 问不到就按本地状态 */ }
   }
   if (busy) {
     toast('打断当前这一轮，马上发…')
     try {
       const a = apiFor()
-      await (a.abort ? a.abort(state.project?.id, { silent: true }) : Promise.resolve({ ok: true }))
+      await (a.abort ? a.abort(state.project?.id, { silent: true, sessionId: sid }) : Promise.resolve({ ok: true }))
     } catch (e) {
       toast(String(e?.message || e), 'error')
     }
@@ -2024,7 +2070,7 @@ async function queueSendNow(q) {
     for (let i = 0; i < 50; i += 1) {
       let b = false
       try {
-        b = agentBusyOf(await (isEditor() ? api.editorBusy() : api.agentBusy(state.project?.id)))
+        b = agentBusyOf(await (isEditor() ? api.editorBusy() : api.agentBusy(state.project?.id, sid)))
       } catch { /* 问不到就继续等本地 pump */ }
       if (!b) break
       await new Promise((r) => setTimeout(r, 100))
@@ -2040,7 +2086,7 @@ async function queueSendNow(q) {
   if (ok) releaseAgentImages(q.images)
   if (!ok) {
     q.sending = false
-    const first = AGENT_QUEUE.findIndex((x) => x.who === q.who)
+    const first = AGENT_QUEUE.findIndex((x) => x.who === q.who && String(x.sessionId || '') === String(q.sessionId || ''))
     AGENT_QUEUE.splice(first < 0 ? AGENT_QUEUE.length : first, 0, q)
     queueRender()
   }
@@ -2050,7 +2096,7 @@ async function queueSendNow(q) {
 function queuePush(text, images = []) {
   const t = String(text || '').trim()
   if (!t && !images.length) return
-  AGENT_QUEUE.push({ who: state.who, text: t, images })
+  AGENT_QUEUE.push({ who: state.who, sessionId: isEditor() ? '' : currentSessionId(), text: t, images })
   queueRender()
 }
 
@@ -2069,7 +2115,8 @@ async function queuePump() {
       const ag = currentAgent()
       // 它停在「等你点头」上：先让人决定，别拿排队的话去盖住那个确认
       if (ag?.pending) break
-      const at = AGENT_QUEUE.findIndex((q) => q.who === state.who)
+      const sid = isEditor() ? '' : currentSessionId()
+      const at = AGENT_QUEUE.findIndex((q) => q.who === state.who && (state.who === 'editor' || String(q.sessionId || '') === sid))
       if (at < 0) break
       // 先出队再发：sendNow 会等到这一轮跑完，期间留在队列里会显示成「还在排队」，
       // 而 Agent 其实已经在处理它了。
@@ -2178,6 +2225,275 @@ async function loadEditorState() {
     state.editorState = null
   }
   return state.editorState
+}
+
+// ------------------------------------------------------------------ 多会话（2026-12-21）
+//
+// 排版：右栏头部下面一条「会话条」（当前会话名 + ＋新会话），点会话条弹出浮层列表。
+// 数据：活动会话仍然是 project.agent（根），其它会话存在 project.agent.sessions；
+// 切换 / 新建 / 删除都走主进程，返回该会话的完整 agentState，前端照着替换。
+
+function currentSessionId() {
+  if (isEditor()) return ''
+  return String(state.activeSessionId || state.project?.agent?.activeSessionId || 'main')
+}
+
+function sessionLabelOf(id) {
+  const hit = (state.sessions || []).find((s) => String(s.id) === String(id))
+  if (hit?.title) return hit.title
+  if (state.project?.agent?.activeSessionId && String(id) === String(state.project.agent.activeSessionId)) {
+    return state.project.agent.sessionTitle || '新会话'
+  }
+  return '新会话'
+}
+
+function isSessionBusy(id) {
+  return (state.sessionRunning || []).map(String).includes(String(id || ''))
+}
+
+function fmtSessTime(ms) {
+  const n = Number(ms) || 0
+  if (!n) return ''
+  const d = new Date(n)
+  const now = new Date()
+  const p = (x) => String(x).padStart(2, '0')
+  if (d.toDateString() === now.toDateString()) return `${p(d.getHours())}:${p(d.getMinutes())}`
+  return `${d.getMonth() + 1}-${p(d.getDate())}`
+}
+
+/** 把主进程返回的 agentState 应用到当前界面状态（切换 / 新建 / 删除后共用）。 */
+function applyAgentState(st) {
+  if (!st || !state.project) return
+  const cur = state.project.agent || {}
+  state.project.agent = {
+    ...cur,
+    history: Array.isArray(st.history) ? st.history : [],
+    pending: st.pending ?? null,
+    mode: st.mode ?? cur.mode,
+    draftTarget: st.draftTarget ?? cur.draftTarget,
+    progress: st.progress ?? null,
+    turns: st.turns ?? cur.turns,
+    sessionTitle: st.sessionTitle || '',
+    activeSessionId: st.activeSessionId || st.sessionId || cur.activeSessionId || 'main',
+  }
+  state.activeSessionId = String(st.sessionId || st.activeSessionId || state.project.agent.activeSessionId || 'main')
+  if (Array.isArray(st.sessions)) state.sessions = st.sessions
+  if (Array.isArray(st.running)) state.sessionRunning = st.running
+}
+
+function syncSessionBar() {
+  const bar = $('#sess-bar')
+  if (!bar) return
+  const show = Boolean(state.project) && !isEditor()
+  bar.hidden = !show
+  if (!show) { closeSessionMenu(); return }
+  const sid = currentSessionId()
+  const title = $('#sess-current-title')
+  if (title) title.textContent = sessionLabelOf(sid)
+  const busy = isSessionBusy(sid)
+  const pending = Boolean(currentAgent()?.pending)
+  const stEl = $('#sess-current-state')
+  if (stEl) {
+    stEl.textContent = busy ? '运行中' : pending ? '待确认' : ''
+    stEl.className = 'sess-state' + (busy ? ' run' : pending ? ' wait' : '')
+  }
+  const cur = $('#sess-current')
+  if (cur) {
+    cur.classList.toggle('busy', busy)
+    cur.setAttribute('aria-expanded', $('#sess-menu') && !$('#sess-menu').hidden ? 'true' : 'false')
+  }
+}
+
+function closeSessionMenu() {
+  const menu = $('#sess-menu')
+  if (menu) menu.hidden = true
+  const cur = $('#sess-current')
+  if (cur) cur.setAttribute('aria-expanded', 'false')
+}
+
+function renderSessionMenu() {
+  const menu = $('#sess-menu')
+  if (!menu) return
+  menu.innerHTML = ''
+  const list = Array.isArray(state.sessions) ? state.sessions : []
+  const activeId = currentSessionId()
+  const head = el('div', 'sess-menu-head')
+  head.appendChild(el('span', 'sess-menu-title', `会话（${list.length}）`))
+  menu.appendChild(head)
+  const box = el('div', 'sess-list')
+  for (const s of list) {
+    const running = isSessionBusy(s.id)
+    const row = el('div', `sess-item${String(s.id) === activeId ? ' active' : ''}${running ? ' running' : ''}`)
+    row.dataset.id = s.id
+    const dot = el('span', 'sess-dot' + (running ? ' run' : s.hasPending ? ' wait' : ''))
+    row.appendChild(dot)
+    const main = el('button', 'sess-main')
+    main.type = 'button'
+    main.title = s.preview ? `${s.title || '新会话'}\n${s.preview}` : (s.title || '新会话')
+    main.appendChild(el('span', 'sess-item-title', s.title || '新会话'))
+    const bits = []
+    if (running) bits.push('运行中')
+    else if (s.hasPending) bits.push('待确认')
+    if (s.messageCount) bits.push(`${s.messageCount} 条`)
+    if (s.updatedAt) bits.push(fmtSessTime(s.updatedAt))
+    main.appendChild(el('span', 'sess-item-meta', bits.join(' · ') || '空会话'))
+    main.onclick = () => { closeSessionMenu(); if (String(s.id) !== activeId) void switchAgentSession(s.id) }
+    row.appendChild(main)
+    const ren = el('button', 'sess-act', '改')
+    ren.type = 'button'
+    ren.title = '重命名这个会话'
+    ren.onclick = (e) => { e.stopPropagation(); void renameAgentSession(s.id, s.title) }
+    row.appendChild(ren)
+    const del = el('button', 'sess-act danger', '删')
+    del.type = 'button'
+    del.title = running ? '正在跑，先暂停再删' : '删除这个会话'
+    del.disabled = running
+    del.onclick = (e) => { e.stopPropagation(); void deleteAgentSession(s.id, s.title) }
+    row.appendChild(del)
+    box.appendChild(row)
+  }
+  menu.appendChild(box)
+}
+
+function toggleSessionMenu() {
+  const menu = $('#sess-menu')
+  if (!menu) return
+  if (menu.hidden) {
+    renderSessionMenu()
+    menu.hidden = false
+  } else {
+    menu.hidden = true
+  }
+  syncSessionBar()
+}
+
+/** 拉会话列表 + 正在跑的会话（打开项目 / 每轮结束 / 切会话后）。 */
+async function loadSessions() {
+  const id = state.project?.id
+  if (!id || isEditor()) {
+    state.sessions = []
+    state.sessionRunning = []
+    syncSessionBar()
+    return
+  }
+  try {
+    const r = await api.agentSessions(id)
+    if (r.ok && r.data) {
+      state.sessions = Array.isArray(r.data.sessions) ? r.data.sessions : []
+      state.activeSessionId = String(r.data.activeId || state.project?.agent?.activeSessionId || state.activeSessionId || 'main')
+      state.sessionRunning = Array.isArray(r.data.running) ? r.data.running : []
+    }
+  } catch { /* 拉不到保持现状 */ }
+  syncSessionBar()
+  if ($('#sess-menu') && !$('#sess-menu').hidden) renderSessionMenu()
+}
+
+let sessionsRefreshTimer = null
+function refreshSessionsSoon() {
+  clearTimeout(sessionsRefreshTimer)
+  sessionsRefreshTimer = setTimeout(() => { loadSessions().catch(() => {}) }, 350)
+}
+
+/** 切换会话：主进程把目标会话换到根上并返回完整状态。 */
+async function switchAgentSession(sid) {
+  const id = state.project?.id
+  const target = String(sid || '')
+  if (!id || !target || target === currentSessionId()) return
+  try {
+    const r = await api.agentSessionSwitch(id, target)
+    if (!r.ok) { toast(r.error || '切换会话失败', 'error'); return }
+    applyAgentState(r.data)
+    state.activeSessionId = target
+    AGENT_TRACE.length = 0
+    AGENT_TRACE_DONE.maker.length = 0
+    agentBusy = isSessionBusy(target)
+    const pending = Boolean(state.project?.agent?.pending)
+    setAgentStatus(agentBusy ? '正在工作…' : pending ? '等你点头' : '待命', agentBusy)
+    renderMessages()
+    queueRender()
+    syncSessionBar()
+    syncAgentMode()
+    loadSessions().catch(() => {})
+  } catch (e) {
+    toast(String(e?.message || e), 'error')
+  }
+}
+
+/** 新建会话：当前会话归档，换到一条空会话。 */
+async function newAgentSession() {
+  const id = state.project?.id
+  if (!id) return toast('先打开一个项目', 'warn')
+  if (isEditor()) return
+  try {
+    const r = await api.agentSessionNew(id, {})
+    if (!r.ok) { toast(r.error || '新建会话失败', 'error'); return }
+    applyAgentState(r.data)
+    AGENT_TRACE.length = 0
+    AGENT_TRACE_DONE.maker.length = 0
+    agentBusy = isSessionBusy(state.activeSessionId)
+    setAgentStatus('待命', false)
+    renderMessages()
+    queueRender()
+    syncSessionBar()
+    syncAgentMode()
+    toast('已开一个新会话', 'info')
+    try { $('#input')?.focus?.() } catch { /* 输入框可能不在 */ }
+    loadSessions().catch(() => {})
+  } catch (e) {
+    toast(String(e?.message || e), 'error')
+  }
+}
+
+async function renameAgentSession(sid, curTitle) {
+  const id = state.project?.id
+  if (!id) return
+  const next = await askText({ title: '重命名会话', desc: '只是改个名字，对话内容不变。', value: curTitle || '' })
+  if (next == null) return
+  const clean = String(next).trim()
+  if (!clean) return toast('名字不能为空', 'warn')
+  try {
+    const r = await api.agentSessionRename(id, sid, clean)
+    if (!r.ok) { toast(r.error || '改名失败', 'error'); return }
+    await loadSessions()
+    if (String(sid) === currentSessionId() && state.project?.agent) state.project.agent.sessionTitle = clean
+    syncSessionBar()
+    if ($('#sess-menu') && !$('#sess-menu').hidden) renderSessionMenu()
+  } catch (e) {
+    toast(String(e?.message || e), 'error')
+  }
+}
+
+async function deleteAgentSession(sid, title) {
+  const id = state.project?.id
+  if (!id) return
+  if (isSessionBusy(sid)) return toast('这个会话还在跑，先暂停再删', 'warn')
+  const wasActive = String(sid) === currentSessionId()
+  const ok = await askConfirm({
+    title: `删除会话「${title || '新会话'}」？`,
+    desc: '会删掉这条会话的全部对话记录；项目里的章节、角色、分镜、图片、视频、音乐一个都不动。删了找不回来。',
+    okText: '删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    const r = await api.agentSessionDelete(id, sid)
+    if (!r.ok) { toast(r.error || '删除失败', 'error'); return }
+    applyAgentState(r.data)
+    if (wasActive) {
+      AGENT_TRACE.length = 0
+      AGENT_TRACE_DONE.maker.length = 0
+      agentBusy = isSessionBusy(state.activeSessionId)
+      setAgentStatus(agentBusy ? '正在工作…' : (state.project?.agent?.pending ? '等你点头' : '待命'), agentBusy)
+      renderMessages()
+      queueRender()
+      syncAgentMode()
+    }
+    syncSessionBar()
+    loadSessions().catch(() => {})
+    toast('会话已删除', 'info')
+  } catch (e) {
+    toast(String(e?.message || e), 'error')
+  }
 }
 
 /**
@@ -2357,7 +2673,7 @@ function renderMessages() {
     if (it.group && it.items.length >= 2) box.appendChild(groupCard(it))
     else if (it.group) box.appendChild(stepCard(it.items[0]))
     else if (it.role === 'compact') box.appendChild(compactCard(it))
-    else if (it.role === 'user') box.appendChild(bubble('user', it.text || '', '', null, false, it.images || [], { at: it.at, ref: it.ref || '' }))
+    else if (it.role === 'user') box.appendChild(bubble('user', it.text || '', '', null, false, it.images || [], { at: it.at, ref: it.ref || '', audio: it.audio || null }))
     else
       box.appendChild(
         // 后面已经有人说过话 → 这条回复的选项早就选过了，画成禁用态
@@ -2501,9 +2817,9 @@ function syncWhoSwitch() {
       : '跟 Agent 说点什么…（Enter 发送，Shift+Enter 换行）'
   }
   const send = $('#btn-send')
-  if (send) send.textContent = isEditor() ? '交给剪辑师' : '交给 Agent'
+  if (send) setTip(send, isEditor() ? '交给剪辑师（Enter 发送）' : '交给 Agent（Enter 发送）')
   const clr = $('#btn-clear-chat')
-  if (clr) clr.title = isEditor() ? '清掉剪辑师的对话记录（成片和决定书都不动）' : '永久删掉这个项目的对话记录（会先问一次，删了找不回来）'
+  if (clr) setTip(clr, isEditor() ? '清掉剪辑师的对话记录（成片和决定书都不动）' : '永久删掉这个项目的对话记录（会先问一次，删了找不回来）')
 }
 
 function openWhoMenu() {
@@ -2660,8 +2976,13 @@ async function switchWho(who) {
   }
   state.who = next
   syncWhoSwitch()
-  setAgentStatus(next === 'editor' ? '剪辑师待命' : 'Agent 待命', false)
+  // 多会话：剪辑师只有一条对话（没有会话条），切回制作 Agent 时把当前会话的忙碌状态接上
+  agentBusy = next === 'editor' ? false : isSessionBusy(currentSessionId())
+  const pending = next !== 'editor' && Boolean(state.project?.agent?.pending)
+  setAgentStatus(next === 'editor' ? '剪辑师待命' : (agentBusy ? '正在工作…' : pending ? '等你点头' : 'Agent 待命'), agentBusy)
+  syncSessionBar()
   if (next === 'editor') await loadEditorState()
+  else loadSessions().catch(() => {})
   clearTrace()
   queueRender()
   renderMessages()
@@ -2734,6 +3055,9 @@ function bubble(role, text, thought, options, used = false, images = [], meta = 
   b.appendChild(body)
   const imageStrip = renderAgentImages(images, api.mediaUrl)
   if (imageStrip) b.appendChild(imageStrip)
+  // 语音消息：气泡里放一个可播放的小卡（历史里 path 走 manju://，刚发的用 dataBase64）
+  const audioStrip = renderAgentAudio(meta.audio, api.mediaUrl)
+  if (audioStrip) b.appendChild(audioStrip)
   const t = role === 'assistant' ? sanitizeAssistantText(thought).trim() : String(thought || '').trim()
   if (role === 'assistant' && t && t !== shown.trim()) {
     const line = el('div', 'bubble-thought')
@@ -2793,7 +3117,7 @@ function currentModelTag() {
 async function truncateHistoryAt(ref) {
   if (!state.project?.id || !ref || isEditor()) return false
   try {
-    const r = await api.agentTruncate(state.project.id, ref)
+    const r = await api.agentTruncate(state.project.id, ref, isEditor() ? '' : currentSessionId())
     if (r && r.ok === false) throw new Error(r.error || '回退失败')
   } catch (e) {
     toast(e?.message || '回退失败', 'error')
@@ -2924,6 +3248,7 @@ async function loadAgentTools() {
 /** Agent 每一步都从主进程推回来：界面上当场多一张卡，状态栏跟着走。 */
 let agentUnsub = null
 let agentImageComposer = null
+let composerRefs = null
 function bindAgentEvents() {
   if (agentUnsub || !api.onAgentEvent) return
   agentUnsub = api.onAgentEvent(async (e) => {
@@ -2936,6 +3261,32 @@ function bindAgentEvents() {
     if (fromEditor !== isEditor()) {
       if (e.type === 'need-confirm') toast(isEditor() ? '制作 Agent 在等你点头' : '剪辑师在等你点头', 'warn')
       return
+    }
+    // 多会话（2026-12-21）：事件带 sessionId。不是当前正在看的会话 → 不画进屏幕，
+    // 只更新会话列表里的「运行中 / 待确认」标记，切过去才看它的内容。
+    const evSid = String(e.sessionId || '')
+    if (!fromEditor && evSid) {
+      if (evSid !== currentSessionId()) {
+        if (e.type === 'thinking' || e.type === 'tool-pick') {
+          if (!isSessionBusy(evSid)) state.sessionRunning = [...(state.sessionRunning || []), evSid]
+          syncSessionBar()
+          refreshSessionsSoon()
+        } else if (e.type === 'idle' || e.type === 'reply' || e.type === 'aborted' || e.type === 'error') {
+          state.sessionRunning = (state.sessionRunning || []).filter((x) => String(x) !== evSid)
+          if (e.type === 'need-confirm') toast(`另一个会话在等你点头：${sessionLabelOf(evSid)}`, 'warn')
+          syncSessionBar()
+          refreshSessionsSoon()
+        } else if (e.type === 'need-confirm') {
+          toast(`另一个会话在等你点头：${sessionLabelOf(evSid)}`, 'warn')
+          refreshSessionsSoon()
+        }
+        return
+      }
+      // 当前会话：把运行中标记同步上（切走再切回来也能看到状态）
+      if (e.type === 'thinking' || e.type === 'tool-pick') {
+        if (!isSessionBusy(evSid)) state.sessionRunning = [...(state.sessionRunning || []), evSid]
+        syncSessionBar()
+      }
     }
     const box = $('#messages')
     if (!box) return
@@ -3076,6 +3427,9 @@ function bindAgentEvents() {
     }
     if (e.type === 'need-confirm') {
       setAgentStatus('等你点头', false)
+      state.sessionRunning = (state.sessionRunning || []).filter((x) => String(x) !== currentSessionId())
+      syncSessionBar()
+      refreshSessionsSoon()
       // 标签上留一条「等你点头」，点头之后它才会继续往下走
       settleThink()
       pushTrace({ key: 'wait', state: 'wait', kind: 'wait', text: '等你点头：它停在这儿了' })
@@ -3089,6 +3443,9 @@ function bindAgentEvents() {
       archiveTrace()
       appendMessage('assistant', e.text || '', e.thought, e.options)
       repaintTrace(box, lastReply(box))
+      state.sessionRunning = (state.sessionRunning || []).filter((x) => String(x) !== currentSessionId())
+      syncSessionBar()
+      refreshSessionsSoon()
       return
     }
     if (e.type === 'error') {
@@ -3111,6 +3468,9 @@ function bindAgentEvents() {
       // 若正卡在不理会中断的工具里，按钮就一直是灰的「正在停…」。
       agentBusy = false
       queueRender()
+      state.sessionRunning = (state.sessionRunning || []).filter((x) => String(x) !== currentSessionId())
+      syncSessionBar()
+      refreshSessionsSoon()
       return
     }
     if (e.type === 'idle') {
@@ -3123,6 +3483,9 @@ function bindAgentEvents() {
         setAgentStatus('待命', false)
         queueRender()
       }
+      state.sessionRunning = (state.sessionRunning || []).filter((x) => String(x) !== currentSessionId())
+      syncSessionBar()
+      refreshSessionsSoon()
       return
     }
     // 以后新加的 Agent 预设可能带新的事件类型：不要静默吞掉，至少让状态栏说一声
@@ -3166,6 +3529,7 @@ function renderTabs() {
   const stats = cardStats(p)
   const films = (p?.films ?? []).length
   const sugg = (p?.suggestions ?? p?.suggest ?? []).length
+  const music = (p?.music ?? []).length
   const info = {
     chapters: [stats.chapterTotal, `章节：共 ${stats.chapterTotal} 章，其中 ${stats.chapters} 章已导入正文`],
     characters: [stats.characters, `角色：${stats.characters} 个，${stats.charactersDone} 个视图齐`],
@@ -3173,6 +3537,7 @@ function renderTabs() {
     lines: [stats.lines, `台词：${stats.lines}/${stats.total} 镜有台词`],
     image: [stats.image, `图片：${stats.image}/${stats.total} 镜有图`],
     video: [stats.video, `视频：${stats.video}/${stats.total} 镜有视频`],
+    music: [music, `音乐：${music} 首已生成`],
     edit: [films, `剪辑：${films} 条成片`],
     suggest: [sugg, `剪辑建议：${sugg} 条`],
   }
@@ -3388,6 +3753,14 @@ function renderToolbar() {
     box.appendChild(el('span', 'hint', all.length
       ? `${all.length} 章 · 一章一集 · 点开卡片直接改正文；勾选几章再点「拆分镜」就一批一章地拆`
       : '导入一本 TXT 小说，我帮你切章（只切章、不调模型，秒出）'))
+    return
+  }
+
+  if (t === 'music') {
+    // 音乐是项目级资产，不跟章节走；这一页的「生成」面板就在卡片区最上面。
+    add('刷新列表', 'ghost', () => { refreshProject().catch(() => {}) })
+    add('刷新模型', 'ghost', () => refreshMusicModels())
+    box.appendChild(el('span', 'hint', '三家本机音乐模型：ACE-Step / YuE2 / MusicGen。生成一首就落进项目 music/，点播放器直接听'))
     return
   }
 
@@ -3710,6 +4083,12 @@ function renderToolbar() {
     if (editRouteOf(p, currentChapter()) === 'hyperframes') {
       all('HyperFrames 出片', 'primary', () => runHyperframes(), false)
       box.appendChild(el('span', 'hint', '本机直接渲染 MP4：字幕/花字/卡片/转场由 HTML 合成，无需打开剪映'))
+    } else if (editRouteOf(p, currentChapter()) === 'timeline') {
+      all('打开剪辑台', 'primary', () => {
+        if (!viewCtl?.setViewMode) { toast('剪辑台没有挂载（重启软件再试）', 'warn'); return }
+        viewCtl.setViewMode('editor').then(() => renderCards()).catch(() => {})
+      }, false)
+      box.appendChild(el('span', 'hint', '本剧集用内嵌剪辑台：时间线存在项目 edit/<章节>.timeline.json；剪辑师和你共用同一份数据与撤销栈，导剪映草稿在剪辑台右上角'))
     } else {
     all('导剪映草稿（推荐）', 'primary', () => exportJianyingDraft(), false, {
       title: '导出一个剪映草稿？',
@@ -4008,14 +4387,23 @@ function renderCards() {
 
   // 画布模式：中栏整块交给章板，卡片列表一条都不画（省得两边抢 DOM）。
   // 章板自己按 state.chapterId 载入对应那一章，所以切章只要走到这里就跟着变。
-  if (board?.mode) {
+  if (state.viewMode === 'board' || board?.mode) {
     board.applyMode()
     // 章板画不出来（数据坏/通道断）不能留一片空白：报一句，退回卡片列表。
     board.render().catch((e) => {
       toast(`章板画不出来：${e?.message || e}　已切回卡片列表`, 'error')
-      board.toggle()
-      renderCards()
+      if (viewCtl) viewCtl.setViewMode('assets').then(() => renderCards())
+      else { board.toggle(); renderCards() }
     })
+    return
+  }
+
+  // 剪辑工作台态（2026-12-25）：卡片列表一条都不画、不重建（保住滚动位置与选中），
+  // 让工作台自己检查是不是换了章 / 换了项目，换了就重载时间线工程。
+  if (state.viewMode === 'editor') {
+    board.applyMode()
+    cutStudio?.applyMode()
+    cutStudio?.sync?.()
     return
   }
 
@@ -4149,7 +4537,9 @@ function renderCards() {
       box.appendChild(emptyHint('还没有成片', {
         sub: editRouteOf(p, ch) === 'hyperframes'
           ? '本机直接渲染 MP4：字幕/花字/卡片/转场由 HTML 合成，无需打开剪映'
-          : '点上面那排「导剪映草稿（推荐）」：把这一章排成剪映时间线，在剪映里改转场、调色、花字，改完在剪映导出。',
+          : editRouteOf(p, ch) === 'timeline'
+            ? '点上面「打开剪辑台」：先一键铺轨，再自己剪或让剪辑师用 timeline_* 直接改；要交剪映草稿在剪辑台右上角导出。'
+            : '点上面那排「导剪映草稿（推荐）」：把这一章排成剪映时间线，在剪映里改转场、调色、花字，改完在剪映导出。',
       }))
       return
     }
@@ -4169,6 +4559,12 @@ function renderCards() {
     }
     // 最新的排在最前：最近跑的那个才是你想看的
     for (const plan of [...plans].reverse()) box.appendChild(bindPick(editPlanCard(plan), plan.id))
+    return
+  }
+
+  // 音乐页：项目级资产，不跟章节走；上面是生成面板，下面是已生成的音乐卡。
+  if (state.tab === 'music') {
+    box.appendChild(musicTabView(p))
     return
   }
 
@@ -4196,6 +4592,262 @@ function renderCards() {
   }
 
   for (const s of shots) box.appendChild(shotCard(s, state.tab))
+}
+
+// ---------------------------------------------------------------- 音乐页
+
+/** 三家音乐服务的在线状态 / 模型清单缓存（切到音乐页或设置页时异步刷新）。 */
+async function loadMusicProviders(force = false) {
+  if (!force && Array.isArray(state.musicProviders)) return state.musicProviders
+  try {
+    const r = await api.musicProviders()
+    if (r.ok && Array.isArray(r.data)) {
+      state.musicProviders = r.data
+      // 顺手把各家真实模型清单写回配置，设置页 / 手机端下拉就能选到
+      const patch = {}
+      for (const p of r.data) {
+        if (Array.isArray(p.models) && p.models.length) {
+          patch[p.id] = { models: p.models, ...(p.model ? {} : { model: p.models[0] }) }
+        }
+      }
+      if (Object.keys(patch).length) {
+        api.patchConfig({ music: { providers: patch } }).then(async (pr) => {
+          if (pr.ok) state.config = (await api.getConfig()).data
+        }).catch(() => {})
+      }
+    }
+  } catch { /* 探测失败按未加载处理 */ }
+  return state.musicProviders || []
+}
+
+function musicProviderLabel(id) {
+  const hit = (state.musicProviders || []).find((x) => x.id === id)
+  return hit?.label || state.config?.music?.providers?.[id]?.label || id
+}
+
+function fmtMusicTime(ms) {
+  const d = new Date(Number(ms) || Date.now())
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+/** 生成面板：通道 / 模型 / 描述 / 曲风 / 歌词 / 时长 → music:generate。 */
+function musicGeneratorPanel(p) {
+  const cfgMusic = state.config?.music || {}
+  const providers = (state.musicProviders?.length ? state.musicProviders : null)
+    || Object.entries(cfgMusic.providers || {}).map(([id, x]) => ({ id, label: x.label || id, model: x.model || '', models: x.models || [], online: false, supportsVocals: true }))
+  const sec = el('section', 'music-gen')
+  sec.appendChild(el('div', 'music-gen-head')).appendChild(el('b', null, '生成音乐'))
+  sec.querySelector('.music-gen-head').appendChild(el('span', 'hint', '本机模型，不联网、不花钱；生成一首约 30 秒到 2 分钟'))
+
+  const row1 = el('div', 'music-gen-row')
+  const provSel = el('select', 'mg-provider')
+  for (const x of providers) {
+    const o = el('option', null, `${x.label || x.id}${x.online ? '（在线）' : '（未启动）'}`)
+    o.value = x.id
+    if (x.id === (cfgMusic.active || providers[0]?.id)) o.selected = true
+    provSel.appendChild(o)
+  }
+  const modelSel = el('select', 'mg-model')
+  const durInp = el('input', 'mg-duration')
+  durInp.type = 'number'
+  durInp.min = '10'
+  durInp.max = '600'
+  durInp.value = String(cfgMusic.duration || 30)
+  const lab = (text, node) => { const l = el('label', 'mg-lab'); l.append(text, node); return l }
+  row1.append(lab('通道', provSel), lab('模型', modelSel), lab('时长（秒）', durInp))
+  sec.appendChild(row1)
+
+  const fillModels = () => {
+    const cur = providers.find((x) => x.id === provSel.value) || {}
+    const list = [...new Set([cur.model, ...(cur.models || [])].filter(Boolean))]
+    modelSel.innerHTML = ''
+    if (!list.length) {
+      const o = el('option', null, '自动（默认模型）')
+      o.value = ''
+      modelSel.appendChild(o)
+    } else {
+      for (const m of list) {
+        const o = el('option', null, m)
+        o.value = m
+        if (m === (cur.model || list[0])) o.selected = true
+        modelSel.appendChild(o)
+      }
+    }
+    const max = cur.maxDuration || 600
+    durInp.max = String(max)
+    durInp.title = cur.id === 'musicgen' ? 'MusicGen 最长 30 秒' : '10–600 秒'
+  }
+  fillModels()
+  provSel.onchange = fillModels
+  // 还没拿到在线状态：后台拉一次，回来把下拉的「在线/未启动」更新掉
+  if (!state.musicProviders) {
+    loadMusicProviders().then((list) => {
+      if (!list.length) return
+      // 用最新探测结果替换闭包里的 providers —— 否则模型清单还停留在旧的空数组
+      providers.splice(0, providers.length, ...list)
+      for (const o of [...provSel.options]) {
+        const x = list.find((y) => y.id === o.value)
+        if (x) o.textContent = `${x.label || x.id}${x.online ? '（在线）' : '（未启动）'}`
+      }
+      fillModels()
+    })
+  }
+
+  const promptTa = el('textarea', 'mg-prompt')
+  promptTa.rows = 2
+  promptTa.placeholder = '例：雨夜古风，琵琶与箫，忧伤舒缓，女声吟唱'
+  const lp = el('label', 'mg-field'); lp.append('音乐描述', promptTa)
+  sec.appendChild(lp)
+
+  const row2 = el('div', 'music-gen-row')
+  const styleInp = el('input', 'mg-style')
+  styleInp.placeholder = '例：Chinese indie pop, soft female vocal, 96 BPM, piano'
+  const ls = el('label', 'mg-field mg-half'); ls.append('曲风标签（可选）', styleInp)
+  const instWrap = el('label', 'mg-check')
+  const inst = el('input', 'mg-inst')
+  inst.type = 'checkbox'
+  instWrap.append(inst, ' 纯器乐（不要人声）')
+  row2.append(ls, instWrap)
+  sec.appendChild(row2)
+
+  const lyricsTa = el('textarea', 'mg-lyrics')
+  lyricsTa.rows = 3
+  lyricsTa.placeholder = '[Verse]\n...\n[Chorus]\n...'
+  const ll = el('label', 'mg-field'); ll.append('歌词（可选，留空让模型自己写）', lyricsTa)
+  sec.appendChild(ll)
+
+  const foot = el('div', 'music-gen-foot')
+  const go = el('button', 'btn primary mg-go', '生成音乐')
+  go.type = 'button'
+  const status = el('span', 'hint mg-status')
+  foot.append(go, status)
+  sec.appendChild(foot)
+
+  go.onclick = async () => {
+    const prompt = promptTa.value.trim()
+    const style = styleInp.value.trim()
+    if (!prompt && !style) { toast('先写一句音乐描述', 'warn'); promptTa.focus(); return }
+    const opts = {
+      providerId: provSel.value,
+      model: modelSel.value,
+      prompt,
+      style,
+      lyrics: lyricsTa.value,
+      duration: Number(durInp.value) || 30,
+      instrumental: inst.checked,
+    }
+    go.disabled = true
+    go.textContent = '生成中…'
+    status.textContent = '准备启动本地音乐服务…'
+    const off = api.onProgress((d) => { if (d?.phase === 'music' && d.message) status.textContent = d.message })
+    try {
+      const r = await api.musicGenerate(p.id, opts)
+      if (!r.ok) { status.textContent = r.error || '生成失败'; toast(r.error || '音乐生成失败', 'error'); return }
+      toast(`音乐好了：${r.data?.title || ''}`, 'info')
+      status.textContent = '已保存到资产库'
+      await refreshProject()
+    } catch (e) {
+      status.textContent = String(e?.message || e)
+      toast(`音乐生成失败：${e?.message || e}`, 'error')
+    } finally {
+      off?.()
+      go.disabled = false
+      go.textContent = '生成音乐'
+    }
+  }
+  return sec
+}
+
+/** 一首音乐一张卡：播放器 + 元信息 + 提示词/歌词/乐谱 + 下载/删除。 */
+function musicCard(item) {
+  const card = el('article', 'music-card')
+  card.dataset.id = item.id
+  const head = el('div', 'music-card-head')
+  head.appendChild(el('div', 'music-card-title', item.title || '未命名音乐'))
+  const metaBits = [
+    musicProviderLabel(item.providerId),
+    item.model || '',
+    item.duration ? `${item.duration} 秒` : '',
+    item.ext ? String(item.ext).toUpperCase() : '',
+    fmtMusicTime(item.createdAt),
+  ].filter(Boolean)
+  head.appendChild(el('div', 'music-card-meta', metaBits.join(' · ')))
+  card.appendChild(head)
+
+  const audio = document.createElement('audio')
+  audio.className = 'music-audio'
+  audio.controls = true
+  audio.preload = 'metadata'
+  audio.src = api.mediaUrl(absOf(item.file))
+  card.appendChild(audio)
+
+  if (item.prompt || item.style) {
+    const pr = el('div', 'music-card-prompt')
+    pr.textContent = [item.prompt, item.style].filter(Boolean).join('　｜　')
+    card.appendChild(pr)
+  }
+  const extraText = [item.lyrics ? `歌词：\n${item.lyrics}` : '', item.abc ? `乐谱（ABC）：\n${item.abc}` : ''].filter(Boolean).join('\n\n')
+  if (extraText) {
+    const det = document.createElement('details')
+    det.className = 'music-card-lyrics'
+    det.appendChild(el('summary', null, item.abc ? '歌词 / 乐谱' : '歌词'))
+    det.appendChild(el('pre', 'music-card-pre', extraText.slice(0, 6000)))
+    card.appendChild(det)
+  }
+
+  const acts = el('div', 'music-card-acts')
+  const dl = el('button', 'btn ghost mini', '下载')
+  dl.type = 'button'
+  dl.onclick = () => {
+    const a = document.createElement('a')
+    a.href = api.mediaUrl(absOf(item.file))
+    a.download = String(item.file || 'music').split('/').pop()
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  }
+  const del = el('button', 'btn ghost mini', '删除')
+  del.type = 'button'
+  del.onclick = async () => {
+    const yes = await askConfirm({ title: `删除「${item.title || '这首音乐'}」？`, desc: '会同时删掉项目 music/ 下的音频文件，删了找不回来。', okText: '删除', danger: true })
+    if (!yes) return
+    const r = await api.musicRemove(state.project.id, item.id)
+    if (!r.ok) { toast(r.error || '删除失败', 'error'); return }
+    toast('已删除', 'info')
+    await refreshProject()
+  }
+  acts.append(dl, del)
+  card.appendChild(acts)
+  return card
+}
+
+function musicTabView(p) {
+  const wrap = el('div', 'music-wrap')
+  wrap.appendChild(musicGeneratorPanel(p))
+  const items = Array.isArray(p.music) ? [...p.music].sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)) : []
+  if (!items.length) {
+    wrap.appendChild(emptyHint('还没有音乐', {
+      sub: '在上面写一句描述点「生成音乐」；或者让 Agent 用 music_generate 帮你出一首。生成的音乐会全部列在这里，可以直接播放、看歌词和乐谱。',
+      note: '三家本机模型：ACE-Step 1.5 XL（中文人声最快）、YuE2-3B（整曲人声质量最高）、MusicGen Large（纯器乐配乐，最长 30 秒）。',
+    }))
+    return wrap
+  }
+  const list = el('div', 'music-list')
+  for (const item of items) list.appendChild(musicCard(item))
+  wrap.appendChild(list)
+  return wrap
+}
+
+/** 刷新三家服务的在线状态与模型清单（工具栏 / 设置页共用）。 */
+async function refreshMusicModels() {
+  const list = await loadMusicProviders(true)
+  if (!list.length) { toast('没拿到音乐服务清单', 'warn'); return list }
+  const online = list.filter((x) => x.online).map((x) => x.label)
+  toast(online.length ? `在线：${online.join('、')}` : '三家音乐服务都没在跑（到设置 → 开发者 → 本地服务 启动）', online.length ? 'info' : 'warn')
+  if (state.tab === 'music') renderCards()
+  if (state.config) renderMusicSection(state.config)
+  return list
 }
 
 // ---------------------------------------------------------------- 章节卡
@@ -8238,10 +8890,10 @@ function editFlowBar(p, ch, shots) {
   const route = el('select', 'mini-select edit-route-select')
   route.title = '选择本剧集的剪辑路线'
   route.setAttribute('aria-label', '剪辑路线')
-  route.style.cssText = 'flex:0 0 126px;width:126px;margin-left:auto'
-  for (const [value, label] of [['jianying', '剪映草稿'], ['hyperframes', 'HyperFrames']]) {
-    const option = el('option', null, label)
-    option.value = value
+  route.style.cssText = 'flex:0 0 142px;width:142px;margin-left:auto'
+  for (const r of EDIT_ROUTES) {
+    const option = el('option', null, r.label)
+    option.value = r.id
     route.appendChild(option)
   }
   route.value = editRouteOf(p, ch)
@@ -8264,7 +8916,7 @@ async function setEditRoute(value) {
     if (!r?.ok) throw new Error(r?.error || '路线没有保存')
     if (state.project?.id === p.id) {
       await loadAgentTools()
-      toast(ch.editRoute === 'hyperframes' ? '本剧集已切到 HyperFrames' : '本剧集已切到剪映草稿')
+      toast(`本剧集已切到 ${editRouteLabel(ch.editRoute)}`)
     }
   } catch (error) {
     ch.editRoute = before
@@ -11424,6 +12076,8 @@ function openSettingsDrawer() {
   let last = 'general'
   try { last = localStorage.getItem('settingsCat') || 'general' } catch { /* 读不到就用通用 */ }
   setSettingsCat(last)
+  // 本地 whisper 装没装是环境事实，每次开抽屉都重查一遍（语音输入那块）
+  void paintVoiceSettings()
   refreshComfyStatus(true).catch(() => {})
   refreshLiveModels().catch(() => {})
   // 本机网关的路由组是用户随时在编的，进设置就当场上网关读一次（不吃缓存）
@@ -12606,11 +13260,11 @@ $('#modal-provider').onclick = (e) => { if (e.target && e.target.id === 'modal-p
     stopBtn.onclick = async () => {
       if (!agentBusy) return
       stopBtn.disabled = true
-      stopBtn.textContent = '正在停…'
+      setTip(stopBtn, '正在停…')
       setAgentStatus('正在停…', true)
       try {
         const a = apiFor()
-        const r = await (a.abort ? a.abort(state.project?.id) : Promise.resolve({ ok: true }))
+        const r = await (a.abort ? a.abort(state.project?.id, { sessionId: isEditor() ? '' : currentSessionId() }) : Promise.resolve({ ok: true }))
         if (r?.ok && r.data && r.data.stopped === false) {
           // 主进程那边其实没在跑（点慢了，或者那一轮刚好自己结束）。
           // 本地状态得跟着归位：否则按钮永远停在「正在停…」且一直 disabled，
@@ -12644,12 +13298,28 @@ $('#modal-provider').onclick = (e) => { if (e.target && e.target.id === 'modal-p
       }
     }
   }
+  initComposerIcons({ projectId: () => state.project?.id || '', sessionId: () => currentSessionId() })
   agentImageComposer ||= createAgentImageComposer({
     input: $('#input'),
     button: $('#agent-image-pick'),
     fileInput: $('#agent-image-files'),
     preview: $('#agent-image-preview'),
+    countEl: $('#composer-attach-count'),
+    bindPick: false, // 「+」现在弹出菜单，添加文件是菜单里的一项
     onError: (message) => toast(message, 'warn'),
+  })
+  composerRefs = installComposerRefs({
+    api, mode: 'drama', projectId: () => state.project?.id || '',
+    pickButton: $('#agent-image-pick'), menu: $('#composer-attach-menu'),
+    refsBox: $('#composer-refs'), fileInput: $('#agent-image-files'),
+    onError: (message) => toast(message, 'warn'),
+  })
+  // 两个语音键（2026-12-25）：录音与试听全在渲染层，转写走主进程（本地 whisper 优先）。
+  initVoiceInput({
+    api,
+    toast,
+    canSendAudio: () => !isEditor(),
+    sendAudio: (clip) => sendVoiceClip(clip),
   })
   $('#input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() }
@@ -12777,10 +13447,42 @@ $('#modal-provider').onclick = (e) => { if (e.target && e.target.id === 'modal-p
     goTab,
     renderCards,
     askText,
+    setViewMode: (m) => viewCtl.setViewMode(m),
     focusShot: (shotId) => focusFromCanvas({ projectId: state.project?.id, shotId, tab: 'script' }),
   })
   board.bind()
+
+  // 剪辑工作台（中栏第三视图，2026-12-25）：state.viewMode 单一真相（assets | board | editor），
+  // 协调器在 renderer/view-mode.js；工作台自身在 renderer/cut-studio.js。
+  cutStudio = mountCutStudio({
+    api,
+    state,
+    $,
+    el,
+    toast,
+    absOf,
+    curFileOf,
+    setViewMode: (m) => viewCtl.setViewMode(m),
+    confirm: askConfirm,
+    switchWho: (who) => switchWho(who),
+    isEditor: () => state.who === 'editor',
+  })
+  cutStudio.bind()
+  viewCtl = createViewController({
+    state,
+    board,
+    studio: cutStudio,
+    hooks: {
+      saveAssetsScroll: () => { try { state.assetsScroll = $('#cards')?.scrollTop ?? 0 } catch { /* ignore */ } },
+      restoreAssetsScroll: () => {
+        try {
+          requestAnimationFrame(() => { const c = $('#cards'); if (c) c.scrollTop = state.assetsScroll ?? 0 })
+        } catch { /* ignore */ }
+      },
+    },
+  })
   board.applyMode()
+  cutStudio.applyMode()
   bindModals()
   bindAgentEvents()
   // 能力卡先挂上：没打开项目时也要显示「目标 / 用量」这类跟项目无关的卡
@@ -12798,6 +13500,18 @@ $('#modal-provider').onclick = (e) => { if (e.target && e.target.id === 'modal-p
   loadPresets().then(() => syncWhoSwitch()).catch(() => {})
   syncWhoSwitch()
 
+  // 多会话：会话条（点开浮层列表 / ＋新会话 / 点外面收起 / Esc 收起）
+  const sessBtn = $('#sess-current')
+  if (sessBtn) sessBtn.onclick = (e) => { e.stopPropagation(); toggleSessionMenu() }
+  const sessNew = $('#btn-sess-new')
+  if (sessNew) sessNew.onclick = (e) => { e.stopPropagation(); closeSessionMenu(); void newAgentSession() }
+  document.addEventListener('click', (e) => {
+    const bar = $('#sess-bar')
+    if (bar && !bar.contains(e.target)) closeSessionMenu()
+  })
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSessionMenu() })
+  syncSessionBar()
+
   // 删记录：原来有两个按钮（「清空对话」在工具条、「清屏」在输入框旁）干的是
   // 同一件事的不同一半，容易点错。现在合成一个，放在原来「清屏」的位置：
   // 对话记录 + Agent 记着「做到哪了」的记录一起删，产物一个都不动。
@@ -12814,9 +13528,10 @@ $('#modal-provider').onclick = (e) => { if (e.target && e.target.id === 'modal-p
     if (!ok) return
     const r = await api.clearChat(state.project.id)
     if (!r.ok) return toast(r.error, 'error')
-    const rr = ed ? await api.editorReset(state.project.id) : await api.agentReset(state.project.id)
+    const rr = ed ? await api.editorReset(state.project.id) : await api.agentReset(state.project.id, currentSessionId())
     if (ed) await loadEditorState()
     await refreshProject()
+    if (!ed) loadSessions().catch(() => {})
     renderMessages()
     toast(rr?.ok === false ? `对话删了，Agent 的记录没清干净：${rr.error || ''}` : `删掉了 ${r.data?.removed ?? count} 条记录`)
   }
@@ -12975,7 +13690,8 @@ async function send() {
   const images = agentImageComposer?.take() || []
   const typed = input.value.trim()
   if (!typed && !images.length) return
-  const text = typed || '请查看我附上的图片，并根据图片内容回应。'
+  const refs = composerRefs?.takeRefs?.() || ''
+  const text = [typed, refs].filter(Boolean).join('\n\n') || '请查看我附上的图片，并根据图片内容回应。'
   input.value = ''
   // Agent 正忙：文字和图片一起排队，等这一轮跑完自动发出去（不打断它）
   if (agentBusy) {
@@ -12988,15 +13704,55 @@ async function send() {
 }
 
 /**
+ * 发送语音（2026-12-25）：把「输入框里已打的字 + 引用 + 这段语音」一起交给 Agent。
+ * 和文字发送共用 sendNow —— 忙时挡住、失败回填、状态栏这些不重写第二套。
+ * 返回 true 才关掉试听条；false 时保留录音，让人重试或取消。
+ */
+async function sendVoiceClip(clip) {
+  if (!state.project?.id) {
+    toast('先打开一个项目再发语音', 'warn')
+    return false
+  }
+  if (isEditor()) {
+    toast('剪辑师不支持直接发语音，请用「语音转文字」那个键', 'warn')
+    return false
+  }
+  if (agentBusy) {
+    toast('Agent 正在跑，等这一轮结束再发语音；急着说可以先转成文字排队', 'warn')
+    return false
+  }
+  const input = $('#input')
+  const typed = String(input?.value || '').trim()
+  const refs = composerRefs?.takeRefs?.() || ''
+  const text = [typed, refs].filter(Boolean).join('\n\n')
+  if (input) input.value = ''
+  const payload = {
+    dataBase64: clip.dataBase64,
+    mimeType: clip.mimeType || 'audio/wav',
+    name: clip.name || 'voice.wav',
+    durationSec: Number(clip.durationSec) || 0,
+  }
+  // 不 await 整轮跑完：这一轮可能跑好几分钟，等它结束才解锁麦克风太久。
+  // sendNow 自己负责忙碌态、状态栏、失败提示；这里先把忙碌立起来防连点。
+  agentBusy = true
+  queueRender()
+  void sendNow(text, true, [], payload)
+  return true
+}
+
+/**
  * 真正把一句话交给 Agent 并等它跑完。
  *
  * 拆出来的原因：排队消息要能复用它（queuePump），而且返回 true/false
  * 让队列知道这条发出去了没有 —— 发失败了就留在队列里，不能悄悄吞掉。
+ *
+ * audio（2026-12-25）：语音消息。主进程会落盘到 .agent/audio/，发请求时以
+ * input_audio 内容块交给模型（只该在模型原生支持音频输入时用）。
  */
-async function sendNow(text, echo = true, images = []) {
+async function sendNow(text, echo = true, images = [], audio = null) {
   // 队列里发出来的话也要有用户气泡；直接 submit 的那条已经在外面画过了，
   // 传 echo=false 避免出现两条一模一样的消息。
-  if (echo) appendMessage('user', text, '', null, images)
+  if (echo) appendMessage('user', text, '', null, images, audio ? { audio } : {})
   // 新一句话就是新的一步活：上一段已经做完的清单先收走，
   // 别让旧任务的 ☑ 一直挂在侧栏上。
   if (state.project?.id) {
@@ -13009,7 +13765,7 @@ async function sendNow(text, echo = true, images = []) {
 
   // 总梗概刚出来、章节卡还没出：这时候说话就是在对梗概提意见，直接改梗概。
   const cur = state.project
-  if (!images.length && cur && cur.novelSummary && !(cur.chapters || []).some((c) => chapterHasText(c))) {
+  if (!images.length && !audio && cur && cur.novelSummary && !(cur.chapters || []).some((c) => chapterHasText(c))) {
     await runNovelSummary(text)
     // 这条也走完了，排着的接着发（不然排队的话会卡在「改梗概」这一步后面不动）
     if (queueOf().length) void queuePump()
@@ -13034,13 +13790,15 @@ async function sendNow(text, echo = true, images = []) {
   // 界面上当场多一张卡；要花钱的动作它会停下等人点头。
   // 剪辑师走另一条 IPC（工具表不同），其余流程一模一样。
   const a = apiFor()
+  // 多会话：记住这句话发给哪条会话；跑到一半用户切走，收尾别把新会话的忙碌状态清掉。
+  const mySid = isEditor() ? '' : currentSessionId()
   agentBusy = true
   queueRender()
   setAgentStatus(isEditor() ? '剪辑师在想…' : '在想…', true)
   // 不在 try 里直接 return：那样 finally 后面的刷新和重画就整段跳过了
   let sent = true
   try {
-    const r = await a.send(state.project.id, text, agentImagePayload(images))
+    const r = await a.send(state.project.id, text, agentImagePayload(images), mySid, audio)
     if (!r.ok) {
       toast(r.error, 'error')
       sent = false
@@ -13049,10 +13807,12 @@ async function sendNow(text, echo = true, images = []) {
     toast(String(e?.message || e), 'error')
     sent = false
   } finally {
-    agentBusy = false
-    settleTrace()
-    setAgentStatus('待命', false)
-    queueRender()
+    if (isEditor() || currentSessionId() === mySid) {
+      agentBusy = false
+      settleTrace()
+      setAgentStatus('待命', false)
+      queueRender()
+    }
   }
   if (isEditor()) await loadEditorState()
   await refreshProject()
@@ -13758,6 +14518,77 @@ async function probeEfforts(kind) {
   }
 }
 
+/**
+ * 语音输入设置（2026-12-25）：转写完自动发送 + 云端转写通道 + 本地环境状态。
+ * 本地 whisper 能不能用是环境事实，所以每次打开设置抽屉都重查一次，不缓存。
+ */
+let voiceSettingsBound = false
+function bindVoiceSettings() {
+  const auto = $('#cfg-asr-autosend')
+  if (!auto) return
+  if (!voiceSettingsBound) {
+    voiceSettingsBound = true
+    auto.onchange = async (e) => {
+      await patchCfg({ asr: { autoSend: Boolean(e.target.checked) } }, '语音输入设置')
+    }
+    const skip = $('#cfg-asr-skippreview')
+    if (skip) {
+      skip.onchange = async (e) => {
+        await patchCfg({ asr: { skipPreview: Boolean(e.target.checked) } }, '语音输入设置')
+      }
+    }
+    for (const [id, key] of [['cfg-asr-cloud-base', 'baseUrl'], ['cfg-asr-cloud-key', 'apiKey'], ['cfg-asr-cloud-model', 'model']]) {
+      const input = $(`#${id}`)
+      if (!input) continue
+      input.onchange = async (e) => {
+        await patchCfg({ asr: { cloud: { [key]: String(e.target.value || '').trim() } } }, '语音输入设置')
+        void paintVoiceSettings()
+      }
+    }
+    $('#btn-asr-refresh')?.addEventListener('click', () => void paintVoiceSettings())
+  }
+  void paintVoiceSettings()
+}
+
+async function paintVoiceSettings() {
+  const auto = $('#cfg-asr-autosend')
+  if (!auto) return
+  const cfg = state.config?.asr || {}
+  auto.checked = cfg.autoSend === true
+  const skipBox = $('#cfg-asr-skippreview')
+  if (skipBox) skipBox.checked = cfg.skipPreview === true
+  const cloud = cfg.cloud || {}
+  const put = (id, v) => { const el = $(`#${id}`); if (el) el.value = String(v || '') }
+  put('cfg-asr-cloud-base', cloud.baseUrl)
+  put('cfg-asr-cloud-key', cloud.apiKey)
+  put('cfg-asr-cloud-model', cloud.model)
+  const box = $('#cfg-asr-status')
+  if (!box) return
+  box.textContent = '正在检查语音环境…'
+  try {
+    const r = await api.voiceStatus()
+    const d = r?.ok === false ? null : (r?.data || r)
+    if (!d) throw new Error(r?.error || '读不到语音状态')
+    const local = d.local || {}
+    const cl = d.cloud || {}
+    const localText = local.ok
+      ? '本地转写：可用（faster-whisper，CPU）'
+      : `本地转写：不可用（${(local.modelMissing || []).length ? `模型目录缺 ${local.modelMissing.join('、')}` : (local.pythonError ? `python：${String(local.pythonError).slice(0, 80)}` : '没找到 python / 模型目录')}）`
+    const cloudText = cl.ok ? `云端转写：已配置（${cl.model}）` : '云端转写：没配 Key（本地不可用时转不了文字）'
+    box.textContent = `${localText}\n${cloudText}`
+    auto.checked = Boolean(d.autoSend)
+    if (skipBox) skipBox.checked = Boolean(d.skipPreview)
+    // 折叠头摘要：一眼看出「本地/云端 + 两个开关」，不用每次展开
+    const sum = $('#fold-sum-voicein')
+    if (sum) {
+      sum.textContent = [local.ok ? '本地转写' : (cl.ok ? '云端转写' : '未配置'), d.autoSend ? '转完自动发' : '', d.skipPreview ? '录完直发' : '']
+        .filter(Boolean).join(' · ')
+    }
+  } catch (e) {
+    box.textContent = `语音环境读不到：${String(e?.message || e).slice(0, 120)}`
+  }
+}
+
 function bindSettings() {
   /**
    * 「测试连接」显示成一份实测报告，而不是一句「通了 / 失败」。
@@ -13993,6 +14824,9 @@ function bindSettings() {
   $('#cfg-transcribe-python').onchange = async (e) => {
     await patchCfg({ transcribe: { pythonPath: e.target.value.trim() } }, '转录设置')
   }
+
+  // 语音输入（2026-12-25）：输入框那两个语音键的设置
+  bindVoiceSettings()
 
   // 本地服务总控：全部启停 + 刷新 + 「启动时自动关闭」开关
   $('#btn-local-refresh').onclick = () => renderLocalServices()
@@ -14808,6 +15642,58 @@ function bindModals() {
   }
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close('#modal-quote') })
   wireBackdrop('#modal-quote')
+
+  // —— 增强提示词（2026-12-24，输入框右下角的 ✦，仿 WorkBuddy）
+  // 只改写输入框里那句话，填回来，不替他按发送 —— 发不发、改成什么样，最后由人看一眼定。
+  const enhBtn = $('#btn-enhance-prompt')
+  if (enhBtn) enhBtn.onclick = () => enhanceComposerPrompt(enhBtn, {
+    input: $('#input'),
+    projectId: state.project?.id || '',
+    mode: 'drama',
+  })
+}
+
+/**
+ * 把输入框里那句需求改写清楚，再填回输入框。
+ *
+ * 为什么用 execCommand('insertText') 而不是 `input.value = 新文本`：
+ * 直接赋值会清掉 textarea 自己的撤销栈，人不满意想 Ctrl+Z 退回原话就退不回去了
+ * —— 而他很可能就是想退回原话对比一下。
+ */
+async function enhanceComposerPrompt(btn, { input, projectId, mode }) {
+  if (!input || btn.disabled) return
+  const raw = String(input.value || '').trim()
+  if (!raw) {
+    toast('先写一句你要它做什么，再点「增强提示词」', 'warn')
+    input.focus()
+    return
+  }
+  if (!api?.enhancePrompt) return toast('这个版本没有增强提示词的接口', 'warn')
+  const label = btn.textContent
+  btn.disabled = true
+  btn.textContent = '✦ 正在改写…'
+  try {
+    const r = await api.enhancePrompt(projectId, raw, { mode })
+    if (!r?.ok) throw new Error(r?.error || '改写失败')
+    const text = String(r.data?.text || '').trim()
+    if (!text) throw new Error('模型没回内容，再点一次')
+    input.focus()
+    input.select()
+    let pasted = false
+    try {
+      pasted = document.execCommand('insertText', false, text)
+    } catch {
+      pasted = false
+    }
+    if (!pasted) input.value = text
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    toast('已改写这句（不满意按 Ctrl+Z 退回原话）', 'ok')
+  } catch (e) {
+    toast(String(e?.message || e), 'error')
+  } finally {
+    btn.disabled = false
+    btn.textContent = label
+  }
 }
 
 // ==================================================================== 引用卡片
@@ -15212,6 +16098,12 @@ function collectSettingsPatch() {
       rate: val('#cfg-rate') || c.tts.rate,
       providers: { [c.tts.active]: { apiKey: val('#cfg-tts-key'), appId: val('#cfg-tts-appid'), baseUrl: val('#cfg-tts-base'), model: val('#cfg-tts-model') } },
     },
+    // 音乐通道：只存选中的服务和模型；安装路径不在这里（在本地服务面板里按槽位存）。
+    music: {
+      active: c.music.active,
+      duration: Number(val('#cfg-music-duration')) || c.music.duration || 30,
+      providers: { [c.music.active]: { model: val('#cfg-music-model') } },
+    },
     // ffmpeg 路径：剪辑/转码/抽帧全指着它。留空 = 用软件自带的那份。
     // 以前这里没有这一项，界面上也没入口，等于「报错让你去设置里填，可设置里没有」。
     ffmpeg: { path: val('#cfg-ffmpeg-path') },
@@ -15314,7 +16206,8 @@ async function testFfmpegPath() {
  *  总览也默认收起（2026-11-09 用户要求）——
  *  它一展开就占掉设置页顶部一大块，而右侧那行摘要（文本 25 · 生图 8 · …）
  *  在收起状态已经能看全规模和分布，需要挑具体通道时再点开。 */
-const FOLD_OPEN = { overview: false, acct: false, llm: false, image: false, video: false, tts: false, edit: false, local: false }
+// voicein 默认展开（2026-12-25）：新加的语音输入设置，收着的话没人发现
+const FOLD_OPEN = { overview: false, acct: false, llm: false, image: false, video: false, tts: false, music: false, edit: false, local: false, voicein: true }
 
 function applyFold(kind) {
   const box = document.querySelector('.fold[data-fold="' + kind + '"]')
@@ -15519,7 +16412,14 @@ function mergeModelSources(kind, providerId, current) {
   // 设置页只剩两个，用户以为漏了。现在顺序：实时 → 手刷 → 内置，全部并集去重。
   // 下线的模型不靠这里剔：用户在「模型管理」里取消勾选（modelsPicked）才是
   // 显式意图；没勾过的都留着，选错了顶多报一次「服务商没这个模型」。
-  let list = [...new Set([...live, ...fetched, ...builtin].filter(Boolean))]
+  //
+  // 2026-12-24：本机网关（magpie）例外 —— 它的账本 + /v1/models 就是权威清单。
+  // 用户在 magpie 里删了供应商 / 删了模型，这里就不能再拿内置表并回来（否则永远删不掉）；
+  // 实时清单为空（网关没起 / 没探到）时才退回并集。
+  const liveAuthoritative = /^magpie($|-)/i.test(String(providerId || '')) && live.length > 0
+  let list = liveAuthoritative
+    ? [...new Set([...live, ...fetched].filter(Boolean))]
+    : [...new Set([...live, ...fetched, ...builtin].filter(Boolean))]
   // 2026-12-04：用户在自己建的「模型管理」里勾掉的模型不进下拉。
   // 没写过 modelsPicked 就是全都要 —— 老配置升级上来不会突然空掉。
   // 当前选中的值永远留住：勾掉一个正在用的模型不该让设置页显示成空。
@@ -15552,9 +16452,36 @@ async function refreshLiveModels(force = false) {
   const snap = await api.liveModels().catch(() => null)
   if (snap?.ok && snap.data) {
     state.modelLive = snap.data
+    liveModelsSig = liveSigOf(snap.data)
     renderSettings()
   }
   return r.ok ? r.data : null
+}
+
+/** 实时清单的指纹：内容没变就不重画（免得正在选模型时下拉被重建）。 */
+function liveSigOf(snap) {
+  return Object.keys(snap || {})
+    .sort()
+    .map((k) => `${k}=${(snap[k]?.ids || []).join(',')}|${JSON.stringify(snap[k]?.labels || {})}`)
+    .join('||')
+}
+let liveModelsUnsub = null
+let liveModelsSig = ''
+
+/**
+ * 主进程推来的实时清单（探活完 / magpie 账本变了）→ 更新本地快照；
+ * 设置页开着就重画一次，用户不用重启、也不用关掉设置再打开。
+ */
+function startLiveModelsFeed() {
+  if (liveModelsUnsub || !api.onLiveModels) return
+  liveModelsUnsub = api.onLiveModels((snap) => {
+    if (!snap || typeof snap !== 'object') return
+    const sig = liveSigOf(snap)
+    state.modelLive = snap
+    if (sig === liveModelsSig) return
+    liveModelsSig = sig
+    if ($('#drawer')?.classList.contains('show')) renderSettings()
+  })
 }
 
 /**
@@ -15602,6 +16529,7 @@ async function refreshMagpieLive(force = false) {
     const snap = await api.liveModels().catch(() => null)
     if (snap?.ok && snap.data) {
       state.modelLive = snap.data
+      liveModelsSig = liveSigOf(snap.data)
       const sig = magpieSig(state.modelLive)
       if (sig !== magpieLiveSig) {
         magpieLiveSig = sig
@@ -18543,6 +19471,7 @@ function renderSettings() {
   renderLlmSection(c)
   renderImageSection(c)
   renderTtsSection(c)
+  renderMusicSection(c)
   renderVideoSection(c)
   renderEditSection(c)
   $('#cfg-rate').value = c.tts.rate ?? ''
@@ -19591,15 +20520,11 @@ async function renderSkillCat() {
     return
   }
   const list = r.data || []
-  // 按名字 A-Z。后端返回的顺序是「目录扫描顺序」，随文件系统变 —— 71 个 Skill
-  // 摆在那里，用户找某一个只能靠肉眼从头扫。同名时按 dir 兜底，保证顺序稳定
-  // （localeCompare 加 'en' 才不会被系统语言排成别的顺序）。
-  list.sort((a, b) => {
-    const na = String(a.name || a.dir || '')
-    const nb = String(b.name || b.dir || '')
-    return na.localeCompare(nb, 'en', { sensitivity: 'base', numeric: true }) ||
-      String(a.dir || '').localeCompare(String(b.dir || ''), 'en', { sensitivity: 'base', numeric: true })
-  })
+  // 顺序交给后端：core/agent/skills.js 已经按「优先级 → 模式相关度 → 名字」排好，
+  // 界面只按分区重新分组。原来这里按名字 A-Z 重排，会把「设为优先」的那一个压回中间，
+  // 界面和 Agent 的 Skill 目录就对不上了（2026-12-24 加分区时改的）。
+  const cr = await api.skillCategories?.('drama').catch(() => null)
+  const categories = cr?.ok ? cr.data || [] : []
   if (st) st.textContent = list.length
     ? `${list.length} 个已安装${list.some((s) => s.enabled === false) ? `（${list.filter((s) => s.enabled === false).length} 个已停用）` : ''}`
     : '还没装 Skill'
@@ -19607,12 +20532,13 @@ async function renderSkillCat() {
     box.appendChild(el('div', 'ls-empty', 'skills/ 里一个 SKILL.md 都没有。点「安装 Skill」选一个 .md 或 Skill 包 .json。'))
     return
   }
-  // 两栏：通用 / 短剧专用。拖卡片换栏（renderer/skill-panes.js，与小说侧共用一份实现）。
+  // 两栏：通用 / 短剧专用；栏内再按种类分区（renderer/skill-panes.js，与小说侧共用一份实现）。
   skillPanesCtl = renderSkillPanes({
     box,
     list,
     mode: 'drama',
     api,
+    categories,
     reload: renderSkillCat,
     hooks: { toast, skillSwitch, askText, downloadText, onPick: paintSkillPickCount },
   })
@@ -21434,6 +22360,64 @@ function renderImageSection(c) {
   // 启停按钮同理：只有选中本地 ComfyUI 时才出现
   const comfyRow = $('#comfy-row')
   if (comfyRow) comfyRow.style.display = isComfy ? '' : 'none'
+  // 纯文字模式（2026-12-23）：就在生图通道下拉下面。
+  // 勾上后无论哪个流程传来的参考图/底图都在 generateImage 入口清掉，
+  // 范围可选「整个通道」或「仅当前模型」（后者写进 ignoreRefs[模型名]）。
+  const ignBox = $('#cfg-image-ignore-refs')
+  const ignScope = $('#cfg-image-ignore-scope')
+  if (ignBox && ignScope) {
+    const ir = p.ignoreRefs
+    const allOn = ir === true
+    const curOn = Boolean(ir && typeof ir === 'object' && p.model && ir[p.model] === true)
+    ignBox.checked = allOn || curOn
+    ignScope.value = allOn ? 'all' : 'model'
+    ignScope.disabled = !ignBox.checked
+    const saveIgnore = async (checked, scope) => {
+      let next
+      if (!checked) {
+        next = ir && typeof ir === 'object' && p.model ? { ...ir, [p.model]: false } : false
+      } else if (scope === 'all' || !p.model) {
+        next = true
+      } else {
+        next = { ...(ir && typeof ir === 'object' ? ir : {}), [p.model]: true }
+      }
+      await patchCfg({ image: { providers: { [c.image.active]: { ignoreRefs: next } } } }, '纯文字模式')
+      renderImageSection(state.config)
+    }
+    ignBox.onchange = () => {
+      ignScope.disabled = !ignBox.checked
+      void saveIgnore(ignBox.checked, ignScope.value)
+    }
+    ignScope.onchange = () => {
+      if (ignBox.checked) void saveIgnore(true, ignScope.value)
+    }
+  }
+  // 本地出图增强链（2026-12-23）：放大 / 修脸 / 修手 / USDU / IPAdapter，写进 image.providers.comfyui.post
+  const postRow = $('#cfg-image-post-row')
+  if (postRow) postRow.style.display = isComfy ? '' : 'none'
+  if (isComfy) {
+    const po = p.post && typeof p.post === 'object' ? p.post : {}
+    const bindPost = (sel, key) => {
+      const box = $(sel)
+      if (!box) return
+      box.checked = key === 'ipAdapter' ? po.ipAdapter !== false : Boolean(po[key])
+      box.onchange = async () => {
+        await patchCfg({ image: { providers: { [c.image.active]: { post: { [key]: Boolean(box.checked) } } } } }, '出图增强')
+      }
+    }
+    bindPost('#cfg-post-upscale', 'upscale')
+    bindPost('#cfg-post-face', 'face')
+    bindPost('#cfg-post-hand', 'hand')
+    bindPost('#cfg-post-usdu', 'usdu')
+    bindPost('#cfg-post-ipadapter', 'ipAdapter')
+    const by = $('#cfg-post-upscale-by')
+    if (by) {
+      by.value = String(Number(po.upscaleBy) > 0 ? Number(po.upscaleBy) : 2)
+      by.onchange = async () => {
+        await patchCfg({ image: { providers: { [c.image.active]: { post: { upscaleBy: Number(by.value) } } } } }, '出图放大倍数')
+      }
+    }
+  }
   fillModelSelect('#cfg-image-model', p.model, (state.builtinModels || {})['image:' + c.image.active], manualModelsFor('image', c.image.active), c.image.active, 'image')
   providerNote('#image-provider-note', p)
   renderModelList('image', c.image.active, p.model, manualModelsFor('image', c.image.active))
@@ -21816,6 +22800,83 @@ function renderEditSection(c) {
   $('#fold-sum-edit').textContent = p.ready
     ? `${block.model || p.models?.[0] || ''} · 每镜 ${block.frames ?? 3} 帧`
     : '未配 key'
+}
+
+/** 设置 → 媒体 → 音乐通道：选服务商 / 模型，看在线状态，测试当前通道。 */
+function renderMusicSection(c) {
+  const sel = $('#cfg-music-provider')
+  if (!sel) return
+  const m = c.music || {}
+  const providers = m.providers || {}
+  const active = m.active || Object.keys(providers)[0] || ''
+  const live = (id) => (state.musicProviders || []).find((x) => x.id === id)
+
+  sel.innerHTML = ''
+  for (const [id, p] of Object.entries(providers)) {
+    const st = live(id)
+    const o = el('option', null, `${p.label || id}${st ? (st.online ? '（在线）' : '（未启动）') : ''}`)
+    o.value = id
+    if (id === active) o.selected = true
+    sel.appendChild(o)
+  }
+  sel.onchange = async () => {
+    await patchCfg({ music: { active: sel.value } }, '音乐通道')
+    renderSettings()
+  }
+
+  const p = providers[active] || {}
+  const st = live(active)
+  const models = (st?.models?.length ? st.models : null) || p.models || (state.builtinModels || {})['music:' + active] || []
+  fillModelSelect('#cfg-music-model', p.model || models[0] || '', models, [], active, 'music')
+  const modelSel = $('#cfg-music-model')
+  if (modelSel) {
+    modelSel.onchange = async () => {
+      await patchCfg({ music: { providers: { [active]: { model: modelSel.value } } } }, '音乐模型')
+      renderMusicSection(state.config)
+    }
+  }
+
+  const note = $('#music-provider-note')
+  if (note) note.textContent = p.note || st?.note || ''
+  const dur = $('#cfg-music-duration')
+  if (dur) dur.value = String(m.duration ?? 30)
+  const sum = $('#fold-sum-music')
+  if (sum) sum.textContent = `${p.label || active} · ${modelSel?.value || p.model || '未选模型'}${st ? (st.online ? ' · 在线' : ' · 未运行') : ''}`
+
+  const dots = $('#music-provider-dots')
+  if (dots) {
+    dots.innerHTML = ''
+    for (const id of Object.keys(providers)) {
+      const one = live(id)
+      const dot = el('span', 'pdot' + (one?.online ? ' ok' : ''))
+      dot.title = `${providers[id]?.label || id} · ${one?.online ? '在线' : (one?.detail || '未运行')}`
+      dots.appendChild(dot)
+    }
+  }
+  const stEl = $('#music-status')
+  if (stEl) {
+    stEl.textContent = st
+      ? (st.online ? `在线 · ${st.models?.length || 0} 个模型可选` : (st.detail || '服务没跑'))
+      : '还没探测（点「刷新」）'
+  }
+  const testBtn = $('#btn-test-music')
+  if (testBtn) {
+    testBtn.onclick = async () => {
+      testBtn.disabled = true
+      const list = await loadMusicProviders(true)
+      testBtn.disabled = false
+      const one = list.find((x) => x.id === active)
+      toast(one?.online ? `「${one.label}」在线` : `「${p.label || active}」没在跑：到 开发者 → 本地服务 启动`, one?.online ? 'info' : 'warn')
+      if (state.config) renderMusicSection(state.config)
+    }
+  }
+  const refBtn = $('#btn-music-refresh')
+  if (refBtn) refBtn.onclick = () => refreshMusicModels()
+
+  // 第一次进设置页：后台探一次三家服务，回来把状态补上
+  if (!state.musicProviders) {
+    loadMusicProviders().then(() => { if (state.config) renderMusicSection(state.config) }).catch(() => {})
+  }
 }
 
 function renderTtsSection(c) {
@@ -22315,6 +23376,9 @@ async function start() {
     orderModels: (providerId, list) => orderModelsFor(providerId, list),
   })
   mountModelPickers()
+  // 实时模型清单 + magpie 账本监听：从启动就挂着，改路由 / 加删供应商当场生效，不用等进设置
+  startMagpieRoutesFeed()
+  startLiveModelsFeed()
   // 每个「模型管理」按钮：data-mp-manage="<kind>"，供应商取当前通道
   for (const b of document.querySelectorAll('[data-mp-manage]')) {
     const kind = b.dataset.mpManage

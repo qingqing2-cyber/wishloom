@@ -44,6 +44,7 @@ import * as updater from './core/main-updater.js'
 import { withLocalService as runLocalService, LOCAL_SERVICE_CHANNELS } from './core/main-local-service.js'
 import { installFileHandlers, safeName } from './core/main-files.js'
 import { installSettingsHandlers, mcpSync, mcpPort, mcpStop, applyNetProxy, bindSessionWindow } from './core/main-settings.js'
+import { installTimelineHandlers } from './core/main-timeline.js'
 // 手机连接（2026-12-20）：远程网关的 IPC 接线、启动恢复与退出收尾。
 // 手机上网关调的接口走下面 callChannelForRemote()，与界面共用同一批 handle 注册的函数。
 import { installRemoteHandlers, remoteSync, remoteStop } from './core/main-remote.js'
@@ -65,6 +66,7 @@ import * as writingStats from './core/writing-stats.js'
 import * as revisionDoc from './core/revision-doc.js'
 import * as novelDoc from './core/novel-doc.js'
 import * as novelFs from './core/novel-fs.js'
+import * as relationGraph from './core/relation-graph.js'
 // 小说模式这一轮新加的四块：章节蓝图、线索板、资料库、分工模型，
 // 外加提示词模板的可写层（project > user > 内置）
 import * as blueprint from './core/blueprint.js'
@@ -105,8 +107,12 @@ import * as film from './core/film.js'
 import * as editPlanner from './core/edit-planner.js'
 import * as editChannels from './core/edit-channels.js'
 import * as transcribe from './core/transcribe.js'
+import * as asrCore from './core/asr.js'
+import * as voiceAudioStore from './core/agent-audio.js'
 import * as localServices from './core/local-services.js'
 import * as localPaths from './core/local-paths.js'
+// 音乐通道（2026-12-21）：三家本机音乐模型 + 项目 music/ 资产。
+import * as music from './core/music.js'
 import * as subtitles from './core/subtitles.js'
 import * as vision from './core/vision.js'
 import * as mediaCheck from './core/media-check.js'
@@ -494,7 +500,8 @@ function guardWindowPermissions(sess) {
   try {
     if (!sess || guardedSessions.has(sess)) return
     guardedSessions.add(sess)
-    const allow = new Set(['clipboard-read', 'clipboard-sanitized-write'])
+    // media：输入框的语音输入要调 getUserMedia（麦克风）；不给这一项会被 Electron 直接拒掉。
+    const allow = new Set(['clipboard-read', 'clipboard-sanitized-write', 'media'])
     sess.setPermissionRequestHandler((_wc, permission, callback) => callback(allow.has(permission)))
     sess.setPermissionCheckHandler((_wc, permission) => allow.has(permission))
   } catch { /* 拿不到 session 就算了 */ }
@@ -1016,6 +1023,9 @@ app.whenReady().then(async () => {
   // 全都靠这一层落到 <userData>/prompts。少这一次注入，那些入口在安装版上必失败。
   promptLoader.setPromptRoots({ userDir: path.join(app.getPath('userData'), 'prompts') })
 
+  // 资料库改动自动增量同步向量索引（只对已建索引且空间匹配的书，未建索引的不偷偷烧 Key）
+  import('./core/library-index-sync.js').then((m) => m.initLibraryIndexSync()).catch(() => {})
+
   // 能力层（core/dsh-lite）：注册 13 个能力包。
   // 用动态 import 而不是顶部静态 import —— dsh-lite 的 bundle 会 import store.js，
   // 静态链一旦成环（store → dsh-lite → store）主进程直接起不来，
@@ -1508,7 +1518,8 @@ function sanitizeImageModels(cfg, persist = true) {
  */
 const CONFIG_PATCH_BLOCKS = new Set([
   'llm', 'writing', 'refCaps', 'image', 'video', 'tts', 'enhance', 'edit',
-  'transcribe', 'ffmpeg', 'concat', 'mcp', 'agent', 'modelTraits', 'modelLive',
+  // asr：语音输入的云端转写通道 + 转写后自动发送（2026-12-25 加；不加这一项设置页保存会被拒）
+  'asr', 'transcribe', 'ffmpeg', 'concat', 'mcp', 'agent', 'modelTraits', 'modelLive',
   'modelLiveNotes', 'ui', 'dev', 'net', 'personal', 'styles', 'comfyflash',
   'customServices', 'extraModels', 'retrieval', 'mgStyles', 'compress', 'magpie',
 ])
@@ -1657,6 +1668,18 @@ handle('expert:team', async (projectId) => {
 handle('expert:member', async (projectId, memberId) => {
   const runs = await import('./core/experts/runs.js')
   return runs.memberDetail(String(projectId || ''), String(memberId || ''))
+})
+// 暂停专家团成员的任务（2026-12-23）：传 member id 就停这位成员，
+// 传 run id 就停这一条，不传就停这个项目所有在跑的派活。
+// 同时 abortRunning 掐掉成员正在调的出图/出片/联网等长任务，不然工具收尾要等很久。
+handle('expert:abort', async (projectId, target = '') => {
+  const pid = String(projectId || '')
+  const runs = await import('./core/experts/runs.js')
+  const r = runs.abortRun(pid, target ? { member: String(target) } : {})
+  if (r.stopped) {
+    try { abortRunning(pid) } catch { /* 没有在跑的生成任务 */ }
+  }
+  return { ok: true, ...r }
 })
 
 handle('ui:titlebar', async (dark) => {
@@ -2423,6 +2446,56 @@ handle('prompt:reload', async (id) => {
   return promptLoader.reloadPromptCache()
 })
 
+/**
+ * 增强提示词（2026-12-24，仿 WorkBuddy 输入框右下角那个 ✦）。
+ *
+ * 语义只有一条：把用户输入框里那句话改写清楚，填回输入框，**不替他发出去**。
+ * 所以这里不写库、不跑工具链、不进 Agent 的对话历史 —— 它就是一次单纯的改写。
+ * 带上项目现状是为了把「把第三章改一下」这种话落到具体对象上（哪一章、哪一镜、哪张卡），
+ * 但不替用户决定风格、也不替他决定要不要花钱生成：拿不准的地方改写成「先问我一次」。
+ */
+handle('prompt:enhance', async (id, text, opts = {}) => {
+  const raw = String(text ?? '').trim()
+  if (!raw) throw new Error('先写一句你要它做什么，再点增强')
+  withPromptRoots(id)
+  const { buildMessages, cleanEnhanced, capEnhanced } = await import('./core/prompt-enhance.js')
+  const want = String(opts?.mode || '')
+  let mode = want === 'drama' || want === 'novel' ? want : ''
+  let context = String(opts?.context || '').trim()
+  const p = id ? store.readProject(id) : null
+  if (p && !mode) mode = modes.normalizeMode(p.mode) === 'novel' ? 'novel' : 'drama'
+  if (p && !context) {
+    const chapters = Array.isArray(p.chapters) ? p.chapters : []
+    const shots = Array.isArray(p.shots) ? p.shots : []
+    const chars = Array.isArray(p.characters) ? p.characters : []
+    const bits = [`《${p.title || '未命名'}》`]
+    bits.push(mode === 'novel' ? `${chapters.length} 章` : `${shots.length} 镜`)
+    if (chars.length) bits.push(`角色 ${chars.length} 个：${chars.slice(0, 8).map((c) => c.name).join('、')}${chars.length > 8 ? ' 等' : ''}`)
+    if (mode === 'novel') {
+      const withText = chapters.filter((c) => c.hasText || c.text || (Number(c.chars) || 0) > 0).slice(-3).map((c) => c.name)
+      if (withText.length) bits.push(`已有正文的最近章节：${withText.join(' → ')}`)
+      const prog = p.agent?.progress || {}
+      const note = String(prog.note || prog.task || '').trim()
+      if (note) bits.push(`当前进度：${note.slice(0, 120)}`)
+    } else if (p.stage) {
+      bits.push(`阶段 ${p.stage}`)
+    }
+    context = bits.join('｜')
+  }
+  const builtin = buildMessages({ raw, context, mode: mode || 'novel' })
+  const spec = promptLoader.overlay('promptEnhance', builtin, { text: raw, context, mode: mode || 'novel' })
+  const r = await llm.chat({
+    messages: [
+      { role: 'system', content: spec.system },
+      { role: 'user', content: spec.user },
+    ],
+    llm: store.resolveLlm(),
+  })
+  const out = capEnhanced(cleanEnhanced(r?.text))
+  if (!out) throw new Error('模型没回内容，再点一次；还不行就在设置里换一个更稳的模型通道')
+  return { text: out, chars: out.length, mode: mode || 'novel', warning: spec.overlayWarning || '' }
+})
+
 /* ---- 分工模型 ---- */
 handle('routing:read', async (id) => (id ? routing.readRouting(id) : routing.emptyRouting()))
 handle('routing:write', async (id, patch) => routing.writeRouting(id, patch ?? {}))
@@ -2614,6 +2687,21 @@ handle('novel:syncCharacters', async (id, characters) => {
   novelFs.ensureLayout(pid)
   novelFs.writeCharacters(pid, Array.isArray(characters) ? characters : [])
   return { ok: true, count: Array.isArray(characters) ? characters.length : 0 }
+})
+
+/**
+ * 角色关系网（2026-12-25）：读 / 存整张图（project.json 的 relationGraph）。
+ * 存的是画布整份（节点坐标 + 关系边）；主进程只做归一与落盘，不掺 UI 逻辑。
+ */
+handle('relationGraph:get', async (id) => {
+  const pid = String(id || '')
+  if (!pid) throw new Error('没给项目 id')
+  return relationGraph.readRelationGraph(pid)
+})
+handle('relationGraph:save', async (id, graph) => {
+  const pid = String(id || '')
+  if (!pid) throw new Error('没给项目 id')
+  return relationGraph.saveRelationGraph(pid, graph || {})
 })
 
 /**
@@ -3500,6 +3588,18 @@ handle('flow:audios', async (id, shotIds, opts) => {
   // 同上：批量配音原来没有进度回传。
   return runAbortable((signal) => flow.generateAudios(id, shotIds, { ...(opts ?? {}), signal, onProgress: emit }))
 })
+// ------------------------------------------------------------ 音乐通道
+// 三家本机音乐服务走 LOCAL_SERVICE_CHANNELS['music:generate'] 自动启停；
+// 列表 / 模型清单是只读的，不碰本地服务。
+handle('music:providers', async () => music.listProviders())
+handle('music:models', async (id) => music.listModels(String(id || '')))
+handle('music:generate', async (projectId, opts = {}) => {
+  const emit = (o) => { try { win?.webContents.send('progress', o) } catch { /* 窗口没了 */ } }
+  return runAbortable((signal) => music.generate({ ...(opts || {}), projectId, onProgress: emit, signal }))
+})
+handle('music:list', async (projectId) => music.listMusic(projectId))
+handle('music:remove', async (projectId, id) => music.removeMusic(projectId, id))
+
 handle('flow:chat', async (id, text) => flow.sendChat(id, text))
 handle('flow:clearChat', async (id) => flow.clearChat(id))
 
@@ -3599,12 +3699,24 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   // 原来是一个全局 agentBusy：小说模式在写、转到短剧模式想同时拆镜，会被
   // 「Agent 正在做上一步」挡住 —— 两个项目本来就是两份 project.json，互不覆盖。
   // 用户 m39729 明确要「两个模式的 agent 分别同时工作」，所以按项目隔离。
-  const agentRuns = new Map() // projectId -> AbortController
-  const guarded = async (id, fn, onStart) => {
+  // 多会话（2026-12-21）：同一项目可以同时开多条会话，各自独立跑。
+  // 运行记录按「项目 + 会话」隔离：A 会话在跑时，切到 B 会话发消息不会被「正在做上一步」挡住；
+  // 同一个会话里连发两条才会被挡。事件带 sessionId，界面只把当前会话的事件画到屏幕上。
+  const agentRuns = new Map() // `${projectId}::${sessionId}` -> { projectId, sessionId, ac }
+  const runKey = (pid, sid) => `${String(pid || '')}::${String(sid || '')}`
+  const runsOf = (pid) => [...agentRuns.values()].filter((r) => r.projectId === String(pid || ''))
+  const resolveSid = async (id, sessionId) => {
+    const sid = String(sessionId || '')
+    if (sid) return sid
+    try { return await (await getAgent()).agentActiveSession(id) } catch { return 'main' }
+  }
+  const emitFor = (id, sid) => (o) => agentEmit(id, { ...(o || {}), sessionId: (o && o.sessionId) || sid })
+  const guarded = async (id, sid, fn, onStart) => {
     const pid = String(id || '')
+    const key = runKey(pid, sid)
     agentNotificationGate.clear(pid)
-    if (agentRuns.has(pid)) {
-      const e = new Error('这个项目的 Agent 正在做上一步，等它做完再说话')
+    if (agentRuns.has(key)) {
+      const e = new Error('这个会话的 Agent 正在做上一步，等它做完再说话（也可以切到别的会话继续）')
       // 拒掉的调用没真正开跑：runOnce 据此不推 idle（推了界面会以为正在跑的那轮结束了）。
       e.code = 'AGENT_BUSY'
       throw e
@@ -3612,7 +3724,7 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
     // 新的一轮从干净的取消标记开始（上一轮点过暂停会把它置位）。只清本项目。
     try { flow.resetSoftCancel(pid) } catch { /* flow 还没加载 */ }
     const ac = new AbortController()
-    agentRuns.set(pid, ac)
+    agentRuns.set(key, { projectId: pid, sessionId: String(sid || ''), ac })
     try { onStart?.() } catch { /* 标记失败不影响开跑 */ }
     const sig = ac.signal
     try {
@@ -3622,10 +3734,36 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
       if (sig.aborted) return { action: 'aborted', text: '已暂停' }
       throw e
     } finally {
-      if (agentRuns.get(pid) === ac) agentRuns.delete(pid)
+      const cur = agentRuns.get(key)
+      if (cur && cur.ac === ac) agentRuns.delete(key)
     }
   }
-  handle('flow:agentState', async (id) => (await getAgent()).agentState(id))
+  handle('flow:agentState', async (id, sessionId = '') => {
+    const st = await (await getAgent()).agentState(id, String(sessionId || ''))
+    // 顺手带上正在跑的会话 id，界面一进来就能把暂停按钮 / 会话条状态摆对
+    return { ...st, running: runsOf(id).map((r) => r.sessionId) }
+  })
+  // 会话清单（按最近更新排）+ 正在跑的会话 id；切换/新建/重命名/删除见下。
+  handle('flow:agentSessions', async (id) => {
+    const list = await (await getAgent()).agentSessions(id)
+    return { ...list, running: runsOf(id).map((r) => r.sessionId) }
+  })
+  handle('flow:agentSessionNew', async (id, opts = {}) => {
+    await (await getAgent()).agentSessionNew(id, { title: String(opts?.title || '') })
+    return (await getAgent()).agentState(id)
+  })
+  handle('flow:agentSessionSwitch', async (id, sessionId) => {
+    await (await getAgent()).agentSessionSwitch(id, String(sessionId || ''))
+    return (await getAgent()).agentState(id)
+  })
+  handle('flow:agentSessionRename', async (id, sessionId, title) =>
+    (await getAgent()).agentSessionRename(id, String(sessionId || ''), title))
+  handle('flow:agentSessionDelete', async (id, sessionId) => {
+    const sid = String(sessionId || '')
+    if (agentRuns.has(runKey(id, sid))) throw new Error('这个会话还在跑，先暂停再删')
+    await (await getAgent()).agentSessionDelete(id, sid)
+    return (await getAgent()).agentState(id)
+  })
   // 2026-12-09（用户 m41136「展开还是看不到原对话」）：早先压缩是**删掉**原文、只留摘要，
   // 那些对话在 history 里已经没有了，但 `.agent-compact.json` 的每块里还存着 original。
   // 界面展开时要能把它读出来，所以开一个只读口子。
@@ -3634,6 +3772,67 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
     const b = compact.expand(String(id || ''), String(blockId || ''))
     if (!b) throw new Error('没有这一块压缩记录')
     return b
+  })
+  // 上下文用量环（2026-12-24）：对话框右下角那个环，悬停显示「X% · A / B 上下文已使用」，
+  // 点开弹出五类占比 + 可拖动的上下文容量滑杆。按当前会话的历史 + 当前文本通道的窗口估算，
+  // 不假装精确到 token。
+  const contextUsageOf = async (id, sessionId = '') => {
+    const { estimateContextUsage, contextUsageLabel, contextWindowLabel } = await import('./core/context-usage.js')
+    const { windowRangeOf } = await import('./core/context-window.js')
+    const agent = await getAgent()
+    const sid = String(sessionId || '')
+    const st = sid ? await agent.withSession(sid, () => agent.readAgentState(id)) : await agent.readAgentState(id)
+    const cfg = store.loadConfig()
+    // 用这一轮真正会用的那条通道：会话选过的 providerId 优先，没选过才用全局默认。
+    // 不然界面上切了模型、环还按另一个通道的窗口算（用户 2026-12-24：「我选的有 1M」）。
+    const llm = store.resolveLlm(cfg, String(st?.providerId || ''))
+    const catalogChars = (await import('./core/agent/tools.js')).toolCatalog({
+      mode: st?.mode === 'novel' ? 'novel' : 'drama',
+    }).length
+    const u = estimateContextUsage({
+      history: st?.history || [],
+      llm,
+      catalogChars,
+      systemChars: 5000,
+    })
+    const cs = compact.status(String(id || ''))
+    // parts 是给「点环弹出的明细浮层」用的五类占比；label / windowLabel 是悬停与底栏文案；
+    // range 给滑杆定 min / max / step。
+    return {
+      ...u,
+      label: contextUsageLabel(u),
+      windowLabel: contextWindowLabel(u),
+      range: windowRangeOf(llm),
+      compactCount: Number(cs?.count) || 0,
+      model: llm?.model || '',
+      providerId: llm?.providerId || '',
+      providerLabel: llm?.label || '',
+    }
+  }
+  handle('agent:contextUsage', async (id, sessionId = '') => contextUsageOf(id, sessionId))
+  // 浮层底部滑杆（2026-12-24）：调当前文本通道的 contextWindow，和设置页「上下文窗口」同一个字段。
+  // 落盘后立刻回一份新的用量估算，界面不用再猜。
+  handle('agent:setContextWindow', async (id, value, sessionId = '') => {
+    const n = Math.round(Number(value))
+    if (!Number.isFinite(n) || n < 4096 || n > 20000000) throw new Error('上下文容量要在 4096 到 20000000 之间')
+    const cur = store.loadConfig()
+    const sid = String(sessionId || '')
+    const agent = await getAgent()
+    const st = sid ? await agent.withSession(sid, () => agent.readAgentState(id)) : await agent.readAgentState(id)
+    const llm = store.resolveLlm(cur, String(st?.providerId || ''))
+    const pid = String(llm.providerId || '')
+    if (!pid || !cur?.llm?.providers?.[pid]) throw new Error('没有找到当前文本模型通道')
+    const p = cur.llm.providers[pid]
+    const model = String(llm.model || '')
+    if (model) {
+      // 按模型记住（换模型不串档）。通道级 contextWindow / context / numCtx 保留给「整个通道都是这个窗口」的用法。
+      p.modelContext = { ...(p.modelContext || {}), [model]: n }
+    } else {
+      const { context: _c, numCtx: _n, ...rest } = p
+      cur.llm.providers[pid] = { ...rest, contextWindow: n }
+    }
+    store.saveConfig(cur)
+    return contextUsageOf(id, sessionId)
   })
   handle('flow:agentLog', async (id) => {
     const dir = path.join(store.projectPath(id), '.agent')
@@ -3655,56 +3854,61 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
    * 看着就是卡死了。所以主进程一退出这一轮就主动推 idle，前端立刻归位，
    * 不必等 IPC 那条长连接自己走完。
    */
-  const runOnce = async (id, fn) => {
+  const runOnce = async (id, sid, fn) => {
     let started = false
     try {
-      return await guarded(id, fn, () => { started = true })
+      return await guarded(id, sid, fn, () => { started = true })
     } finally {
       // 被「正在做上一步」挡回去的调用根本没开跑 —— 不能推 idle：
       // 那会让界面以为正在跑的那一轮结束了（agentBusy 被清成 false、排队失效、下一条又被挡）。
       // 2026-12-20 用户报障：主对话还在跑，发消息却弹「正在做上一步」+ 队列不收。
       if (started) {
         try {
-          agentEmit(id, { type: 'idle', at: Date.now() })
+          agentEmit(id, { type: 'idle', sessionId: sid, at: Date.now() })
         } catch {
           /* 窗口没了 */
         }
       }
     }
   }
-  handle('flow:agentSend', async (id, text, images = []) => {
+  handle('flow:agentSend', async (id, text, images = [], sessionId = '', audio = null) => {
     // 让这一轮生成吃「这本书」的提示词覆盖层：项目层 > 我的全局 > 内置。
     // 放在这里是因为主进程没有「当前项目」这个状态，而这次调用的 id 就是它。
     withPromptRoots(id)
-    return runOnce(id, async (signal) =>
-      (await getAgent()).agentSend(id, text, { signal, images, onEvent: (o) => agentEmit(id, o) }))
+    const sid = await resolveSid(id, sessionId)
+    return runOnce(id, sid, async (signal) =>
+      (await getAgent()).agentSend(id, text, { signal, images, audio, sessionId: sid, onEvent: emitFor(id, sid) }))
   })
   // pendingId 是「你点的是哪一张卡」：同一个项目可能同时开在两个窗口里，
   // 不校验的话会把另一个窗口没看过的动作放行。见 core/agent/index.js 的 agentApprove。
   // 放行后这一轮还要继续跑工具/拼提示词：和 agentSend 一样先切到这本书的提示词层。
-  handle('flow:agentApprove', async (id, pendingId) => {
+  handle('flow:agentApprove', async (id, pendingId, sessionId = '') => {
     withPromptRoots(id)
-    return runOnce(id, async (signal) =>
-      (await getAgent()).agentApprove(id, { signal, pendingId: String(pendingId || ''), onEvent: (o) => agentEmit(id, o) }))
+    const sid = await resolveSid(id, sessionId)
+    return runOnce(id, sid, async (signal) =>
+      (await getAgent()).agentApprove(id, { signal, pendingId: String(pendingId || ''), sessionId: sid, onEvent: emitFor(id, sid) }))
   })
-  handle('flow:agentSkip', async (id, pendingId) => {
+  handle('flow:agentSkip', async (id, pendingId, sessionId = '') => {
     withPromptRoots(id)
-    return runOnce(id, async (signal) =>
-      (await getAgent()).agentSkip(id, { signal, pendingId: String(pendingId || ''), onEvent: (o) => agentEmit(id, o) }))
+    const sid = await resolveSid(id, sessionId)
+    return runOnce(id, sid, async (signal) =>
+      (await getAgent()).agentSkip(id, { signal, pendingId: String(pendingId || ''), sessionId: sid, onEvent: emitFor(id, sid) }))
   })
-  // 暂停：断掉当前这轮。没在跑就什么都不做（不是错误 —— 按钮点慢了很正常）。
+  // 暂停：断掉指定（默认活动）会话这一轮。没在跑就什么都不做（不是错误 —— 按钮点慢了很正常）。
   handle('flow:agentAbort', async (id, opts) => {
-    const ac = agentRuns.get(String(id || ''))
-    if (!ac) return { stopped: false, note: '这个项目现在没有在跑的活' }
-    ac.abort()
+    const pid = String(id || '')
+    const wantSid = String(opts?.sessionId || '')
+    const sid = wantSid || await resolveSid(pid, '')
+    const run = agentRuns.get(runKey(pid, sid)) || (!wantSid && runsOf(pid).length === 1 ? runsOf(pid)[0] : null)
+    if (!run) return { stopped: false, note: '这个会话现在没有在跑的活' }
+    run.ac.abort()
     // 这一轮里如果有出图/出片/配音的调用，也一起断（用户 2026-12-07：点暂停就要当场停）。
-    // 只断这个项目的：另一个模式的 Agent 还在跑（用户 m39805）。
-    abortRunning(id)
+    abortRunning(pid)
     // 队列里的「立即发送」也会走这里，但它不是用户按暂停：
     // silent=true 时不推 aborted 事件，免得对话里多出一张「人按了暂停」的卡。
     if (!opts?.silent) {
       try {
-        agentEmit(id, { type: 'aborted', text: '已暂停', at: Date.now() })
+        agentEmit(id, { type: 'aborted', text: '已暂停', at: Date.now(), sessionId: run.sessionId })
       } catch {
         /* 窗口没了 */
       }
@@ -3712,14 +3916,29 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
     return { stopped: true }
   })
   // 界面重开时要能问一句「现在是不是在跑」，否则按钮的显隐只能靠猜。
-  // 不传 id = 有没有任何项目在跑（老调用方兼容）；传 id = 只看这一个项目。
-  handle('flow:agentBusy', async (id) => ({
-    busy: id ? agentRuns.has(String(id)) : agentRuns.size > 0,
-  }))
+  // 传 sessionId = 只看这一条会话；传 id 不传 sessionId = 这个项目在跑的所有会话；
+  // 什么都不传 = 所有项目在跑的会话（老调用方兼容）。
+  handle('flow:agentBusy', async (id, sessionId = '') => {
+    const pid = String(id || '')
+    const sid = String(sessionId || '')
+    if (pid && sid) {
+      const busy = agentRuns.has(runKey(pid, sid))
+      return { busy, running: busy ? [sid] : [] }
+    }
+    const running = pid ? runsOf(pid).map((r) => r.sessionId) : [...agentRuns.values()].map((r) => r.sessionId)
+    return { busy: running.length > 0, running }
+  })
   handle('flow:agentSetMode', async (id, mode) => (await getAgent()).agentSetMode(id, mode))
   handle('flow:agentSetDraftTarget', async (id, v) => (await getAgent()).agentSetDraftTarget(id, v))
-  handle('flow:agentReset', async (id) => (await getAgent()).agentReset(id))
-  handle('flow:agentTruncate', async (id, beforeRef) => (await getAgent()).agentTruncate(id, beforeRef))
+  handle('flow:agentReset', async (id, sessionId = '') => {
+    const sid = await resolveSid(id, sessionId)
+    if (agentRuns.has(runKey(id, sid))) throw new Error('这个会话还在跑，先暂停再删记录')
+    return (await getAgent()).agentReset(id, sid)
+  })
+  handle('flow:agentTruncate', async (id, beforeRef, sessionId = '') => {
+    const sid = await resolveSid(id, sessionId)
+    return (await getAgent()).agentTruncate(id, beforeRef, sid)
+  })
 
   // ---------------- 子智能体（subagent）只读界面 ----------------
   // 主对话用 dsh_subagent_spawn 派出的子任务会落盘到 <dataRoot>/subagents/<id>.json。
@@ -3819,6 +4038,19 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
     return r
   })
 
+  /**
+   * 清除已经结束的子任务（2026-12-24 用户要求：子智能体多了列表很碍事）。
+   * 只删「已做完 / 失败 / 已停止 / 已中断」的记录；正在跑、排队、等你确认的不动。
+   */
+  handle('agent:subtasksClear', async (projectId) => {
+    const { getBundle } = await import('./core/dsh-lite/registry.js')
+    const b = getBundle('subagent')
+    if (!b?.api?.clearFinished) throw new Error('子任务能力没注册上，清不了')
+    const r = b.api.clearFinished(String(projectId || ''))
+    if (r && r.ok === false) throw new Error(r.summary || '清除失败')
+    return r
+  })
+
   handle('agent:subtasks', async (projectId) => {
     const dir = subtaskDir()
     let names = []
@@ -3903,7 +4135,7 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
 
   // 事件走同一条 IPC 通道，但带 who:'editor'，前端按人分栏显示。
   const emitEditor = (id, o) => {
-    const ev = { ...o, who: 'editor', at: Date.now() }
+    const ev = { ...o, who: 'editor', projectId: o.projectId || id, at: Date.now() }
     agentNotificationGate.handle(ev, id)
     try {
       win?.webContents.send('agent:event', ev)
@@ -4060,6 +4292,9 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
 {
   const getMcp = async () => await import('./core/mcp/servers.js')
   handle('mcp:list', async (mode) => (await getMcp()).listServers(mode || ''))
+  // 注意：'mcp:port' 的 handler 在 core/main-settings.js（返回端口数字，界面按 Number(p.data) 用）。
+  // 这里不要再注册一遍 —— 重复 handle 会让主进程启动时抛 uncaughtException，
+  // 后面 installSettingsHandlers 的其余通道（含 cap:list）全部注册不上。
   // 设置界面用：多带一份 resolved（这台服务的命令现在会翻成哪个真实路径、缺什么）
   handle('mcp:listDetailed', async (mode) => (await getMcp()).listServersDetailed(mode || ''))
   handle('mcp:addToonflow', async () => (await getMcp()).addToonflow())
@@ -4224,7 +4459,38 @@ handle('models:fetch', async (kind, providerId) => {
  */
 /** 哪些模型免费（账号型渠道）。界面用它给模型下拉标「（免费）」后缀。 */
 handle('models:free', async () => accountChannels.allFreeModels())
-handle('models:probeLive', async (opts) => modelLive.probeModels(opts || {}))
+/** 把最新的实时清单快照推给窗口：设置页 / 模型下拉靠它自动刷新（不用重启）。 */
+function broadcastLiveModels() {
+  try {
+    win?.webContents.send('models:live', modelLive.liveSnapshot())
+  } catch { /* 窗口没开就算了，下次打开会重新读快照 */ }
+}
+/**
+ * 本机网关（magpie）账本一变：把 magpie 这一家所有通道强制重探一遍，再广播快照。
+ * 用户改路由 / 加减供应商后不用重启，设置页和模型下拉当场变。
+ * 串行排队，避免连续保存触发多轮并发探测。
+ */
+let magpieProbeChain = Promise.resolve()
+function probeMagpieNow() {
+  magpieProbeChain = magpieProbeChain
+    .then(async () => {
+      const cfg = store.loadConfig()
+      for (const k of ['llm', 'image', 'video']) {
+        const ids = Object.keys(cfg?.[k]?.providers || {}).filter((id) => /^magpie($|-)/i.test(id))
+        for (const pid of ids) {
+          await modelLive.probeModels({ force: true, kind: k, providerId: pid }).catch(() => null)
+        }
+      }
+      broadcastLiveModels()
+    })
+    .catch(() => {})
+  return magpieProbeChain
+}
+handle('models:probeLive', async (opts) => {
+  const r = await modelLive.probeModels(opts || {})
+  broadcastLiveModels()
+  return r
+})
 /** 实时清单的快照，界面取模型列表时优先用它。 */
 handle('models:liveSnapshot', async () => modelLive.liveSnapshot())
 
@@ -4243,6 +4509,10 @@ magpieBridge.watchGroups(() => {
       image: magpieBridge.groupsFor('image').groups?.map((g) => ({ id: g.key, name: g.name })) || [],
     })
   } catch { /* 窗口没开也照旧盯着，下次打开再读一次 */ }
+  // 账本一变就重探 magpie 的所有通道并把新清单推给界面（2026-12-24）：
+  // 改路由 / 加删供应商不用重启。隔 1.5 秒再补探一次 —— 网关自己重读账本可能慢半拍。
+  setTimeout(() => { void probeMagpieNow() }, 350)
+  setTimeout(() => { void probeMagpieNow() }, 1600)
 })
 handle('video:test', async (providerId) => video.testVideo(providerId))
 
@@ -4507,6 +4777,31 @@ handle('transcribe:shot', async (id, shotId, opts) => {
     lines: aligned.lines,
     unmatched: aligned.unmatched,
     persisted: Boolean(opts?.persist),
+  }
+})
+
+// ------------------------------------------------------------ 语音输入（2026-12-25）
+/** 「转文字」键的状态：本地 whisper 通不通、云端转写配没配、转写完是否自动发送。 */
+handle('voice:status', async () => asrCore.asrStatus())
+/**
+ * 把输入框录的 WAV 转成文字（本地优先、云端兜底，见 core/asr.js）。
+ * payload: { dataBase64, mimeType?, name?, language? } → { text, via, ms, localError?, durationSec, autoSend }
+ */
+handle('voice:transcribe', async (payload = {}) => {
+  const encoded = String(payload?.dataBase64 || '')
+  if (!encoded || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) throw new Error('语音数据无效，请重新录一次')
+  if (encoded.length > Math.ceil((16 * 1024 * 1024 * 4) / 3) + 8) throw new Error('语音太长（超过 16 MB），录短一点')
+  const bytes = Buffer.from(encoded, 'base64')
+  const probe = voiceAudioStore.probeWav(bytes)
+  if (!probe) throw new Error('语音格式不对：只接受 WAV 录音，请重新录一次')
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'manju-voice-'))
+  try {
+    const wav = path.join(tmpDir, 'voice.wav')
+    await fs.writeFile(wav, bytes)
+    const r = await asrCore.transcribeAudio(wav, { language: payload?.language || undefined })
+    return { ...r, durationSec: probe.durationSec, autoSend: asrCore.asrConfig().autoSend }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
   }
 })
 
@@ -4808,6 +5103,16 @@ handle('audio:dataUrl', async (file) => {
 // 1079 行、四十多个通道，是 main.js 里最大的一块 —— 搬走之后这里只剩接线。
 // 注意：它需要 assertSafeOpenPath / safeExternalUrl / safeName 与安装根目录，
 // 这几个仍在本文件里（前两个是安全边界，越少人碰越好），通过参数传进去。
+// 剪辑工作台 · 时间线（2026-12-25）：内核在 core/timeline，UI 与剪辑师 Agent 共用同一 TimelineService。
+installTimelineHandlers({
+  handle,
+  onBroadcast: (payload) => {
+    for (const w of BrowserWindow.getAllWindows()) {
+      try { w.webContents.send('timeline:changed', payload) } catch { /* 窗口没了 */ }
+    }
+  },
+})
+
 installSettingsHandlers({
   handle,
   getWin: () => win,

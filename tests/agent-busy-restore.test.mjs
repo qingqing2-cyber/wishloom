@@ -31,20 +31,21 @@ function sliceFunction(src, name) {
   return src.slice(start, end + 2)
 }
 
-test('preload 把项目 id 传给 flow:agentBusy，主进程仍兼容无参调用', () => {
-  assert.match(preloadCjs, /agentBusy: \(id\) => call\('flow:agentBusy', id\)/)
-  assert.match(preloadMjs, /agentBusy: \(id\) => call\('flow:agentBusy', id\)/)
-  assert.match(main, /handle\('flow:agentBusy', async \(id\) => \(\{[\s\S]{0,120}busy: id \? agentRuns\.has\(String\(id\)\) : agentRuns\.size > 0/)
+test('preload 把项目 id 传给 flow:agentBusy，主进程仍兼容无参调用（多会话：可再带 sessionId）', () => {
+  assert.match(preloadCjs, /agentBusy: \(id, sessionId = ''\) => call\('flow:agentBusy', id, sessionId\)/)
+  assert.match(preloadMjs, /agentBusy: \(id, sessionId = ''\) => call\('flow:agentBusy', id, sessionId\)/)
+  assert.match(main, /handle\('flow:agentBusy', async \(id, sessionId = ''\) => \{[\s\S]{0,400}agentRuns\.has\(runKey\(pid, sid\)\)/)
+  assert.match(main, /const running = pid \? runsOf\(pid\)\.map\(\(r\) => r\.sessionId\) : \[\.\.\.agentRuns\.values\(\)\]\.map\(\(r\) => r\.sessionId\)/)
 })
 
 test('小说模式进书按项目查忙状态，恢复界面元素并在空闲时拉历史', () => {
   assert.match(novel, /async function loadAgentState\(\) \{[\s\S]{0,120}stopBusyPoll\(\)[\s\S]{0,1600}await restoreAgentBusy\(\)/)
   assert.match(novel, /async function restoreAgentBusy\(\)/)
-  assert.match(novel, /api\.agentBusy\(pid\)/)
+  assert.match(novel, /api\.agentBusy\(pid, sid\)/)
   assert.match(novel, /state\.agentBusy = true/)
   assert.match(novel, /setStatus\('正在工作…', true\)/)
   assert.match(novel, /pushTrace\(\{[\s\S]{0,120}key: RESUMED_BUSY_KEY[\s\S]{0,140}正在工作…（切回页面，它还在跑）/)
-  assert.match(novel, /function startBusyPoll\(pid\)/)
+  assert.match(novel, /function startBusyPoll\(pid, sid = String\(state\.activeSessionId \|\| 'main'\)\)/)
   assert.match(novel, /function stopBusyPoll\(\)/)
   assert.match(novel, /refreshAfterRun\(\)/)
 })
@@ -53,7 +54,7 @@ test('切书 / idle / aborted / 关窗都会清掉轮询定时器', () => {
   assert.match(novel, /if \(e\.type === 'aborted'\) \{[\s\S]{0,180}stopBusyPoll\(\)/)
   assert.match(novel, /if \(e\.type === 'idle'\) \{[\s\S]{0,180}stopBusyPoll\(\)/)
   assert.match(novel, /window\.addEventListener\('beforeunload', \(\) => \{[\s\S]{0,160}stopBusyPoll\(\)/)
-  assert.match(novel, /api\.agentBusy\(state\.projectId\)/)
+  assert.match(novel, /api\.agentBusy\(state\.projectId, sid\)/)
 })
 
 test('agent 事件带 projectId，小说与短剧前端各只画自己项目的事件', () => {

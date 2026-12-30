@@ -25,6 +25,7 @@ import { getGsvStatus, startGsv, stopGsv, waitGsvOnline } from './gpt-sovits.js'
 import { getFramepackStatus, startFramepack, stopFramepack, waitFramepackOnline } from './framepack.js'
 import * as localTts from './local-tts.js'
 import { getEdge0Status, startEdge0, stopEdge0, waitEdge0Online } from './edge0.js'
+import * as musicLocal from './music-local.js'
 // 云端 T4（Kaggle）已经从「本地服务」面板里拿掉了：
 // 它不是本地进程、不占端口，混在这里只会让人以为「启动」就能用，
 // 实际要等 8-15 分钟拉 26GB 权重。它作为出图/出视频的通道仍然存在（image.js / video.js 各自探活）。
@@ -90,6 +91,47 @@ const BASE_SERVICES = [
     stop: () => stopFramepack(),
     wait: (ms) => waitFramepackOnline(ms),
     startHint: '约 2-4 分钟（要加载大模型）',
+  },
+  {
+    id: 'tela',
+    label: 'Tela（MiniMax H3）',
+    port: 0,
+    what: '本地 H3 图片 / Ref2VA / FL2VA 引擎，按需由生成任务调用，无需常驻启动。',
+    status: async () => ({ online: false, detail: 'Tela 是按需运行的 CLI 引擎，不提供常驻端口。' }),
+  },
+  // 音乐通道：三家都要占显存，和出图/配音共用「一次只能起一个」的互斥。
+  {
+    id: 'ace-step',
+    label: 'ACE-Step 1.5 XL',
+    port: 8085,
+    what: '本地音乐（中文人声 / 整曲，约 4.5G 显存）',
+    status: () => musicLocal.getStatus('ace-step'),
+    start: () => musicLocal.start('ace-step'),
+    stop: () => musicLocal.stop('ace-step'),
+    wait: (ms) => musicLocal.wait('ace-step', ms),
+    startHint: '约 10-30 秒（首次加载要几秒）',
+  },
+  {
+    id: 'yue2',
+    label: 'YuE2-3B',
+    port: 8087,
+    what: '本地音乐（中文歌词整曲 / 48kHz 立体声，约 6.3G 显存）',
+    status: () => musicLocal.getStatus('yue2'),
+    start: () => musicLocal.start('yue2'),
+    stop: () => musicLocal.stop('yue2'),
+    wait: (ms) => musicLocal.wait('yue2', ms),
+    startHint: '约 10-30 秒',
+  },
+  {
+    id: 'musicgen',
+    label: 'MusicGen Large',
+    port: 8000,
+    what: '本地配乐（纯器乐 / 最长 30 秒，约 6.7G 显存）',
+    status: () => musicLocal.getStatus('musicgen'),
+    start: () => musicLocal.start('musicgen'),
+    stop: () => musicLocal.stop('musicgen'),
+    wait: (ms) => musicLocal.wait('musicgen', ms),
+    startHint: '约 5-15 秒',
   },
 ]
 

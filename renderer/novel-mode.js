@@ -22,12 +22,20 @@ import { bindWritingTools } from './novel-writing.js'
 import { bindTextLine } from './novel-line.js'
 import { chapterIdForOutline } from './chapter-identity.js'
 import { agentImagePayload, createAgentImageComposer, releaseAgentImages, renderAgentImages } from './agent-image-input.js'
+import { initComposerIcons, installComposerRefs, refreshComposerContext } from './composer-refs.js'
+// 语音输入（2026-12-25）：两个键（转文字 / 发语音）+ 历史气泡里的语音小卡。
+import { initVoiceInput, renderAgentAudio } from './voice-input.js'
+// 角色关系网（2026-12-25）：角色页顶部通栏的「关系网」键 → 画布
+import { initCharGraph } from './relation-graph-ui.js'
+import { ICONS, setTip } from './icons.js'
 
 const api = window.manju
 // 只给离屏自测：真跑一轮要等模型；测试要验「立即发送」的出队/气泡，
 // 用一个假 send 就够，不花钱也不往 history 里写东西。
 let agentSendOverride = null
 let agentImageComposer = null
+let composerRefs = null
+let charGraph = null // 角色关系网画布（relation-graph-ui.js），见 initCharGraph 调用处
 
 // ------------------------------------------------------------------ 小工具
 
@@ -266,6 +274,8 @@ const state = {
   pick: { outline: '', setting: '', char: '' },
   // 章节蓝图：整本一份，按章 id 索引（<书>/蓝图.json）。右上「施工单」用。
   bps: null,
+  // 蓝图「挂卡」两格要用的设定条目缓存（world/faction/place/item → 条目）。换书作废。
+  refSettings: null,
   // 线索板（<书>/线索.json）：items 已经按「该处理的程度」排好序，cur 是当前看到第几章。
   th: null,
   thCur: 0,
@@ -279,6 +289,10 @@ const state = {
   experts: { active: '', items: [] },
   // 当前模型显示名（对话气泡底部标签用；主进程 agentState 给）
   modelLabel: '',
+  // 多会话（2026-12-21）：会话清单摘要 / 当前活动会话 / 正在跑的会话 id
+  sessions: [],
+  activeSessionId: '',
+  sessionRunning: [],
 }
 
 const SAVE_DELAY = 900
@@ -438,7 +452,6 @@ async function selectChapter(chapterId) {
   const volEl = $('#ch-vol')
   if (volEl) volEl.value = String(Number(ch?.volume) || 1)
   $('#ch-text').value = state.text
-  $('#ch-summary').textContent = ch?.summary || ''
   paintStat()
   renderChapters()
 }
@@ -664,9 +677,11 @@ function patchChapterRow(ch) {
 async function loadBook(projectId) {
   await flushAll()
   state.projectId = projectId
+  void refreshComposerContext() // 换书后立刻刷一次上下文环
   // 换书等于换一整套数据：蓝图、线索、资料库全部作废重读。
   // 不清的话 A 书的伏笔会挂到 B 书的章纲上 —— 这种串书的错最难查。
   state.bps = null
+  state.refSettings = null
   state.th = null
   state.thPick = ''
   state.lib = null
@@ -705,7 +720,6 @@ async function loadBook(projectId) {
   else {
     $('#ch-name').value = ''
     $('#ch-text').value = ''
-    $('#ch-summary').textContent = ''
     paintStat()
   }
   renderChapters()
@@ -1273,6 +1287,49 @@ async function deleteBookFromShelf(b) {
  * 问一句「真要做吗」。跟 askBookName 一样不能用 window.confirm ——
  * Electron 里那个是原生模态，会把渲染进程整个卡住，而且样式跟软件不搭。
  */
+/**
+ * 把输入框里那句需求改写清楚，再填回输入框（2026-12-24，输入框右下角的 ✦）。
+ *
+ * 为什么用 execCommand('insertText') 而不是 `input.value = 新文本`：
+ * 直接赋值会清掉 textarea 自己的撤销栈，人不满意想 Ctrl+Z 退回原话就退不回去了
+ * —— 而他很可能就是想退回原话对比一眼。
+ */
+async function enhanceComposerPrompt(btn, { input, projectId, mode }) {
+  if (!input || btn.disabled) return
+  const raw = String(input.value || '').trim()
+  if (!raw) {
+    toast('先写一句你要它做什么，再点「增强提示词」', 'bad')
+    input.focus()
+    return
+  }
+  if (typeof api.enhancePrompt !== 'function') return toast('这个版本没有增强提示词的接口', 'bad')
+  const label = btn.textContent
+  btn.disabled = true
+  btn.textContent = '✦ 正在改写…'
+  try {
+    const r = unwrap(await api.enhancePrompt(projectId, raw, { mode }))
+    const text = String(r?.text || '').trim()
+    if (!text) throw new Error('模型没回内容，再点一次')
+    input.focus()
+    input.select()
+    let pasted = false
+    try {
+      pasted = document.execCommand('insertText', false, text)
+    } catch {
+      pasted = false
+    }
+    if (!pasted) input.value = text
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    toast('已改写这句（不满意按 Ctrl+Z 退回原话）', 'ok')
+    if (r?.warning) toast(r.warning, 'bad')
+  } catch (e) {
+    toast(String(e?.message || e), 'bad')
+  } finally {
+    btn.disabled = false
+    btn.textContent = label
+  }
+}
+
 function askConfirm({ title, body = '', okText = '确定', cancelText = '算了', danger = false }) {
   return new Promise((resolve) => {
     const box = $('#modal-confirm')
@@ -1774,6 +1831,8 @@ function focusEditor() {
 
 function switchView(view) {
   state.view = view
+  // 切视图就把关系网画布收起来（它盖在角色视图上；切走还留着会挡住别的视图）
+  charGraph?.close?.()
   for (const b of document.querySelectorAll('.nav-item')) b.classList.toggle('on', b.dataset.view === view)
   for (const s of document.querySelectorAll('.view')) s.classList.toggle('on', s.dataset.view === view)
   // 视图是懒加载的：设定文档要读磁盘，切一次读一次没必要。
@@ -2458,15 +2517,222 @@ function chapterIdOfEntry(entry) {
   return chapterIdForOutline(entry, state.project?.chapters || [])
 }
 
+// ---------------------------------------------------------------- 蓝图「挂卡」两格的选择弹窗（2026-12-24）
+//
+// 「本章出场角色」「本章设定」不是给人随手敲的备注：一格一行、每行 `id｜名字`，
+// 写正文时 core/chapter-brief.js 会按这些 id 把真的角色卡与设定条目喂给模型。
+// 所以这里点「选择」弹一个可搜索的多选窗：勾完确定，就把 `id｜名字` 逐行写进那一格。
+// 只靠名字也认（模型自己写的时候经常只写名字），但界面选出来的统一带 id —— 改名也不会断。
+
+/** 一条引用 → 文本行（与 core/chapter-brief.js 的 parseRefLines 对应）。 */
+function refLineOf(item) {
+  const id = String(item?.id ?? '').trim()
+  const name = String(item?.name ?? item?.title ?? '').trim()
+  if (!id && !name) return ''
+  return id ? `${id}｜${name || id}` : name
+}
+
+/** 一格文本 → 已挂的 id / 名字集合（进弹窗时预勾选用）。 */
+function refKeysOf(text) {
+  const keys = new Set()
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const raw = line.replace(/^[\s\-*·•\d.、]+/, '').trim()
+    if (!raw) continue
+    keys.add(raw)
+    const m = raw.match(/^([A-Za-z0-9_-]{2,40})\s*[｜|]\s*(.+)$/)
+    if (m) keys.add(String(m[1]).toLowerCase())
+    keys.add(raw.replace(/[（(][^）)]*[)）]$/, '').trim().toLowerCase())
+  }
+  return keys
+}
+
+const SETTING_GROUP_ORDER = [['world', '世界观'], ['faction', '势力'], ['place', '地点'], ['item', '物品']]
+
+/** 挂卡格下面那行小字：挂了几条、有几条对不上卡（对不上 = 写正文时带不出去）。 */
+function paintPickerHint(f, taOrLines, hintEl) {
+  if (!hintEl) return
+  const lines = Array.isArray(taOrLines)
+    ? taOrLines
+    : String(taOrLines?.value || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+  if (!lines.length) {
+    hintEl.textContent = f.picker === 'characters' ? '还没挂角色卡。' : '还没挂设定条目。'
+    hintEl.className = 'bp-pick-hint'
+    return
+  }
+  const keys = new Set()
+  for (const line of lines) {
+    const m = line.match(/^([A-Za-z0-9_-]{2,40})\s*[｜|]/)
+    keys.add((m ? m[1] : line.replace(/[（(][^）)]*[)）]$/, '')).toLowerCase())
+  }
+  const pool = f.picker === 'characters'
+    ? new Set((state.project?.characters || []).flatMap((c) => [String(c.id || '').toLowerCase(), String(c.name || '').toLowerCase()]))
+    : new Set(Object.values(state.refSettings || {}).flat().map((e) => [String(e.id || '').toLowerCase(), String(e.title || '').toLowerCase()]).flat())
+  const miss = [...keys].filter((k) => k && !pool.has(k))
+  hintEl.textContent = `已挂 ${lines.length} 条${miss.length ? `，其中 ${miss.length} 条对不上现有的卡（写正文时带不出去）` : '，写正文时会自动带上'}`
+  hintEl.className = `bp-pick-hint${miss.length ? ' bad' : ''}`
+}
+
+/** 读一次设定（弹窗与计数都用这份，缓存跟着换书作废）。 */
+async function ensureRefSettings(force = false) {
+  if (state.refSettings && !force) return state.refSettings
+  try {
+    const doc = unwrap(await api.novelDocRead(state.projectId))
+    const out = {}
+    for (const [key] of SETTING_GROUP_ORDER) out[key] = Array.isArray(doc?.settings?.[key]) ? doc.settings[key] : []
+    state.refSettings = out
+  } catch {
+    state.refSettings = { world: [], faction: [], place: [], item: [] }
+  }
+  return state.refSettings
+}
+
+/**
+ * 弹出选择窗。
+ * @param {'characters'|'settings'} kind
+ * @param {string} current 那一格现在的文本
+ * @returns {Promise<string|null>} 选完的新文本；取消 = null
+ */
+async function openRefPicker(kind, current = '') {
+  if (!state.projectId) return null
+  const isChar = kind === 'characters'
+  // 角色跟着短剧共用一份 project.characters —— 打开前先刷一次，别拿旧列表挑
+  if (isChar) {
+    try { state.project = unwrap(await api.readProject(state.projectId)) } catch { /* 刷不到就用现有的 */ }
+  }
+  const groups = isChar ? null : await ensureRefSettings(true)
+  const items = isChar
+    ? (state.project?.characters || []).map((c) => ({
+      id: String(c.id || ''),
+      title: String(c.name || c.id || '（无名）'),
+      meta: [c.role, c.formLabel, c.identity].map((x) => String(x || '').replace(/\s+/g, ' ').trim()).filter(Boolean).join(' · '),
+      body: String(c.body || c.identity || ''),
+    }))
+    : Object.entries(groups || {}).flatMap(([g, list]) => (Array.isArray(list) ? list : []).map((e) => ({
+      id: String(e.id || ''),
+      title: String(e.title || e.id || '（无题）'),
+      meta: `${(SETTING_GROUP_ORDER.find(([k]) => k === g) || [g, g])[1]}｜${String(e.body || '').replace(/\s+/g, ' ').slice(0, 60)}`,
+      group: g,
+      body: String(e.body || ''),
+    })))
+
+  const picked = new Set()
+  const keys = refKeysOf(current)
+  for (const it of items) {
+    if (keys.has(it.id) || keys.has(String(it.id).toLowerCase()) || keys.has(it.title) || keys.has(String(it.title).toLowerCase())) picked.add(it.id)
+  }
+
+  return new Promise((resolve) => {
+    const mask = el('div', 'modal show bp-picker-mask')
+    const box = el('div', 'modal-box wide bp-picker')
+    box.setAttribute('role', 'dialog')
+    box.setAttribute('aria-modal', 'true')
+    const title = el('div', 'bp-picker-title', isChar ? '选择本章出场角色' : '选择本章设定（地点 · 势力 · 世界观 · 物品）')
+    const sub = el('div', 'bp-picker-sub', isChar
+      ? '挑中的角色卡会在写这一章正文时自动带给模型（身份、说话方式、关系、台词都在卡上）。'
+      : '挑中的设定条目会在写这一章正文时自动带给模型（规矩、来历、位置照条目走）。')
+    const search = el('input', 'bp-picker-search')
+    search.type = 'search'
+    search.placeholder = isChar ? '搜角色名 / 身份…' : '搜设定名 / 内容…'
+    const chips = el('div', 'bp-picker-chips')
+    const list = el('div', 'bp-picker-list')
+    const count = el('span', 'bp-picker-count')
+    const cancel = el('button', 'btn ghost', '取消')
+    const ok = el('button', 'btn primary accent-fill', '确定')
+    const foot = el('div', 'bp-picker-foot')
+    foot.append(count, ok)
+    box.append(title, sub, search, chips, list, foot)
+    mask.appendChild(box)
+    document.body.appendChild(mask)
+
+    let groupFilter = ''
+    let word = ''
+
+    const paintChips = () => {
+      if (isChar) return
+      chips.innerHTML = ''
+      const mk = (key, label) => {
+        const b = el('button', `bp-picker-chip${groupFilter === key ? ' on' : ''}`, label)
+        b.type = 'button'
+        b.onclick = () => { groupFilter = key; paintChips(); paintList() }
+        chips.appendChild(b)
+      }
+      mk('', '全部')
+      for (const [key, label] of SETTING_GROUP_ORDER) {
+        const n = (groups?.[key] || []).length
+        if (n) mk(key, `${label} ${n}`)
+      }
+    }
+
+    const paintList = () => {
+      list.innerHTML = ''
+      const w = word.trim().toLowerCase()
+      const rows = items.filter((it) => {
+        if (groupFilter && it.group !== groupFilter) return false
+        if (!w) return true
+        return `${it.title} ${it.meta} ${it.body}`.toLowerCase().includes(w)
+      })
+      if (!rows.length) {
+        list.appendChild(el('div', 'bp-picker-empty', items.length
+          ? '没有对得上的，换个词试试。'
+          : (isChar ? '这本书还没有角色卡。先去「角色」建卡，或让 Agent 用 write_character 建。' : '这本书还没有设定条目。先去「大纲 · 设定」加一条，或让 Agent 用 write_doc_entry 写。')))
+      }
+      for (const it of rows) {
+        const on = picked.has(it.id)
+        const row = el('label', `bp-picker-row${on ? ' on' : ''}`)
+        const cb = el('input')
+        cb.type = 'checkbox'
+        cb.checked = on
+        cb.onchange = () => {
+          if (cb.checked) picked.add(it.id)
+          else picked.delete(it.id)
+          row.classList.toggle('on', cb.checked)
+          paintCount()
+        }
+        row.append(cb, el('span', 'bp-picker-name', it.title), el('span', 'bp-picker-meta', it.meta || ''))
+        row.onclick = (e) => { if (e.target !== cb) e.preventDefault() }
+        list.appendChild(row)
+      }
+      paintCount()
+    }
+
+    const paintCount = () => {
+      count.textContent = `已选 ${picked.size} 项`
+    }
+
+    const close = (val) => {
+      mask.remove()
+      document.removeEventListener('keydown', onKey, true)
+      resolve(val)
+    }
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(null); return }
+      if (e.key === 'Enter' && document.activeElement === search) { e.preventDefault(); paintList() }
+    }
+    document.addEventListener('keydown', onKey, true)
+
+    search.oninput = () => { word = search.value; paintList() }
+    cancel.onclick = () => close(null)
+    ok.onclick = () => {
+      const chosen = items.filter((it) => picked.has(it.id)).map(refLineOf).filter(Boolean)
+      close(chosen.join('\n'))
+    }
+    mask.onclick = (e) => { if (e.target === mask) close(null) }
+
+    paintChips()
+    paintList()
+    search.focus()
+  })
+}
+
 function blueprintBlock(entry) {
   const box = el('div', 'bp-box')
   const head = el('div', 'bp-head')
   head.appendChild(el('div', 'bp-title', '本章蓝图'))
-  const tip = el('button', 'bp-tip', '这八格是什么？')
+  const tip = el('button', 'bp-tip', '这十格是什么？')
   tip.onclick = () =>
     askConfirm({
       title: '本章蓝图',
-      body: '写这一章之前先填的施工单，不是正文缩写。它回答八件事：这一章起什么作用、要达到什么目的、发生哪几件关键事、谁在场、关系怎么变、结尾留什么钩子、章末主角处在什么状态、这一章要回收哪几条伏笔。\n\nAgent 写正文时按这八格来，写完照着核；「要回收的伏笔」会自动长到线索板上。',
+      body: '写这一章之前先填的施工单，不是正文缩写。它回答十件事（含「本章出场角色」「本章设定」两格挂卡）：这一章起什么作用、要达到什么目的、发生哪几件关键事、谁在场、关系怎么变、结尾留什么钩子、章末主角处在什么状态、这一章要回收哪几条伏笔。\n\nAgent 写正文时按这八格来，写完照着核；「要回收的伏笔」会自动长到线索板上。',
       okText: '知道了',
       cancelText: '关闭',
     })
@@ -2488,8 +2754,8 @@ function blueprintBlock(entry) {
   draft.onclick = () => {
     const name = entry.title || '这一章'
     askAgentWith(
-      `帮我把「${name}」的本章蓝图填出来。按八格写：作用、目的、关键事件、出场人物、关系变化、结尾钩子、章末状态、要回收的伏笔。` +
-        `参考这本书的卷纲和已经写过的章节，别替我把正文写出来 —— 只给施工单。`,
+      `帮我把「${name}」的本章蓝图填出来。按十格写：作用、目的、关键事件、出场人物、本章出场角色（castRefs，一行一条「角色id｜名字」）、本章设定（settingRefs，一行一条「设定id｜标题」）、关系变化、结尾钩子、章末状态、要回收的伏笔。` +
+        `参考这本书的卷纲和已经写过的章节，出场角色与用到的设定从书里已有的卡里挑，别替我把正文写出来 —— 只给施工单。`,
     )
   }
   foot.appendChild(draft)
@@ -2505,17 +2771,79 @@ function blueprintBlock(entry) {
     const fields = await blueprintFields()
     // 每次都重读：Agent 刚写完蓝图时本地缓存还是旧的，界面会显示空白（用户 m39622）。
     const all = await ensureBlueprints(true)
+    if (state.projectId) await ensureRefSettings() // 挂卡芯片要认得「这条对得上哪张卡」
     const bp = all[bpKey] || all[String(entry.id)] || {}
     body.innerHTML = ''
     for (const f of fields) {
       const row = el('div', `bp-field${f.single ? ' single' : ''}`)
-      row.appendChild(el('label', 'bp-label', f.label))
-      const ta = el('textarea', 'bp-input')
-      ta.value = bp[f.key] || ''
-      ta.placeholder = f.ph || ''
-      ta.rows = f.single ? 1 : 5
-      ta.oninput = () => queueBpSave(bpKey, f.key, ta.value)
-      row.appendChild(ta)
+      const lab = el('label', 'bp-label', f.label)
+      if (f.picker) {
+        // 2026-12-24：这两格改成「芯片」展示（跟对话框引用芯片一个气质），
+        // 每块后带 ×，点一下就删这一条；「选择」继续往里加。
+        const head = el('div', 'bp-label-row')
+        head.appendChild(lab)
+        const pick = el('button', 'bp-pick-btn', '选择')
+        pick.type = 'button'
+        pick.title = f.picker === 'characters' ? '从角色卡里挑本章出场的角色' : '从设定条目里挑本章要用到的设定'
+        head.appendChild(pick)
+        row.appendChild(head)
+        const chipsBox = el('div', 'bp-ref-chips')
+        const hint = el('div', 'bp-pick-hint')
+        row.append(chipsBox, hint)
+        let lines = String(bp[f.key] || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
+        const pool = f.picker === 'characters'
+          ? new Set((state.project?.characters || []).flatMap((c) => [String(c.id || '').toLowerCase(), String(c.name || '').toLowerCase()]))
+          : new Set(Object.values(state.refSettings || {}).flat().map((e) => [String(e.id || '').toLowerCase(), String(e.title || '').toLowerCase()]).flat())
+        const paintChips = () => {
+          chipsBox.innerHTML = ''
+          if (!lines.length) {
+            chipsBox.appendChild(el('span', 'hint-sm', f.picker === 'characters' ? '（点「选择」挂角色卡）' : '（点「选择」挂设定条目）'))
+          }
+          for (const line of lines) {
+            const m = line.match(/^([A-Za-z0-9_-]{2,40})\s*[｜|]\s*(.+)$/)
+            const name = m ? m[2] : line
+            const id = (m ? m[1] : line.replace(/[（(][^）)]*[)）]$/, '')).toLowerCase()
+            const known = !id || pool.has(id) || pool.has(String(name).toLowerCase())
+            const chip = el('span', `bp-ref-chip${known ? '' : ' bad'}`)
+            chip.innerHTML = ICONS[f.picker === 'characters' ? 'character' : 'settings'] || ICONS.file
+            chip.appendChild(el('span', 'bp-ref-name', name))
+            chip.dataset.tip = known ? name : `${name}（书里还没有这张卡，写正文时带不出去）`
+            const x = el('button', 'bp-ref-x', '×')
+            x.type = 'button'
+            x.title = `删掉「${name}」`
+            x.onclick = () => {
+              lines = lines.filter((y) => y !== line)
+              queueBpSave(bpKey, f.key, lines.join('\n'))
+              paintChips()
+              paintPickerHint(f, lines, hint)
+            }
+            chip.appendChild(x)
+            chipsBox.appendChild(chip)
+          }
+        }
+        pick.onclick = async () => {
+          const next = await openRefPicker(f.picker, lines.join('\n'))
+          if (next === null) return
+          const merged = [...lines]
+          for (const l of String(next).split(/\r?\n/).map((x) => x.trim()).filter(Boolean)) {
+            if (!merged.includes(l)) merged.push(l)
+          }
+          lines = merged
+          queueBpSave(bpKey, f.key, lines.join('\n'))
+          paintChips()
+          paintPickerHint(f, lines, hint)
+        }
+        paintChips()
+        paintPickerHint(f, lines, hint)
+      } else {
+        row.appendChild(lab)
+        const ta = el('textarea', 'bp-input')
+        ta.value = bp[f.key] || ''
+        ta.placeholder = f.ph || ''
+        ta.rows = f.single ? 1 : 5
+        ta.oninput = () => queueBpSave(bpKey, f.key, ta.value)
+        row.appendChild(ta)
+      }
       body.appendChild(row)
     }
     // 钩子空着要说一句：八格里只有它会影响「人翻不翻下一章」
@@ -3501,6 +3829,8 @@ function renderCharView() {
   const cur = chars.find((c) => c.id === state.pick.char) || chars[0]
   state.pick.char = cur.id
   body.appendChild(charEditor(cur))
+  // 关系网画布开着时，角色增删 / 改名后顺手刷新它（节点与连线跟着最新角色表走）
+  if (charGraph && charGraph.isOpen && charGraph.isOpen()) charGraph.refresh()
 }
 
 function charEditor(c) {
@@ -4074,6 +4404,9 @@ function appendMessage(role, text, thought, options, used = false, images = [], 
   b.appendChild(t)
   const imageStrip = renderAgentImages(images, api.mediaUrl)
   if (imageStrip) b.appendChild(imageStrip)
+  // 语音消息：气泡里放一个可播放的小卡（历史里 path 走 manju://，刚发的用 dataBase64）
+  const audioStrip = renderAgentAudio(meta.audio, api.mediaUrl)
+  if (audioStrip) b.appendChild(audioStrip)
   const shownThought = role === 'user' ? String(thought || '') : sanitizeAssistantText(thought)
   if (shownThought) {
     const th = el('div', 'bubble-thought')
@@ -4119,7 +4452,7 @@ function appendMessage(role, text, thought, options, used = false, images = [], 
 async function truncateHistoryAt(ref) {
   if (!state.projectId || !ref) return false
   try {
-    unwrap(await api.agentTruncate(state.projectId, ref))
+    unwrap(await api.agentTruncate(state.projectId, ref, currentNovelSessionId()))
   } catch (e) {
     toast(e?.message || '回退失败', 'error')
     return false
@@ -4446,7 +4779,9 @@ async function agentAct(kind, pendingId = '') {
   setStatus(kind === 'approve' ? '正在做…' : '跳过这一步…', true)
   renderQueue()
   try {
-    const r = kind === 'approve' ? await api.agentApprove(id, pendingId) : await api.agentSkip(id, pendingId)
+    const r = kind === 'approve'
+      ? await api.agentApprove(id, pendingId, currentNovelSessionId())
+      : await api.agentSkip(id, pendingId, currentNovelSessionId())
     if (r && r.ok === false) toast(r.error || '没成功', 'error')
     else if (r?.data?.action === 'stale') toast(r.data.text || '这一步已经变了，刷新一下再点', 'warn')
   } catch (e) {
@@ -4619,7 +4954,7 @@ function renderMessages() {
     else if (it.role === 'compact') box.appendChild(compactCard(it))
     else if (it.group && it.items.length >= 2) box.appendChild(groupCard(it))
     else if (it.group) box.appendChild(stepCard(it.items[0]))
-    else if (it.role === 'user') appendMessage('user', it.text || '', '', null, false, it.images || [], { at: it.at, ref: it.ref || '' })
+    else if (it.role === 'user') appendMessage('user', it.text || '', '', null, false, it.images || [], { at: it.at, ref: it.ref || '', audio: it.audio || null })
     else
       // 后面已经有人说过话 → 这条回复的选项早就选过了，画成禁用态
       appendMessage('assistant', it.text || '', it.thought, it.options, optionsUsed(seq, i), [], {
@@ -4629,7 +4964,7 @@ function renderMessages() {
   // 刚发出去、还没写进 history 的那句话：主进程推 tool-done 时 refreshAfterRun
   // 会按 history 重画，乐观气泡会被擦掉。这里补一次，让它在这一轮跑完前一直看得见。
   if (pendingUserEcho && !hist.some((m) => m?.role === 'user' && String(m.text || '').trim() === pendingUserEcho)) {
-    appendMessage('user', pendingUserEcho, '', null, false, pendingUserImages)
+    appendMessage('user', pendingUserEcho, '', null, false, pendingUserImages, pendingUserAudio ? { audio: pendingUserAudio } : {})
   }
   // 历史里如果有 pending（上一轮停下等人点头，人关了软件又打开），
   // 必须把它画成可点的卡，否则这轮永远停在「等你点头」而没有任何按钮。
@@ -4666,7 +5001,7 @@ function renderQueue() {
   if (pause) {
     // 一直可点：主进程忙不忙，渲染层的 state.agentBusy 不一定知道。
     pause.disabled = false
-    pause.textContent = '暂停'
+    setTip(pause, state.agentBusy ? '暂停这一轮（已经写进正文的字一个都不动）' : '暂停这一轮')
     pause.classList.toggle('danger', Boolean(state.agentBusy))
   }
   const boxEl = $('#queue-box')
@@ -4674,16 +5009,17 @@ function renderQueue() {
   const count = $('#queue-count')
   if (!boxEl || !list || !count) return
   holdScroll(list)
-  if (!QUEUE.length) {
+  const mine = QUEUE.filter((q) => String(q.sessionId || '') === currentNovelSessionId())
+  if (!mine.length) {
     boxEl.hidden = true
     list.innerHTML = ''
     count.textContent = '0 条排队消息'
     return
   }
   boxEl.hidden = false
-  count.textContent = `${QUEUE.length} 条排队消息${state.agentBusy ? '（这一轮跑完就发）' : ''}`
+  count.textContent = `${mine.length} 条排队消息${state.agentBusy ? '（这一轮跑完就发）' : ''}`
   list.innerHTML = ''
-  for (const q of QUEUE) {
+  for (const q of mine) {
     const row = el('div', `queue-item${q.sending ? ' sending' : ''}${q.editing ? ' editing' : ''}`)
     if (q.editing) {
       const ta = el('textarea', 'queue-edit')
@@ -4805,15 +5141,16 @@ async function queueSendNow(q) {
   appendMessage('user', q.text, '', null, false, q.images || [])
   renderQueue()
   let busy = state.agentBusy
+  const sid = currentNovelSessionId()
   if (!busy) {
     try {
-      busy = agentBusyOf(await api.agentBusy(state.projectId))
+      busy = agentBusyOf(await api.agentBusy(state.projectId, sid))
     } catch { /* 问不到就按本地状态 */ }
   }
   if (busy) {
     toast('打断当前这一轮，马上发…')
     try {
-      await api.agentAbort(state.projectId, { silent: true })
+      await api.agentAbort(state.projectId, { silent: true, sessionId: sid })
     } catch (e) {
       toast(String(e?.message || e), 'error')
     }
@@ -4821,7 +5158,7 @@ async function queueSendNow(q) {
     for (let i = 0; i < 50; i += 1) {
       let b = false
       try {
-        b = agentBusyOf(await api.agentBusy(state.projectId))
+        b = agentBusyOf(await api.agentBusy(state.projectId, sid))
       } catch { /* 问不到就继续等本地 pump */ }
       if (!b) break
       await new Promise((r) => setTimeout(r, 100))
@@ -4851,14 +5188,18 @@ let queuePumping = false
 // 刚发出去、还没进 history 的用户原话。refreshAfterRun 重画时用它把乐观气泡补回来。
 let pendingUserEcho = ''
 let pendingUserImages = []
+let pendingUserAudio = null
 
-async function sendNow(text, echo = true, images = []) {
+async function sendNow(text, echo = true, images = [], audio = null) {
+  // 多会话：记住这句话是发给哪条会话的 —— 跑到一半用户切走，收尾时别把新会话的忙碌状态清掉。
+  const mySid = currentNovelSessionId()
   // 这句话还没进 history 之前，refreshAfterRun 重画时要靠它把气泡补回来。
   pendingUserEcho = String(text || '').trim()
   pendingUserImages = images
+  pendingUserAudio = audio
   // 队列里发出来的话也要有用户气泡；直接 submit 的那条已经在外面画过了，
   // 传 echo=false 避免出现两条一模一样的消息。
-  if (echo) appendMessage('user', text, '', null, false, images)
+  if (echo) appendMessage('user', text, '', null, false, images, audio ? { audio } : {})
   // 新一句话就是新的一步活：上一段已经做完的清单先收走，
   // 别让旧任务的 ☑ 一直挂在侧栏上（用户 2026-12-10 的现场）。
   if (state.projectId) {
@@ -4872,7 +5213,7 @@ async function sendNow(text, echo = true, images = []) {
   renderQueue()
   try {
     const send = agentSendOverride || api.agentSend
-    const r = await send(state.projectId, text, agentImagePayload(images))
+    const r = await send(state.projectId, text, agentImagePayload(images), mySid, audio)
     if (r && r.ok === false) throw new Error(r.error || '发送失败')
     return true
   } catch (e) {
@@ -4896,13 +5237,16 @@ async function sendNow(text, echo = true, images = []) {
     }
     return false
   } finally {
-    state.agentBusy = false
-    setStatus('待命', false)
+    if (currentNovelSessionId() === mySid) {
+      state.agentBusy = false
+      setStatus('待命', false)
+    }
     try {
       await refreshAfterRun()
     } finally {
       pendingUserEcho = ''
       pendingUserImages = []
+      pendingUserAudio = null
     }
     /*
      * 这一轮跑完，队列里可能还压着话 —— 必须在这里推一把。
@@ -4960,6 +5304,14 @@ async function refreshAfterRun() {
   } catch {
     /* 读不到就保持现状 */
   }
+  // 多会话：会话标题 / 条数 / 运行状态跟着刷新
+  await loadNovelSessions().catch(() => {})
+  // 历史附件路径以 agentState 为准（绝对路径）：project.json 里是相对路径，
+  // 直接渲染会让语音/图片气泡的 manju:// 地址拼成相对路径、取不到文件。
+  try {
+    const st = unwrap(await api.agentState(state.projectId))
+    if (Array.isArray(st?.history)) applyNovelAgentState(st)
+  } catch { /* 拉不到就用项目里那份 */ }
   renderMessages()
 }
 
@@ -4971,10 +5323,14 @@ async function queuePump() {
      * while 里不要再判 state.agentBusy：走到这里说明上一轮已经结束了。
      * 真正的重入保护是上面那个 queuePumping，它保证同一时刻只有一条泵在跑。
      */
-    while (QUEUE.length) {
+    while (true) {
+      // 多会话：只发当前会话排着的话；别的会话的留在队里，切过去再发。
+      const sid = currentNovelSessionId()
+      const at = QUEUE.findIndex((q) => String(q.sessionId || '') === sid)
+      if (at < 0) break
       // 先出队再发：sendNow 会一直等到这一轮跑完，期间如果还留在 QUEUE 里，
       // 界面就会显示「这条还在排队」，而 Agent 其实已经在想它了。
-      const item = QUEUE.shift()
+      const [item] = QUEUE.splice(at, 1)
       if (!item) break
       item.sending = true
       renderQueue()
@@ -4983,7 +5339,7 @@ async function queuePump() {
       if (!ok) {
         // 发失败就放回原位，别悄悄吞掉用户的话
         item.sending = false
-        QUEUE.unshift(item)
+        QUEUE.splice(Math.min(at, QUEUE.length), 0, item)
         renderQueue()
         break
       }
@@ -4998,11 +5354,43 @@ async function queuePump() {
 function queuePush(text, images = []) {
   const t = String(text || '').trim()
   if (!t && !images.length) return
-  QUEUE.push({ text: t, images })
+  QUEUE.push({ text: t, images, sessionId: currentNovelSessionId() })
   renderQueue()
 }
 
 /** 发一条：忙就排队，不忙就直接发。 */
+/**
+ * 发送语音（2026-12-25）：输入框里已打的字 + 引用 + 这段语音一起交给 Agent。
+ * 和文字发送共用 sendNow；忙时直接挡（语音不排队），返回 true 才关掉试听条。
+ */
+async function sendVoiceClip(clip) {
+  if (!state.projectId) {
+    toast('先选一本书再发语音', 'error')
+    return false
+  }
+  if (state.agentBusy) {
+    toast('它正在写，等这一轮结束再发语音；急着说可以先转成文字排队', 'warn')
+    return false
+  }
+  const input = $('#input')
+  const typed = String(input?.value || '').trim()
+  const refs = composerRefs?.takeRefs?.() || ''
+  const text = [typed, refs].filter(Boolean).join('\n\n')
+  if (input) input.value = ''
+  const payload = {
+    dataBase64: clip.dataBase64,
+    mimeType: clip.mimeType || 'audio/wav',
+    name: clip.name || 'voice.wav',
+    durationSec: Number(clip.durationSec) || 0,
+  }
+  appendMessage('user', text, '', null, false, [], { audio: payload })
+  // 不 await 整轮跑完：先立忙碌防连点，sendNow 自己负责状态栏与失败回填。
+  state.agentBusy = true
+  renderQueue()
+  void sendNow(text, false, [], payload)
+  return true
+}
+
 async function submit() {
   const input = $('#input')
   const images = agentImageComposer?.take() || []
@@ -5012,7 +5400,8 @@ async function submit() {
     agentImageComposer?.restore(images)
     return toast('先选一本书', 'error')
   }
-  const text = typed || '请查看我附上的图片，并根据图片内容回应。'
+  const refs = composerRefs?.takeRefs?.() || ''
+  const text = [typed, refs].filter(Boolean).join('\n\n') || '请查看我附上的图片，并根据图片内容回应。'
   input.value = ''
   if (state.agentBusy) {
     queuePush(text, images)
@@ -5219,6 +5608,7 @@ const BUSY_POLL_MS = 2500
 const RESUMED_BUSY_KEY = 'resumed-busy'
 let busyPollTimer = 0
 let busyPollPid = ''
+let busyPollSid = ''
 let busyPollFails = 0
 // 当前这份忙碌是「切回来恢复出来的」——只有它需要在 idle/轮询归位时补一次拉历史。
 let busyRestoredPid = ''
@@ -5227,6 +5617,7 @@ function stopBusyPoll() {
   if (busyPollTimer) clearTimeout(busyPollTimer)
   busyPollTimer = 0
   busyPollPid = ''
+  busyPollSid = ''
   busyPollFails = 0
 }
 
@@ -5237,16 +5628,19 @@ function dropResumedTrace() {
   }
 }
 
-function startBusyPoll(pid) {
+function startBusyPoll(pid, sid = String(state.activeSessionId || 'main')) {
   stopBusyPoll()
   if (!pid) return
   busyPollPid = pid
+  busyPollSid = String(sid || '')
+  const curSid = () => String(state.activeSessionId || 'main')
   const tick = async () => {
     busyPollTimer = 0
     if (busyPollPid !== pid || state.projectId !== pid) return
+    if (busyPollSid !== curSid()) return stopBusyPoll()
     let busy = true
     try {
-      busy = agentBusyOf(await api.agentBusy(pid))
+      busy = agentBusyOf(await api.agentBusy(pid, busyPollSid))
       busyPollFails = 0
     } catch {
       // 问不到先当还忙；连着失败几次就别再问了，免得后台一直空转
@@ -5254,6 +5648,7 @@ function startBusyPoll(pid) {
       if (busyPollFails >= 4) return stopBusyPoll()
     }
     if (busyPollPid !== pid || state.projectId !== pid) return
+    if (busyPollSid !== curSid()) return stopBusyPoll()
     if (busy) {
       busyPollTimer = setTimeout(tick, BUSY_POLL_MS)
       return
@@ -5282,14 +5677,15 @@ async function restoreAgentBusy() {
   stopBusyPoll()
   const pid = state.projectId
   if (!pid || typeof api.agentBusy !== 'function') return false
+  const sid = String(state.activeSessionId || 'main')
   let busy = false
   try {
-    busy = agentBusyOf(await api.agentBusy(pid))
+    busy = agentBusyOf(await api.agentBusy(pid, sid))
   } catch {
     return false
   }
-  // 等回话这一会儿又换书 / 切页了：这个结果不属于眼前这本书
-  if (state.projectId !== pid) return false
+  // 等回话这一会儿又换书 / 切页 / 切会话了：这个结果不属于眼前这条会话
+  if (state.projectId !== pid || String(state.activeSessionId || 'main') !== sid) return false
   if (!busy) return false
   state.agentBusy = true
   busyRestoredPid = pid
@@ -5306,8 +5702,276 @@ async function restoreAgentBusy() {
     })
     repaintTrace(box)
   }
-  startBusyPoll(pid)
+  startBusyPoll(pid, sid)
   return true
+}
+
+// ------------------------------------------------------------------ 多会话（2026-12-21）
+//
+// 和短剧模式同一套口径：活动会话在 project.agent 根上，其它会话在 project.agent.sessions；
+// 右栏头部下面一条会话条，点开浮层列表（切换 / 改名 / 删除），右边「＋ 新会话」。
+function currentNovelSessionId() {
+  return String(state.activeSessionId || state.project?.agent?.activeSessionId || 'main')
+}
+
+function novelSessionLabelOf(id) {
+  const hit = (state.sessions || []).find((s) => String(s.id) === String(id))
+  if (hit?.title) return hit.title
+  if (state.project?.agent?.activeSessionId && String(id) === String(state.project.agent.activeSessionId)) {
+    return state.project.agent.sessionTitle || '新会话'
+  }
+  return '新会话'
+}
+
+function isNovelSessionBusy(id) {
+  return (state.sessionRunning || []).map(String).includes(String(id || ''))
+}
+
+function fmtNovelSessTime(ms) {
+  const n = Number(ms) || 0
+  if (!n) return ''
+  const d = new Date(n)
+  const now = new Date()
+  const p = (x) => String(x).padStart(2, '0')
+  if (d.toDateString() === now.toDateString()) return `${p(d.getHours())}:${p(d.getMinutes())}`
+  return `${d.getMonth() + 1}-${p(d.getDate())}`
+}
+
+/** 把主进程返回的 agentState 应用到当前界面（切换 / 新建 / 删除后共用）。 */
+function applyNovelAgentState(st) {
+  if (!st || !state.project) return
+  const cur = state.project.agent || {}
+  state.project.agent = {
+    ...cur,
+    history: Array.isArray(st.history) ? st.history : [],
+    pending: st.pending ?? null,
+    mode: st.mode ?? cur.mode,
+    draftTarget: st.draftTarget ?? cur.draftTarget,
+    progress: st.progress ?? null,
+    turns: st.turns ?? cur.turns,
+    sessionTitle: st.sessionTitle || '',
+    activeSessionId: st.activeSessionId || st.sessionId || cur.activeSessionId || 'main',
+  }
+  state.activeSessionId = String(st.sessionId || st.activeSessionId || state.project.agent.activeSessionId || 'main')
+  if (Array.isArray(st.sessions)) state.sessions = st.sessions
+  if (Array.isArray(st.running)) state.sessionRunning = st.running
+  state.modelLabel = st.modelLabel || state.modelLabel || ''
+  agentMode = st.mode || agentMode
+  draftTarget = st.draftTarget === 'candidate' ? 'candidate' : 'commit'
+  syncAgentMode()
+  syncDraftTarget()
+}
+
+function syncNovelSessBar() {
+  const bar = $('#nm-sess-bar')
+  if (!bar) return
+  const show = Boolean(state.projectId)
+  bar.hidden = !show
+  if (!show) { closeNovelSessMenu(); return }
+  const sid = currentNovelSessionId()
+  const title = $('#nm-sess-title')
+  if (title) title.textContent = novelSessionLabelOf(sid)
+  const busy = isNovelSessionBusy(sid)
+  const pending = Boolean(state.project?.agent?.pending)
+  const stEl = $('#nm-sess-state')
+  if (stEl) {
+    stEl.textContent = busy ? '运行中' : pending ? '待确认' : ''
+    stEl.className = 'sess-state' + (busy ? ' run' : pending ? ' wait' : '')
+  }
+  const cur = $('#nm-sess-current')
+  if (cur) {
+    cur.classList.toggle('busy', busy)
+    cur.setAttribute('aria-expanded', $('#nm-sess-menu') && !$('#nm-sess-menu').hidden ? 'true' : 'false')
+  }
+}
+
+function closeNovelSessMenu() {
+  const menu = $('#nm-sess-menu')
+  if (menu) menu.hidden = true
+  const cur = $('#nm-sess-current')
+  if (cur) cur.setAttribute('aria-expanded', 'false')
+}
+
+function renderNovelSessMenu() {
+  const menu = $('#nm-sess-menu')
+  if (!menu) return
+  menu.innerHTML = ''
+  const list = Array.isArray(state.sessions) ? state.sessions : []
+  const activeId = currentNovelSessionId()
+  const head = el('div', 'sess-menu-head')
+  head.appendChild(el('span', 'sess-menu-title', `会话（${list.length}）`))
+  menu.appendChild(head)
+  const box = el('div', 'sess-list')
+  for (const s of list) {
+    const running = isNovelSessionBusy(s.id)
+    const row = el('div', `sess-item${String(s.id) === activeId ? ' active' : ''}${running ? ' running' : ''}`)
+    row.dataset.id = s.id
+    row.appendChild(el('span', 'sess-dot' + (running ? ' run' : s.hasPending ? ' wait' : '')))
+    const bits = []
+    if (running) bits.push('运行中')
+    else if (s.hasPending) bits.push('待确认')
+    if (s.messageCount) bits.push(`${s.messageCount} 条`)
+    if (s.updatedAt) bits.push(fmtNovelSessTime(s.updatedAt))
+    const main = el('button', 'sess-main')
+    main.type = 'button'
+    main.title = s.preview ? `${s.title || '新会话'}\n${s.preview}` : (s.title || '新会话')
+    main.appendChild(el('span', 'sess-item-title', s.title || '新会话'))
+    main.appendChild(el('span', 'sess-item-meta', bits.join(' · ') || '空会话'))
+    main.onclick = () => { closeNovelSessMenu(); if (String(s.id) !== activeId) void switchNovelSession(s.id) }
+    row.appendChild(main)
+    const ren = el('button', 'sess-act', '改')
+    ren.type = 'button'
+    ren.title = '重命名这个会话'
+    ren.onclick = (e) => { e.stopPropagation(); void renameNovelSession(s.id, s.title) }
+    row.appendChild(ren)
+    const del = el('button', 'sess-act danger', '删')
+    del.type = 'button'
+    del.title = running ? '正在跑，先暂停再删' : '删除这个会话'
+    del.disabled = running
+    del.onclick = (e) => { e.stopPropagation(); void deleteNovelSession(s.id, s.title) }
+    row.appendChild(del)
+    box.appendChild(row)
+  }
+  menu.appendChild(box)
+}
+
+function toggleNovelSessMenu() {
+  const menu = $('#nm-sess-menu')
+  if (!menu) return
+  if (menu.hidden) { renderNovelSessMenu(); menu.hidden = false }
+  else menu.hidden = true
+  syncNovelSessBar()
+}
+
+async function loadNovelSessions() {
+  const pid = state.projectId
+  if (!pid) { state.sessions = []; state.sessionRunning = []; syncNovelSessBar(); return }
+  try {
+    const r = unwrap(await api.agentSessions(pid))
+    if (r) {
+      state.sessions = Array.isArray(r.sessions) ? r.sessions : []
+      state.activeSessionId = String(r.activeId || state.activeSessionId || 'main')
+      state.sessionRunning = Array.isArray(r.running) ? r.running : []
+    }
+  } catch { /* 拉不到保持现状 */ }
+  syncNovelSessBar()
+  if ($('#nm-sess-menu') && !$('#nm-sess-menu').hidden) renderNovelSessMenu()
+}
+
+let novelSessionsTimer = 0
+function refreshNovelSessionsSoon() {
+  clearTimeout(novelSessionsTimer)
+  novelSessionsTimer = setTimeout(() => { loadNovelSessions().catch(() => {}) }, 350)
+}
+
+function markNovelSessionIdle(sid = currentNovelSessionId()) {
+  state.sessionRunning = (state.sessionRunning || []).filter((x) => String(x) !== String(sid))
+  syncNovelSessBar()
+  refreshNovelSessionsSoon()
+}
+
+async function switchNovelSession(sid) {
+  const pid = state.projectId
+  const target = String(sid || '')
+  if (!pid || !target || target === currentNovelSessionId()) return
+  try {
+    const st = unwrap(await api.agentSessionSwitch(pid, target))
+    stopBusyPoll()
+    busyRestoredPid = ''
+    state.agentBusy = false
+    applyNovelAgentState(st)
+    state.activeSessionId = target
+    TRACE.length = 0
+    TRACE_DONE.length = 0
+    pendingUserEcho = ''
+    pendingUserImages = []
+    const busy = isNovelSessionBusy(target)
+    const pending = Boolean(state.project?.agent?.pending)
+    setStatus(busy ? '正在工作…' : pending ? '等你点头' : '待命', busy)
+    renderMessages()
+    renderQueue()
+    syncNovelSessBar()
+    if (busy) restoreAgentBusy().catch(() => {})
+    loadNovelSessions().catch(() => {})
+  } catch (e) {
+    toast(String(e?.message || e), 'error')
+  }
+}
+
+async function newNovelSession() {
+  const pid = state.projectId
+  if (!pid) return toast('先从书架打开一本书', 'warn')
+  try {
+    const st = unwrap(await api.agentSessionNew(pid, {}))
+    stopBusyPoll()
+    busyRestoredPid = ''
+    state.agentBusy = false
+    applyNovelAgentState(st)
+    TRACE.length = 0
+    TRACE_DONE.length = 0
+    pendingUserEcho = ''
+    pendingUserImages = []
+    setStatus('待命', false)
+    renderMessages()
+    renderQueue()
+    syncNovelSessBar()
+    toast('已开一个新会话', 'info')
+    try { $('#input')?.focus?.() } catch { /* 输入框可能不在 */ }
+    loadNovelSessions().catch(() => {})
+  } catch (e) {
+    toast(String(e?.message || e), 'error')
+  }
+}
+
+async function renameNovelSession(sid, curTitle) {
+  const pid = state.projectId
+  if (!pid) return
+  const next = await askLongText({ title: '重命名会话', hint: '只是改个名字，对话内容不变。', value: curTitle || '', okText: '保存' })
+  if (next == null) return
+  const clean = String(next).replace(/\s+/g, ' ').trim().slice(0, 60)
+  if (!clean) return toast('名字不能为空', 'warn')
+  try {
+    unwrap(await api.agentSessionRename(pid, sid, clean))
+    if (String(sid) === currentNovelSessionId() && state.project?.agent) state.project.agent.sessionTitle = clean
+    await loadNovelSessions()
+    syncNovelSessBar()
+    if ($('#nm-sess-menu') && !$('#nm-sess-menu').hidden) renderNovelSessMenu()
+  } catch (e) {
+    toast(String(e?.message || e), 'error')
+  }
+}
+
+async function deleteNovelSession(sid, title) {
+  const pid = state.projectId
+  if (!pid) return
+  if (isNovelSessionBusy(sid)) return toast('这个会话还在跑，先暂停再删', 'warn')
+  const wasActive = String(sid) === currentNovelSessionId()
+  const ok = await askConfirm({
+    title: `删除会话「${title || '新会话'}」？`,
+    body: '会删掉这条会话的全部对话记录；正文、章节、大纲、设定一个都不动。删了找不回来。',
+    okText: '删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    const st = unwrap(await api.agentSessionDelete(pid, sid))
+    if (wasActive) {
+      stopBusyPoll()
+      busyRestoredPid = ''
+      applyNovelAgentState(st)
+      TRACE.length = 0
+      TRACE_DONE.length = 0
+      state.agentBusy = isNovelSessionBusy(state.activeSessionId)
+      setStatus(state.agentBusy ? '正在工作…' : (state.project?.agent?.pending ? '等你点头' : '待命'), state.agentBusy)
+      renderMessages()
+      renderQueue()
+    }
+    syncNovelSessBar()
+    loadNovelSessions().catch(() => {})
+    toast('会话已删除', 'info')
+  } catch (e) {
+    toast(String(e?.message || e), 'error')
+  }
 }
 
 async function loadAgentState() {
@@ -5317,6 +5981,10 @@ async function loadAgentState() {
   busyRestoredPid = ''
   renderQueue()
   if (!state.projectId) return
+  state.sessions = []
+  state.sessionRunning = []
+  state.activeSessionId = String(state.project?.agent?.activeSessionId || 'main')
+  syncNovelSessBar()
   try {
     const st = unwrap(await api.agentState(state.projectId))
     state.modelLabel = st?.modelLabel || state.modelLabel || ''
@@ -5324,6 +5992,11 @@ async function loadAgentState() {
     syncAgentMode()
     draftTarget = st?.draftTarget === 'candidate' ? 'candidate' : 'commit'
     syncDraftTarget()
+    // 多会话：活动会话 / 会话清单 / 正在跑的会话
+    state.activeSessionId = String(st?.sessionId || st?.activeSessionId || state.project?.agent?.activeSessionId || 'main')
+    if (Array.isArray(st?.sessions)) state.sessions = st.sessions
+    if (Array.isArray(st?.running)) state.sessionRunning = st.running
+    syncNovelSessBar()
     if (Array.isArray(st?.tools)) {
       for (const t of st.tools) TOOL_LABEL[t.name] = t.label || t.name
     }
@@ -5351,6 +6024,29 @@ function bindAgentEvents() {
     if (e.who === 'editor') return // 剪辑师属于短剧模式，这里不看
     // 事件带 projectId：不是这本书的（比如短剧 Agent）就别画进这本的对话
     if (e.projectId && state.projectId && String(e.projectId) !== String(state.projectId)) return
+    // 多会话（2026-12-21）：不是当前会话的事件不画进屏幕，只更新会话条 / 列表里的运行状态
+    const evSid = String(e.sessionId || '')
+    if (evSid) {
+      if (evSid !== currentNovelSessionId()) {
+        if (e.type === 'thinking' || e.type === 'tool-pick') {
+          if (!isNovelSessionBusy(evSid)) state.sessionRunning = [...(state.sessionRunning || []), evSid]
+          syncNovelSessBar()
+          refreshNovelSessionsSoon()
+        } else if (e.type === 'need-confirm') {
+          toast(`另一个会话在等你点头：${novelSessionLabelOf(evSid)}`, 'warn')
+          refreshNovelSessionsSoon()
+        } else if (e.type === 'idle' || e.type === 'reply' || e.type === 'aborted' || e.type === 'error') {
+          state.sessionRunning = (state.sessionRunning || []).filter((x) => String(x) !== evSid)
+          syncNovelSessBar()
+          refreshNovelSessionsSoon()
+        }
+        return
+      }
+      if (e.type === 'thinking' || e.type === 'tool-pick') {
+        if (!isNovelSessionBusy(evSid)) state.sessionRunning = [...(state.sessionRunning || []), evSid]
+        syncNovelSessBar()
+      }
+    }
     const box = $('#nm-messages')
     if (!box) return
     box.querySelector('.welcome')?.remove()
@@ -5470,6 +6166,7 @@ function bindAgentEvents() {
     if (e.type === 'need-confirm') {
       dropResumedTrace()
       setStatus('等你点头', false)
+      markNovelSessionIdle()
       settleTrace()
       pushTrace({ key: 'wait', state: 'wait', kind: 'wait', text: '等你点头：它停在这儿了' })
       await refreshAfterRun()
@@ -5492,6 +6189,7 @@ function bindAgentEvents() {
       setStatus('待命', false)
       state.agentBusy = false
       renderQueue()
+      markNovelSessionIdle()
       await refreshAfterRun()
       return
     }
@@ -5522,6 +6220,7 @@ function bindAgentEvents() {
       // 暂停按钮就一直停在「正在停…」且点不动。
       state.agentBusy = false
       renderQueue()
+      markNovelSessionIdle()
       await refreshAfterRun()
       return
     }
@@ -5538,6 +6237,7 @@ function bindAgentEvents() {
         settleTrace()
         setStatus('待命', false)
         renderQueue()
+        markNovelSessionIdle()
         const box = $('#nm-messages')
         if (box) repaintTrace(box, lastReply(box))
         // 恢复出来的那一轮：中途事件可能在换页时丢了，结局得自己拉回来
@@ -5785,7 +6485,10 @@ function subWidths() {
 
 function applySubWidth(view, px) {
   const w = Math.max(SUB_W_MIN, Math.min(SUB_W_MAX, Math.round(px)))
-  const box = document.querySelector(`.view[data-view="${view}"] .split`)
+  // 2026-12-25：也挂到 .view 上 —— 角色页顶部通栏（.char-topbar-left）要跟下面的左栏同宽对齐。
+  const viewEl = document.querySelector(`.view[data-view="${view}"]`)
+  const box = viewEl?.querySelector('.split')
+  if (viewEl) viewEl.style.setProperty('--sub-w', `${w}px`)
   if (box) box.style.setProperty('--sub-w', `${w}px`)
   return w
 }
@@ -6183,13 +6886,51 @@ $('#btn-ch-del').onclick = async () => {
   // 「小说工作台」也删了（m04379），同理不留绑定。
   $('#btn-add-char').onclick = newCharacter
 
+  // 角色关系网（2026-12-25）：顶部通栏的「关系网」键 → 画布（画布逻辑在 relation-graph-ui.js）
+  charGraph = initCharGraph({
+    api,
+    toast,
+    getProjectId: () => state.projectId || '',
+    loadCharacters: async () => {
+      const pid = state.projectId
+      if (!pid) return []
+      const r = await api.readProject(pid)
+      if (r && r.ok === false) throw new Error(r.error || '读项目失败')
+      state.project = r?.data || r
+      return Array.isArray(state.project?.characters) ? state.project.characters : []
+    },
+    openCharacterCard: (charId) => {
+      state.pick.char = charId
+      switchView('characters')
+      renderCharView()
+    },
+  })
+  const btnCharGraph = $('#btn-char-graph')
+  if (btnCharGraph) btnCharGraph.onclick = () => charGraph?.open?.()
+
   const input = $('#input')
+  initComposerIcons({ projectId: () => state.projectId || '', sessionId: () => currentNovelSessionId() })
   agentImageComposer ||= createAgentImageComposer({
     input,
     button: $('#agent-image-pick'),
     fileInput: $('#agent-image-files'),
     preview: $('#agent-image-preview'),
+    countEl: $('#composer-attach-count'),
+    bindPick: false, // 「+」现在弹出菜单，添加文件是菜单里的一项
     onError: (message) => toast(message, 'warn'),
+  })
+  composerRefs = installComposerRefs({
+    api, mode: 'novel', projectId: () => state.projectId || '',
+    pickButton: $('#agent-image-pick'), menu: $('#composer-attach-menu'),
+    refsBox: $('#composer-refs'), fileInput: $('#agent-image-files'),
+    onError: (message) => toast(message, 'warn'),
+  })
+  // 两个语音键（2026-12-25）：录音与试听在渲染层，转写走主进程（本地 whisper 优先）。
+  initVoiceInput({
+    api,
+    toast,
+    canSendAudio: () => true,
+    sendAudio: (clip) => sendVoiceClip(clip),
   })
   input.onkeydown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -6207,7 +6948,7 @@ $('#btn-ch-del').onclick = async () => {
       // 不能因为 state.agentBusy 是 false 就提前返回：主进程那边的忙碌标记
       // 可能还立着（上一轮没收尾、另一个窗口在跑），那正是最需要掐的时候。
       if (btn) btn.disabled = true
-      if (btn) btn.textContent = '正在停…'
+      if (btn) setTip(btn, '正在停…')
       setStatus('正在停…', true)
       // 看门狗：主进程如果连「我停了」都回不来（IPC 本身出错、窗口正在关），
       // 按钮不能永远停在「正在停…」。20 秒后强制归位并如实说一句。
@@ -6221,7 +6962,7 @@ $('#btn-ch-del').onclick = async () => {
         toast('暂停信号发了，但主进程还没回话。收尾可能仍在后台跑，稍等一下再看。', 'info')
       }, 20000)
       try {
-        const r = await api.agentAbort(state.projectId)
+        const r = await api.agentAbort(state.projectId, { sessionId: currentNovelSessionId() })
         if (r && r.ok === false) toast(r.error || '没停下来', 'error')
         else if (r?.data && r.data.stopped === false) {
           toast('现在没有在跑的东西，不用停', 'info')
@@ -6242,7 +6983,7 @@ $('#btn-ch-del').onclick = async () => {
         renderQueue()
       } finally {
         clearTimeout(watchdog)
-        if (btn) btn.textContent = '暂停'
+        if (btn) setTip(btn, '暂停这一轮（已经写进正文的字一个都不动）')
         renderQueue()
       }
     }
@@ -6260,16 +7001,37 @@ $('#btn-ch-del').onclick = async () => {
     })
     if (!ok) return
     try {
-      unwrap(await api.agentReset(state.projectId))
+      unwrap(await api.agentReset(state.projectId, currentNovelSessionId()))
       TRACE.length = 0
       TRACE_DONE.length = 0
       await refreshAfterRun()
+      await loadNovelSessions()
       toast('记录删了')
     } catch (e) {
       toast(e.message, 'error')
     }
   }
   $('#btn-agent-reset').onclick = () => $('#btn-clear-chat').onclick()
+
+  // 增强提示词（2026-12-24）：改写输入框里那句话，填回来，不替他按发送。
+  const enhBtn = $('#btn-enhance-prompt')
+  if (enhBtn) enhBtn.onclick = () => enhanceComposerPrompt(enhBtn, {
+    input: $('#input'),
+    projectId: state.projectId || '',
+    mode: 'novel',
+  })
+
+  // 多会话：会话条（点开浮层列表 / ＋新会话 / 点外面或 Esc 收起）
+  const nmSessBtn = $('#nm-sess-current')
+  if (nmSessBtn) nmSessBtn.onclick = (e) => { e.stopPropagation(); toggleNovelSessMenu() }
+  const nmSessNew = $('#btn-nm-sess-new')
+  if (nmSessNew) nmSessNew.onclick = (e) => { e.stopPropagation(); closeNovelSessMenu(); void newNovelSession() }
+  document.addEventListener('click', (e) => {
+    const bar = $('#nm-sess-bar')
+    if (bar && !bar.contains(e.target)) closeNovelSessMenu()
+  })
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeNovelSessMenu() })
+  syncNovelSessBar()
 
   $('#agent-mode').onchange = async (e) => {
     const next = String(e.target.value || 'step')

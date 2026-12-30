@@ -385,6 +385,7 @@ export function mountCapSide(ctx) {
     const ul = el('div', 'cap-side-list cap-side-team-list')
     for (const m of team.members) {
       const st = String(m.status || 'idle')
+      const wrap = el('div', 'cap-side-teamrow-wrap')
       const row = el('button', `cap-side-teamrow ${st}`)
       row.type = 'button'
       row.appendChild(el('span', `cap-side-dot ${st}`, '●'))
@@ -397,7 +398,27 @@ export function mountCapSide(ctx) {
         e.stopPropagation()
         if (typeof ctx.openExpertMember === 'function') ctx.openExpertMember(String(m.id))
       }
-      ul.appendChild(row)
+      wrap.appendChild(row)
+      // 在干活的成员直接给「暂停」：不用先退出去点右下角，也不用等它把 944 章跑完（2026-12-23）
+      if (st === 'running' && typeof api.expertAbort === 'function') {
+        const stop = el('button', 'cap-side-team-stop', '暂停')
+        stop.type = 'button'
+        stop.title = `暂停成员「${m.name || m.id}」这一轮（做到哪算哪，已写入的不撤回）`
+        stop.onclick = async (e) => {
+          e.stopPropagation()
+          stop.disabled = true
+          try {
+            await api.expertAbort(pid(), String(m.id))
+            toast(`已暂停「${m.name || m.id}」`, 'ok')
+          } catch (err) {
+            toast(String(err?.message || err), 'warn')
+            stop.disabled = false
+          }
+          refresh()
+        }
+        wrap.appendChild(stop)
+      }
+      ul.appendChild(wrap)
     }
     card.appendChild(ul)
     return card

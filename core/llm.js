@@ -21,6 +21,7 @@ import { reasoningBody, reasoningOffOf, effortOf } from './reasoning.js'
 import { windowOf } from './context-window.js'
 import { toDataUrl, supportsVision } from './vision.js'
 import path from 'node:path'
+import fs from 'node:fs/promises'
 
 function pick(override) {
   // 传了 providerId 就按那个通道解析，否则用当前 active ——
@@ -220,19 +221,28 @@ function outLimit(llm) {
   return Number.isFinite(n) && n > 0 ? Math.round(n) : 0
 }
 
+/**
+ * 把历史里引用的图片 / 语音附件读成 data URL（渲染层只存相对路径，主进程发请求时才读盘）。
+ * 语音附件（2026-12-25）：路径必须在项目 .agent/audio 或 .editor/audio 下，避免被当成本机任意文件读出。
+ */
 async function prepareImageMessages(messages, llm, projectId) {
-  const hasImages = (messages || []).some((message) => Array.isArray(message?.images) && message.images.length)
-  if (!hasImages) return messages
+  const list = messages || []
+  const hasImages = list.some((message) => Array.isArray(message?.images) && message.images.length)
+  const hasAudio = list.some((message) => Array.isArray(message?.audio) && message.audio.length)
+  if (!hasImages && !hasAudio) return messages
 
-  const cfg = loadConfig()
-  if (!supportsVision(llm.providerId, llm.model, cfg)) {
-    throw new Error(`当前模型「${llm.model || llm.label}」不支持图片输入。切换到支持视觉的模型后再发送。`)
+  if (hasImages) {
+    const cfg = loadConfig()
+    if (!supportsVision(llm.providerId, llm.model, cfg)) {
+      throw new Error(`当前模型「${llm.model || llm.label}」不支持图片输入。切换到支持视觉的模型后再发送。`)
+    }
   }
-  if (!projectId) throw new Error('图片消息缺少所属项目，无法读取附件')
+  if (!projectId) throw new Error('附件消息缺少所属项目，无法读取附件')
   const root = path.resolve(projectPath(projectId))
   const allowedRoots = ['.agent/images/', '.editor/images/']
+  const audioRoots = ['.agent/audio/', '.editor/audio/']
   const out = []
-  for (const message of messages || []) {
+  for (const message of list) {
     const images = []
     for (const image of Array.isArray(message?.images) ? message.images : []) {
       const rawPath = String(image?.path || '')
@@ -243,23 +253,65 @@ async function prepareImageMessages(messages, llm, projectId) {
       }
       images.push(await toDataUrl(file))
     }
-    out.push(images.length ? { ...message, images } : message)
+    const audios = []
+    for (const clip of Array.isArray(message?.audio) ? message.audio : []) {
+      const rawPath = String(clip?.path || '')
+      const file = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(root, rawPath)
+      const relative = path.relative(root, file).replace(/\\/g, '/')
+      if (!audioRoots.some((prefix) => relative.startsWith(prefix))) {
+        throw new Error('语音附件路径不在当前项目的语音目录内')
+      }
+      const stat = await fs.stat(file).catch(() => null)
+      if (!stat || !stat.isFile()) throw new Error('这条语音的文件不在了，重新录一次再发')
+      if (stat.size > 16 * 1024 * 1024) throw new Error('语音附件太大（超过 16 MB），录短一点')
+      const buf = await fs.readFile(file)
+      audios.push(`data:${clip.mimeType || 'audio/wav'};base64,${buf.toString('base64')}`)
+    }
+    if (!images.length && !audios.length) {
+      out.push(message)
+      continue
+    }
+    const next = { ...message }
+    if (images.length) next.images = images
+    if (audios.length) next.audio = audios
+    out.push(next)
   }
   return out
 }
 
+/** data:audio/...;base64,... → OpenAI input_audio 内容块。 */
+function audioPartOf(url) {
+  const match = /^data:(audio\/[a-z0-9.+-]+);base64,(.+)$/i.exec(String(url || ''))
+  if (!match) return null
+  const subtype = match[1].slice('audio/'.length).toLowerCase()
+  return { type: 'input_audio', input_audio: { data: match[2], format: /mpeg|mp3/.test(subtype) ? 'mp3' : 'wav' } }
+}
+
+function hasAudioClips(messages) {
+  return (messages || []).some((m) => Array.isArray(m?.audio) && m.audio.length)
+}
+
 function openaiImageMessages(messages) {
   return messages.map((message) => {
-    if (!Array.isArray(message.images) || !message.images.length) {
+    const hasImages = Array.isArray(message.images) && message.images.length
+    const hasAudio = Array.isArray(message.audio) && message.audio.length
+    if (!hasImages && !hasAudio) {
       return { role: message.role, content: message.content }
     }
     const parts = [{ type: 'text', text: String(message.content ?? '') }]
-    for (const url of message.images) parts.push({ type: 'image_url', image_url: { url } })
+    for (const url of message.images || []) parts.push({ type: 'image_url', image_url: { url } })
+    for (const url of message.audio || []) {
+      const part = audioPartOf(url)
+      if (part) parts.push(part)
+    }
     return { role: message.role, content: parts }
   })
 }
 
 function anthropicImageMessages(messages) {
+  if (hasAudioClips(messages)) {
+    throw new Error('这个通道（Anthropic）不支持直接发语音：请用输入框的「转文字」键，或换支持音频输入的模型（如 gpt-4o-audio / qwen-omni）')
+  }
   return messages.map((message) => {
     if (!Array.isArray(message.images) || !message.images.length) {
       return { role: message.role === 'system' ? 'user' : message.role, content: message.content }
@@ -280,11 +332,17 @@ function responsesInput(messages) {
     content: [
       { type: 'input_text', text: String(message.content ?? '') },
       ...(Array.isArray(message.images) ? message.images.map((image_url) => ({ type: 'input_image', image_url })) : []),
+      ...(Array.isArray(message.audio)
+        ? message.audio.map((url) => audioPartOf(url)).filter(Boolean).map((p) => ({ type: 'input_audio', input_audio: p.input_audio }))
+        : []),
     ],
   }))
 }
 
 function ollamaMessages(messages) {
+  if (hasAudioClips(messages)) {
+    throw new Error('本地 Ollama 通道暂不支持直接发语音：请用输入框的「转文字」键')
+  }
   return messages.map((message) => ({
     role: message.role,
     content: String(message.content ?? ''),
@@ -586,13 +644,31 @@ async function runMagpieCandidates({ llm, signal, onEvent, attempt }) {
   }
 }
 
-async function chatMagpieGroup({ llm, messages, jsonMode, signal, tools, toolChoice, onEvent }) {
+async function chatMagpieGroup({ llm, messages, jsonMode, signal, tools, toolChoice, onEvent, validateResponse }) {
   return runMagpieCandidates({
     llm,
     signal,
     onEvent,
-    attempt: (candidate) =>
-      dispatchOnce({ llm: candidate, messages, jsonMode, signal, tools, toolChoice, onEvent, attempts: 1 }),
+    attempt: async (candidate) => {
+      const r = await dispatchOnce({ llm: candidate, messages, jsonMode, signal, tools, toolChoice, onEvent, attempts: 1 })
+      // 调用方带结果校验（如子任务防串壳「工具未挂载」幻觉）：返回不符合即视为本候选失败，自动换下一个候选成员
+      if (typeof validateResponse === 'function') {
+        let okV = true
+        let why = '返回内容不符合当前运行环境要求'
+        try {
+          const v = validateResponse(r?.text ?? '', { model: candidate.model })
+          okV = v === true
+          if (typeof v === 'string' && v) why = v
+        } catch { okV = true }
+        if (!okV) {
+          const err = new Error(`候选 ${candidate.model} ${why}，换下一个成员`)
+          err.code = 'BAD_AGENT_RESPONSE'
+          err.retryable = true
+          throw err
+        }
+      }
+      return r
+    },
   })
 }
 
@@ -645,7 +721,7 @@ async function chatDirect({ llm, messages, jsonMode, signal, tools, toolChoice, 
   }
 }
 
-async function chatInner({ messages, llm: override, jsonMode = false, signal, tools, toolChoice, onEvent, ctx }) {
+async function chatInner({ messages, llm: override, jsonMode = false, signal, tools, toolChoice, onEvent, ctx, validateResponse }) {
   const llm = pick(override)
   assertReady(llm)
   messages = await prepareImageMessages(messages, llm, ctx?.projectId)
@@ -655,7 +731,7 @@ async function chatInner({ messages, llm: override, jsonMode = false, signal, to
   if (llm.kind === 'account') return chatAccount({ llm, messages, jsonMode, signal })
 
   if (isMagpieGroupLlm(llm)) {
-    return chatMagpieGroup({ llm, messages, jsonMode, signal, tools, toolChoice, onEvent })
+    return chatMagpieGroup({ llm, messages, jsonMode, signal, tools, toolChoice, onEvent, validateResponse })
   }
 
   return chatDirect({ llm, messages, jsonMode, signal, tools, toolChoice, onEvent })
@@ -782,7 +858,8 @@ async function chatResponses({ llm, messages, jsonMode, signal, attempts = Infin
     if (maxOut) body.max_output_tokens = maxOut
     // 这个端点没有 response_format，JSON 只能靠提示词约束（prompt 里已经写死了）。
     if (system) body.instructions = system
-    if (jsonMode) body.text = { format: { type: 'json_object' } }
+    // 带语音时不带 json_object（与 chatOpenai 同一个理由：音频模型大多不支持）。
+    if (jsonMode && !hasAudioClips(messages)) body.text = { format: { type: 'json_object' } }
     return body
   }
 
@@ -857,10 +934,13 @@ async function chatOpenai({ llm, messages, jsonMode, signal, tools, toolChoice, 
   // 原生工具：给了就走 function calling。
   // 和 jsonMode 互斥 —— 有的网关两个一起发会 400（response_format 要求纯 JSON，
   // tools 又允许它调工具，两边打架），所以有 tools 时不再设 response_format。
+  // 带语音的请求不能再要 json_object：多数音频输入模型（gpt-4o-audio 等）不支持 response_format，
+  // 两个一起发会直接 400。JSON 动作格式靠系统提示词约束，不靠这个字段。
+  const hasAudioInput = hasAudioClips(messages)
   if (Array.isArray(tools) && tools.length) {
     body.tools = tools
     body.tool_choice = toolChoice || 'auto'
-  } else if (jsonMode) {
+  } else if (jsonMode && !hasAudioInput) {
     body.response_format = { type: 'json_object' }
   }
   // 思考强度：按通道分派参数（core/reasoning.js）。默认档什么都不塞，

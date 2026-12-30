@@ -15,6 +15,7 @@ import { reserveChapterIds } from './chapter-identity.js'
 import { normalizeMode, DEFAULT_MODE } from './modes.js'
 import * as novelFs from './novel-fs.js'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, statSync, chmodSync, copyFileSync, cpSync, renameSync, unlinkSync, appendFileSync } from 'node:fs'
+import { renameWithRetrySync } from './fs-retry.js'
 import { join, dirname, extname, resolve as pathResolve, relative as pathRelative, sep as sepLocal } from 'node:path'
 import { homedir } from 'node:os'
 import { LLM_PROVIDERS } from './llm-providers.js'
@@ -402,6 +403,24 @@ export const DEFAULT_CONFIG = {
         //   archParams: { zimage: { steps: 10 }, flux2: { cfg: 1.2 } }
         // 没写的架构用 image-arch.js 里的默认值。
         archParams: {},
+        // 纯文字模式（2026-12-23）：true = 整个通道忽略参考图；
+        // 也可以写 { '模型文件名': true } 或 { moss: true } 只针对某些模型/架构。
+        ignoreRefs: false,
+        // 出图增强链（2026-12-23）：VAEDecode 之后按顺序接
+        //   放大模型（4x-UltraSharp / RealESRGAN anime）→ 修脸 → 修手
+        // 或 USDU 分块重绘放大；SDXL 参考图可走 IPAdapter 身份锚。
+        // 默认全关，免得批量出图无谓变慢；设置页「本地出图增强」里勾。
+        post: {
+          upscale: false,
+          upscaleBy: 2,
+          upscaleModel: '',
+          face: false,
+          hand: false,
+          usdu: false,
+          usduDenoise: 0.3,
+          ipAdapter: true,
+          ipAdapterWeight: 0.75,
+        },
       },
       'doubao-desktop': {
         label: '豆包桌面版（本机免费）',
@@ -906,6 +925,9 @@ export const DEFAULT_CONFIG = {
         fps: 16,
         sampler: 'euler',
         scheduler: 'simple',
+        // FastWan 加速 LoRA（2026-12-23）：填 loras/ 下的相对路径就自动挂上，
+        // 默认 10 步 / CFG 1（比 20 步快约一半）；留空 = 原速。
+        fastLora: '',
         maxPixels: 590000,
         inputDir: '',
         outputRoot: '',
@@ -1426,6 +1448,51 @@ export const DEFAULT_CONFIG = {
     // 补帧倍数：2 = 30fps → 60fps
     multi: 2,
   },
+  /**
+   * 音乐通道（2026-12-21）：三家本机模型服务，共用一类产物 —— 项目 music/ 下的音频。
+   *
+   * 和生图/配音同构：active 选供应商，providers[id].model 选这一家的权重。
+   * **不在这里写安装路径**：权重 / 程序目录都在「设置 → 开发者 → 本地服务」里填，
+   * core/local-paths.js 负责解析；这里只放服务地址和默认端口。
+   */
+  music: {
+    active: 'ace-step',
+    // 新生成任务的默认时长（秒）。各家会按自己的合法区间夹一下。
+    duration: 30,
+    providers: {
+      'ace-step': {
+        label: '本机 ACE-Step 1.5 XL',
+        kind: 'ace-step',
+        baseUrl: 'http://127.0.0.1:8085',
+        port: 8085,
+        device: 'Vulkan0',
+        model: '',
+        models: [],
+        note: '中文歌词 / 人声，显存约 4.5G。两步：LM 规划 → DiT 合成。',
+      },
+      yue2: {
+        label: '本机 YuE2-3B',
+        kind: 'yue2',
+        baseUrl: 'http://127.0.0.1:8087',
+        port: 8087,
+        device: 'Vulkan0',
+        model: '',
+        models: [],
+        note: '整曲中文人声，48kHz 立体声，峰值显存约 6.3G；权重 CC BY-NC 4.0。',
+      },
+      musicgen: {
+        label: '本机 MusicGen Large',
+        kind: 'musicgen',
+        baseUrl: 'http://127.0.0.1:8000',
+        port: 8000,
+        device: 'CUDA0',
+        model: 'large',
+        models: ['large'],
+        note: '纯器乐配乐，32kHz，最长 30 秒，显存约 6.7G。',
+      },
+    },
+  },
+
   edit: {
     // 供应商 = 能看图的供应商 id（智谱 / openai / anthropic / gemini / openrouter / opencode-go）
     providerId: '',
@@ -1447,6 +1514,25 @@ export const DEFAULT_CONFIG = {
     // 留空就让 transcribe.js 按候选顺序自己找（工程内 .venv-transcribe → PATH 上的 python）
     pythonPath: '',
     language: 'zh',
+  },
+
+  /**
+   * 语音输入（2026-12-25）。
+   *   - 「转文字」键：录完走 core/asr.js —— 先本地 faster-whisper（config.transcribe），
+   *     不可用才退回云端 OpenAI 兼容 /audio/transcriptions（默认硅基流动 SenseVoice）。
+   *   - 「发送语音」键：不走这里，直接以 input_audio 随消息发给原生支持音频输入的模型。
+   *   - autoSend：转写完自动按发送（默认关，只把文字填进输入框）。
+   */
+  asr: {
+    autoSend: false,
+    // 录完「发送语音」时跳过试听条、直接发（默认关：先听一遍再确认更稳）
+    skipPreview: false,
+    language: 'zh',
+    cloud: {
+      baseUrl: 'https://api.siliconflow.cn/v1',
+      apiKey: '',
+      model: 'FunAudioLLM/SenseVoiceSmall',
+    },
   },
 
   /**
@@ -2142,6 +2228,12 @@ export function resolveLlm(cfg = loadConfig(), providerId = '') {
     // 于是永远按 128000 算 —— 压缩的触发线跟着变成 96000 token，实际上永远压不动。
     // 用户填了真实窗口（比如 32000），触发线就落到 24000，压缩才真的会启动。
     contextWindow: Number(p.contextWindow) || 0,
+    // 按模型记住的上下文容量（2026-12-24）：上下文浮层底部那个滑杆写这里，
+    // 换模型就换一份，不会被「通道级 contextWindow」一个值套住所有模型。
+    modelContext: Number((p.modelContext || {})[p.model]) || 0,
+    // 服务商/网关在 /models 里自己报的窗口（探活时存进 config.modelLive 的 meta）。
+    // 有这个数就优先信它，不再按模型名猜 —— 网关路由名（group/xxx、渠道/模型）本来就猜不着。
+    reportedContext: Number(cfg?.modelLive?.[`llm:${id}`]?.meta?.[p.model]?.context) || 0,
   }
 }
 
@@ -2991,7 +3083,9 @@ export function writeProject(idOrProject, maybeProject) {
   }
   try {
     writeFileSync(tmp, text, 'utf8')
-    renameSync(tmp, f)
+    // Windows 上杀毒实时扫描/外部句柄短暂占用主文件会让 rename 报 EPERM/EBUSY，直接抛会弄死 agent 车道
+    //（2026-12-26 实测神烦车道 EPERM rename project.json 崩掉），只对锁类错误做短退避重试。
+    renameWithRetrySync(tmp, f)
   } catch (e) {
     // 失败就清掉临时文件，别在项目目录里留垃圾；主文件保持上一版完整可用。
     try { unlinkSync(tmp) } catch { /* 可能根本没建出来 */ }

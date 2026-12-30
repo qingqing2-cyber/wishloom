@@ -137,3 +137,15 @@
 ### 交付前必须听一遍
 
 渲染成功不等于好听。`music_render` 回来的 `peakDb` 是峰值，`warnings` 里如果有「某轨比最响的轨低 12 dB 以上」，那一轨基本等于没写 —— 要么提增益，要么删掉它，别留着占轨。
+
+### 本机音乐模型：整首歌 / 整段配乐（2026-12-21 新增）
+
+`music_render` 是按你写的乐谱用音源合成（适合 30 秒内的精确配乐）；要让模型**直接出一整首带人声的歌或一段完整配乐**，用 `music_generate`：
+
+- 先 `music_models` 看哪家在跑、有哪些模型。三家都装在「设置 → 开发者 → 本地服务」里，路径由用户填，别自己猜。
+- **ACE-Step 1.5 XL**（`provider:"ace-step"`）：中文人声最快，约 4.5G 显存；两步走（LM 写歌词与音频码 → DiT 合成），10–600 秒。
+- **YuE2-3B**（`provider:"yue2"`）：整曲中文人声质量最高，48kHz 立体声，峰值约 6.3G 显存；权重 CC BY-NC 4.0（非商用）。10–600 秒。
+- **MusicGen Large**（`provider:"musicgen"`）：纯器乐配乐，32kHz，最长 30 秒，不出人声；适合铺底 / 片头片尾。
+- 参数怎么写：`prompt` 写风格 + 情绪 + 乐器 + 场景（例：「雨夜古风，琵琶与箫，忧伤舒缓，女声吟唱」）；`style` 用英文逗号短语更稳（例：`Chinese indie pop, soft female vocal, 96 BPM, piano`）；`lyrics` 给 `[Verse]` / `[Chorus]` 分段的歌词，留空让模型自己写，纯器乐就传 `instrumental:true`（MusicGen 自动是器乐）。
+- 生成的音频落在项目 `music/`，元数据写进 `project.json` 的 `music[]`；用户在左栏「音乐」页能播放、看歌词 / 乐谱、下载或删除。`music_list` 能看已经出过哪些，别重复出同一首。
+- 一次只能起一个本地音乐服务（和 ComfyUI / 配音互斥）。`music_generate` 会自动拉起当前通道；跑之前会停下来等用户点头（`kind:'gen'`）。

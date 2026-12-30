@@ -44,10 +44,18 @@ function makeNode(doc, tag) {
       if (c.id) doc.index.set(c.id, c)
       return c
     },
+    append(...cs) {
+      for (const c of cs) node.appendChild(c)
+    },
     removeChild(c) {
       const i = node.children.indexOf(c)
       if (i >= 0) node.children.splice(i, 1)
       return c
+    },
+    remove() {
+      if (!node.parentNode) return
+      node.parentNode.removeChild(node)
+      node.parentNode = null
     },
     setAttribute(k, v) {
       node.attrs[k] = v

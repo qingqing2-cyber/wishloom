@@ -91,6 +91,9 @@ export async function magpieChatModels(signal) {
     id: String(m.id || ''),
     label: String(m.display_name || m.magpie_label || m.id || ''),
     owned: String(m.owned_by || ''),
+    // 网关会直接告诉自己每条路由的真实窗口（context_length / context_window /
+    // max_input_tokens 三种写法都见过）。有这个数就不必再按模型名猜。
+    context: Number(m.context_length || m.context_window || m.max_input_tokens) || 0,
   }))
   const isRoute = (r) => r.id.startsWith('group/')
   const routes = rows.filter(isRoute)

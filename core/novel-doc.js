@@ -139,7 +139,9 @@ function normalizeEntry(raw, index, prefix) {
   const out = {
     id: str(it.id, 40) || `${prefix}${String(index + 1).padStart(2, '0')}`,
     title: str(it.title, 200),
-    body: str(it.body),
+    // body 单独放宽：实测「第413~437章人物·称呼·关系基准」追加到 20000 字时被静默截断，
+    // 一次丢掉 5 千字（含第四节「待作者确认的不一致」）。设定/大纲正文按 20 万字上限。
+    body: str(it.body, 200000),
     done: it.done === true,
     updatedAt: Number(it.updatedAt) || 0,
   }

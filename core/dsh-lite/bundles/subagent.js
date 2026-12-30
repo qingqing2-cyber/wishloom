@@ -30,6 +30,7 @@ function autoApproveDefault() {
   try { return subagentAutoApproveEnabled(loadConfig()) } catch { return true }
 }
 import { readState, patchBundle } from '../state.js'
+import * as lineageMod from '../../agent/lineage.js'
 import { ok, bad, clip, ago } from '../util.js'
 import { append } from '../log.js'
 
@@ -283,7 +284,7 @@ registerBundle({
           return bad('子任务的执行器没接上（index.js 没注入 runner），现在派不出去')
         }
         const id = newId()
-        const rec = {
+        const baseRec = {
           id,
           task,
           goal: clip(String(a?.goal ?? '').trim(), 500),
@@ -297,9 +298,9 @@ registerBundle({
           autoApprove: a?.autoApprove === undefined ? autoApproveDefault() : a.autoApprove === true,
           state: 'queued',
           createdAt: new Date().toISOString(),
-          // 血缘：谁派的。fork 出来的会额外带 forkOf（见 dsh_subagent_fork）。
-          lineage: { parentId: String(ctx?.projectId ?? ''), forkOf: '', replaces: '', at: new Date().toISOString() },
         }
+        // 血缘统一走 core/agent/lineage.js 的 stamp（原先这里手写一份，lineage.js 只活在测试里）
+        const rec = lineageMod.stamp(baseRec, { parentId: String(ctx?.projectId ?? ''), forkOf: '', replaces: '' })
         if (rec.depth > c.maxDepth) {
           return bad(`子任务最多套 ${c.maxDepth} 层，这一层已经超了。自己做完吧`)
         }
@@ -341,7 +342,7 @@ registerBundle({
         // 新任务从那儿接着做，而不是把父任务的结论当成自己的答案。
         const carry = carryText(parent)
         const id = newId()
-        const rec = {
+        const baseRec = {
           id,
           task: carry ? `${task}\n\n【从 ${parent.id} 带过来的过程】\n${carry}` : task,
           goal: clip(String(a?.goal ?? parent.goal ?? '').trim(), 500),
@@ -354,13 +355,12 @@ registerBundle({
             : a.autoApprove === true,
           state: 'queued',
           createdAt: new Date().toISOString(),
-          lineage: {
-            parentId: String(parent.lineage?.parentId ?? ''),
-            forkOf: String(parent.id),
-            replaces: '',
-            at: new Date().toISOString(),
-          },
         }
+        const rec = lineageMod.stamp(baseRec, {
+          parentId: String(parent.lineage?.parentId ?? ''),
+          forkOf: String(parent.id),
+          replaces: '',
+        })
         writeTask(root, rec)
         schedule(root, rec, {})
         return ok(`已从 ${parent.id} 派生 ${id}（带上了它的过程）`, {
@@ -539,6 +539,49 @@ registerBundle({
       writeTask(root, t)
       schedule(root, t, { resume: true })
       return ok(`${taskId} 接着跑（从它停下的那一步往后）`, { id: taskId, state: 'queued' })
+    },
+    /**
+     * 清掉已经结束的子任务记录（2026-12-24 用户要求：子智能体多了列表碍事）。
+     *
+     * 只删「已做完 / 失败 / 已停止 / 进程没了留下的幽灵 running」这几类；
+     * 正在跑的（controllers 里有）、排队中的（queue 里）、以及停在「等你确认」
+     * （blocked，还能点「确认并继续」）一律保留。
+     *
+     * 判「在不在跑」看内存里的 controllers / queue，而不是只看文件里的 state：
+     * 进程被杀后记录会永远停在 running，那种幽灵正是要清掉的（界面叫「已中断」）。
+     */
+    clearFinished(projectId = '') {
+      const root = dataRoot()
+      const pid = String(projectId || '')
+      const alive = (id) => controllers.has(id) || queue.some((j) => String(j.task?.id || '') === id)
+      let names = []
+      try { names = fs.readdirSync(dir(root)) } catch { return ok('没有可清除的子任务', { cleared: 0, kept: 0 }) }
+      let cleared = 0
+      let kept = 0
+      for (const n of names) {
+        if (!n.endsWith('.json')) continue
+        const id = n.slice(0, -5)
+        const t = readTask(root, id)
+        if (!t) continue
+        if (pid && String(t.parentProject || '') !== pid && String(t.lineage?.parentId || '') !== pid) continue
+        const finished = ['done', 'failed', 'cancelled'].includes(String(t.state || ''))
+        const ghost = (t.state === 'running' || t.state === 'queued') && !alive(id)
+        if (alive(id) || t.state === 'blocked' || (!finished && !ghost)) {
+          kept += 1
+          continue
+        }
+        try {
+          fs.unlinkSync(fileOf(root, id))
+          cleared += 1
+        } catch {
+          kept += 1
+        }
+      }
+      if (cleared) append(root, 'subagent', { event: 'clear', cleared, projectId: pid })
+      return ok(
+        `清掉了 ${cleared} 条已结束的子任务${kept ? `，保留 ${kept} 条在跑或等你确认的` : ''}`,
+        { cleared, kept },
+      )
     },
     list: () => listTasks(dataRoot()),
     stats: () => ({ running, queued: queue.length, ...cfg() }),

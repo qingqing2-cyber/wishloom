@@ -214,6 +214,12 @@ export const BUILTIN_MODELS = {
   'tts:zhipu': ZHIPU_TTS,
   'tts:edge': [],
   'tts:doubao': DOUBAO_TTS,
+
+  // 音乐通道（2026-12-21）：本机三家。真实候选清单由 music:models 探服务后写回
+  // config.music.providers[id].models，这里只是服务没跑时的兜底。
+  'music:ace-step': ['acestep-v15-xl-turbo-Q4_K_M.gguf', 'acestep-v15-turbo-Q8_0.gguf', 'acestep-v15-turbo-Q4_K_M.gguf'],
+  'music:yue2': ['YuE2-3B-Q8_0.gguf', 'YuE2-3B-Q6_K.gguf', 'YuE2-3B-Q5_K_M.gguf'],
+  'music:musicgen': ['large', 'medium', 'small'],
 }
 
 /** 编辑类模型单独标一下：它们需要参考图，纯文生图链路用不了。 */
@@ -226,6 +232,15 @@ export const EDIT_MODELS = {
 /** 内置清单 + 编辑类，给「刷新失败」时兜底用。kind='llm' 时读 LLM_PROVIDERS。 */
 export function builtinModels(kind, providerId) {
   if (kind === 'llm') return [...(LLM_PROVIDERS[providerId]?.models ?? [])]
+  // 音乐通道：服务自己报的模型清单（存回 providers[id].models）优先于兜底表 ——
+  // 用户换了权重 / 下载了新量化，下拉要跟着走。
+  if (kind === 'music') {
+    try {
+      const cfg = loadConfig()
+      const own = cfg?.music?.providers?.[providerId]?.models
+      if (Array.isArray(own) && own.length) return own.map(String)
+    } catch { /* 配置读不到就用兜底 */ }
+  }
   const k = `${kind}:${providerId}`
   const hard = [...(BUILTIN_MODELS[k] || []), ...(EDIT_MODELS[k] || [])]
   if (hard.length) return hard
@@ -514,10 +529,13 @@ export async function fetchModels(kind, providerId, apiKey, baseUrl, launchPath,
           }
         } catch { /* 账本读不到，下面还有 /v1/models 兜底 */ }
         let rest = []
+        const meta = {}
         try {
           const rows = await magpieChatModels()
           rest = rows.filter((r) => !routes.includes(r.id))
           for (const r of rest) if (r.label) labels[r.id] = r.label
+          // 路由组本身也在 /v1/models 里（带 context_length），一并收下
+          for (const r of rows) if (Number(r.context) >= 4096) meta[r.id] = { context: Number(r.context) }
         } catch { /* 网关没起：只显示账本里的组 */ }
         const models = [...routes, ...rest.map((r) => r.id)]
         if (!models.length) return { ok: false, reason: 'magpie 返回了空清单' }
@@ -525,6 +543,7 @@ export async function fetchModels(kind, providerId, apiKey, baseUrl, launchPath,
           ok: true,
           models,
           ...(Object.keys(labels).length ? { labels } : {}),
+          ...(Object.keys(meta).length ? { meta } : {}),
           note: `magpie：${routes.length} 个路由组排在最上面（账本实时，新建/改顺序立刻生效）+ ${rest.length} 个模型`,
         }
       } catch (e) {
@@ -553,7 +572,13 @@ export async function fetchModels(kind, providerId, apiKey, baseUrl, launchPath,
         const free =
           (String(pv.prompt) === '0' || String(pv.prompt) === '0.0') &&
           (String(pv.completion) === '0' || String(pv.completion) === '0.0')
-        if (free) meta[id] = { free: true }
+        // 有的服务商会在 /models 里直接给窗口（OpenRouter 的 context_length、
+        // Gemini 的 inputTokenLimit、Ollama 的 context_length…）—— 拿到了就别猜。
+        const ctx = Number(m?.context_length ?? m?.context_window ?? m?.max_input_tokens ?? m?.input_token_limit) || 0
+        const one = {}
+        if (free) one.free = true
+        if (ctx >= 4096) one.context = ctx
+        if (Object.keys(one).length) meta[id] = one
       }
 
       // 各家清单里混着 embedding / 重排 / 语音模型，只留能聊天的。
@@ -564,7 +589,7 @@ export async function fetchModels(kind, providerId, apiKey, baseUrl, launchPath,
       // 免费的排前面：用户刷一次清单就是想找不要钱的
       const finalIds = chat.length ? chat : ids
       finalIds.sort((a, b) => (meta[b]?.free ? 1 : 0) - (meta[a]?.free ? 1 : 0))
-      return { ok: true, models: finalIds, meta, freeCount: Object.keys(meta).length }
+      return { ok: true, models: finalIds, meta, freeCount: Object.keys(meta).filter((k) => meta[k].free).length }
     }
 
     if (providerId === 'siliconflow') {

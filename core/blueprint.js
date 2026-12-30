@@ -19,7 +19,8 @@ import { novelRoot } from './novel-fs.js'
 const FILE = '蓝图.json'
 
 /**
- * 八格。`单行` 的那一格用输入框，其余用多行框。
+ * 格子清单。`单行` 的那一格用输入框，其余用多行框；带 `picker` 的那两格
+ * 界面上小标题右边多一个「选择」按钮（弹角色卡 / 设定条目的挑选窗）。
  * 顺序就是界面上从上到下的顺序 —— 先「这章干什么」，最后「要收哪条线」。
  */
 export const BLUEPRINT_FIELDS = Object.freeze([
@@ -27,6 +28,21 @@ export const BLUEPRINT_FIELDS = Object.freeze([
   { key: 'purpose', label: '目的', ph: '这一章为整本书服务的那一件事。写不出一句就说明这章还不该写。' },
   { key: 'keyEvents', label: '关键事件', ph: '必须发生的事，一行一件，2–4 件。' },
   { key: 'characters', label: '出场人物', ph: '谁在这一章里。' },
+  // 2026-12-24：这两格是「挂卡」的，不是随手写的名字。界面上标题右边有「选择」，
+  // 点进去从角色卡 / 设定条目里挑；Agent 也能直接写（一行一条，写 id｜名字 或只写名字）。
+  // 写正文时这两格会被解析成真的卡与真的条目，随蓝图一起喂给模型（core/chapter-brief.js）。
+  {
+    key: 'castRefs',
+    label: '本章出场角色',
+    picker: 'characters',
+    ph: '点「选择」从角色卡里挑（一行一条）。也可以直接写名字或「角色id｜名字」。挂上的角色卡会在写正文时自动带给模型。',
+  },
+  {
+    key: 'settingRefs',
+    label: '本章设定（地点·势力·世界观·物品）',
+    picker: 'settings',
+    ph: '点「选择」从设定条目里挑（一行一条）。挂上的设定条目会在写正文时自动带给模型。',
+  },
   { key: 'relationships', label: '关系变化', ph: '谁和谁变了，怎么变。' },
   { key: 'hook', label: '结尾钩子', ph: '最后一句把读者往哪儿推。这一格永远必填 —— 读者就是靠它决定翻不翻下一页。' },
   { key: 'state', label: '章末状态', ph: '钱、伤、身份、天气 —— 下一章从这里接着写。' },
@@ -48,6 +64,8 @@ const ALIASES = Object.freeze({
   purpose: ['goal', 'why', 'aim', 'intent', 'purpose_text', '目的', '目标'],
   keyEvents: ['key_events', 'keyevents', 'events', 'plot', 'beats', 'majorEvents', '关键事件', '事件'],
   characters: ['cast', 'people', 'who', 'appearances', '出场人物', '人物'],
+  castRefs: ['cast_refs', 'castCards', 'cast_cards', 'appearingCharacters', '本章出场角色', '本章角色', '出场角色'],
+  settingRefs: ['setting_refs', 'settings', 'settingCards', 'loreRefs', 'worldRefs', '本章设定', '设定', '相关设定'],
   relationships: ['relationship', 'relations', 'rel', 'relationshipChanges', 'relationship_changes', '关系变化', '关系'],
   hook: ['ending', 'endHook', 'end_hook', 'openingHook', 'opening_hook', 'cliffhanger', 'cliffHanger', '结尾钩子', '钩子'],
   state: ['endState', 'end_state', 'endingState', 'ending_state', 'finalState', 'final_state', 'status', '章末状态', '结尾状态'],

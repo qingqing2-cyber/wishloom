@@ -542,7 +542,9 @@ export class Draft {
     const made = []
     const one = (pt) => {
       const id = newId()
-      seg.common_keyframes.push({ id, material_id: '', property_type: pt, keyframe_list: list })
+      // material_id 写所属素材 id（剪映分组定位用，别留空）；X/Y 两组各自生成新的 keyframe id（避免 id 冲突）
+      const listCopy = list.map((k) => ({ ...k, id: newId(), left_control: { ...k.left_control }, right_control: { ...k.right_control }, values: [...k.values] }))
+      seg.common_keyframes.push({ id, material_id: seg.material_id || '', property_type: pt, keyframe_list: listCopy })
       made.push(id)
     }
     one(type)
